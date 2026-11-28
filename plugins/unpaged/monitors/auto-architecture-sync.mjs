@@ -3,12 +3,15 @@
 // for hands-off automatic architecture updates across Claude Code and Antigravity.
 //
 // CLI verbs:
-//   node auto-architecture-sync.mjs check [path] [--immediate] [--owner <name>] [--prepare-only]
-//   node auto-architecture-sync.mjs enable [path] [--by <name>]
+//   node auto-architecture-sync.mjs check [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] [--prepare-only]
+//   node auto-architecture-sync.mjs check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry]
+//   node auto-architecture-sync.mjs enable [path] [--by <name>] [--commit <sha>] [--checked-at <day>] [--state <state>] [--behind-since <day>] [--title <title>]
 //   node auto-architecture-sync.mjs disable [path]
+//   node auto-architecture-sync.mjs record-verdict [path] --state <state> [--commit <sha>] [--checked-at <day>] [--behind-since <day>] [--title <title>]
 //   node auto-architecture-sync.mjs status [path]
 //   node auto-architecture-sync.mjs sweep
 
+import { spawn } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,6 +22,7 @@ import {
   EXTEND_COALESCE_MS,
   MAX_COALESCE_MS,
   POINTER_RELATIVE,
+  VERDICT_STATES,
   classifyBackgroundError,
   computeCoalesceWindow,
   computeTransientRetryAt,
@@ -29,6 +33,8 @@ import {
   isRetryBackoffActive,
   localTodayIso,
   parsePointerFile,
+  validCommit,
+  validDay,
 } from "./auto-architecture-core.mjs";
 import {
   acquireCanvasLock,
@@ -38,6 +44,7 @@ import {
   queueFollowUp,
   readCanvasLock,
   readSharedState,
+  recordManualVerdict,
   refreshCanvasLock,
   releaseCanvasLock,
   setAutoUpdatePreference,
@@ -49,10 +56,13 @@ import {
   createCleanCheckout,
   isCommitAncestor,
   quietRemoteFetch,
+  resolveFullCommit,
   runGit,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
 import { createTwoStageWorker } from "./auto-architecture-worker.mjs";
+
+const SELF_PATH = fileURLToPath(import.meta.url);
 
 const MAX_POINTER_BYTES = 256 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -124,6 +134,7 @@ export async function runAutoArchitectureSync(
     quietFetchFn = quietRemoteFetch,
     fetchLiveCanvas = null,
     runWorker = null,
+    signal = null,
     _followUpDepth = 0,
   } = {}
 ) {
@@ -318,9 +329,19 @@ export async function runAutoArchitectureSync(
       let liveCanvasDoc = null;
       let liveVerdict = null;
       if (typeof fetchLiveCanvas === "function") {
-        const liveRes = await fetchLiveCanvas(documentId);
+        let liveRes;
+        try {
+          liveRes = await fetchLiveCanvas(documentId);
+        } catch (fetchErr) {
+          if (fetchErr && typeof fetchErr === "object" && !fetchErr.source) {
+            fetchErr.source = "unpaged_mcp";
+          }
+          throw fetchErr;
+        }
         if (liveRes && liveRes.error) {
-          throw liveRes.error;
+          const err = liveRes.error instanceof Error ? liveRes.error : new Error(String(liveRes.error));
+          if (!err.source) err.source = "unpaged_mcp";
+          throw err;
         }
         liveCanvasDoc = liveRes?.document ?? liveRes ?? null;
         liveVerdict = liveCanvasDoc ? extractDocumentVerdict(documentId, liveCanvasDoc) : null;
@@ -389,7 +410,8 @@ export async function runAutoArchitectureSync(
           { gitRunner }
         );
 
-        const hasDateNote = liveCanvasDoc ? Boolean(liveVerdict) : Boolean(baseCommit);
+        const liveCanvasKnown = liveCanvasDoc !== null;
+        const hasDateNote = liveCanvasKnown ? Boolean(liveVerdict) : Boolean(baseCommit);
         const strategyDecision = decideUpdateStrategy({
           baseCommit,
           baseIsAncestorOfTarget: diff.baseIsAncestorOfTarget,
@@ -397,6 +419,7 @@ export async function runAutoArchitectureSync(
           changedFiles: diff.changedFiles,
           totalChangedLines: diff.totalChangedLines,
           hasDateNote,
+          liveCanvasKnown,
         });
 
         if (strategyDecision.strategy === "already_current" || strategyDecision.strategy === "skip_trivial") {
@@ -500,6 +523,43 @@ export async function runAutoArchitectureSync(
                 strategyReason: strategyDecision.reason,
                 liveCanvasDoc,
                 liveVerdict,
+                signal,
+                computeDiffFromBase: async (discoveredBase, discoveredMergeBase = null) => {
+                  const alreadyCovered = await isCommitAlreadyCovered(repoRoot, discoveredBase, targetCommit, {
+                    gitRunner,
+                  });
+                  if (alreadyCovered) {
+                    return {
+                      alreadyCovered: true,
+                      diff,
+                      strategyDecision: { strategy: "already_current", reason: "same_commit" },
+                    };
+                  }
+                  const computedDiff = await computeDeterministicDiff(
+                    repoRoot,
+                    {
+                      baseCommit: discoveredBase,
+                      baseMergeBase: discoveredMergeBase,
+                      targetCommit,
+                      skipPatterns: pointer.skip,
+                    },
+                    { gitRunner }
+                  );
+                  const computedStrategy = decideUpdateStrategy({
+                    baseCommit: discoveredBase,
+                    baseIsAncestorOfTarget: computedDiff.baseIsAncestorOfTarget,
+                    sameCommit: computedDiff.sameCommit,
+                    changedFiles: computedDiff.changedFiles,
+                    totalChangedLines: computedDiff.totalChangedLines,
+                    hasDateNote: true,
+                    liveCanvasKnown: true,
+                  });
+                  return {
+                    alreadyCovered: false,
+                    diff: computedDiff,
+                    strategyDecision: computedStrategy,
+                  };
+                },
                 updateStage: async (stage) => {
                   await refreshCanvasLock(documentId, lockToken, { stage }, { homeDir, now, pid });
                 },
@@ -634,6 +694,7 @@ export async function runAutoArchitectureSync(
       quietFetchFn,
       fetchLiveCanvas,
       runWorker,
+      signal,
       _followUpDepth: _followUpDepth + 1,
     });
     return {
@@ -659,11 +720,39 @@ function parseCliFlags(argv) {
       flags.owner = argv[++i] || "plugin";
     } else if (arg === "--runner") {
       flags.runner = argv[++i] || "auto";
+    } else if (arg === "--commit") {
+      flags.commit = argv[++i] || "";
+    } else if (arg === "--checked-at") {
+      flags.checkedAt = argv[++i] || "";
+    } else if (arg === "--state") {
+      flags.state = argv[++i] || "";
+    } else if (arg === "--behind-since") {
+      flags.behindSince = argv[++i] || "";
+    } else if (arg === "--title") {
+      flags.title = argv[++i] || "";
     } else if (!arg.startsWith("-")) {
       positionals.push(arg);
     }
   }
   return { positionals, flags };
+}
+
+async function resolveSeedVerdict(repoRoot, pointer, flags) {
+  const cleanCommit = validCommit(flags.commit);
+  const cleanState = VERDICT_STATES.includes(flags.state) ? flags.state : cleanCommit ? "current" : null;
+  if (!cleanState) return { verdict: null, fullCommit: null };
+  const checkedAt = validDay(flags.checkedAt) ?? localTodayIso();
+  const behindSince = cleanState === "behind" ? (validDay(flags.behindSince) ?? checkedAt) : null;
+  const fullCommit = cleanCommit ? await resolveFullCommit(repoRoot, cleanCommit).catch(() => null) : null;
+  const verdict = {
+    state: cleanState,
+    title: (typeof flags.title === "string" && flags.title.trim()) || pointer.title || basename(repoRoot),
+    checkedAt,
+    commit: cleanCommit,
+    mergeBase: cleanCommit,
+    behindSince,
+  };
+  return { verdict, fullCommit: fullCommit || cleanCommit };
 }
 
 async function runCli() {
@@ -672,19 +761,49 @@ async function runCli() {
   const target = resolve(positionals[0] || process.cwd());
 
   switch (verb) {
-    case "check": {
-      const runWorker = flags.prepareOnly
-        ? null
-        : createTwoStageWorker({ runtime: flags.runner || "auto" });
-      const res = await runAutoArchitectureSync(target, {
-        owner: flags.owner || "cli",
-        immediate: Boolean(flags.immediate),
-        retryActionable: Boolean(flags.retry),
-        skipRemoteFetch: Boolean(flags.skipRemote),
-        runWorker,
+    case "check-detached": {
+      const forwarded = [SELF_PATH, "check", target];
+      if (flags.owner) forwarded.push("--owner", flags.owner);
+      if (flags.runner) forwarded.push("--runner", flags.runner);
+      if (flags.immediate) forwarded.push("--immediate");
+      if (flags.retry) forwarded.push("--retry");
+      if (flags.skipRemote) forwarded.push("--skip-remote");
+      if (flags.prepareOnly) forwarded.push("--prepare-only");
+      const child = spawn(process.execPath, forwarded, {
+        cwd: target,
+        detached: true,
+        stdio: "ignore",
+        env: process.env,
       });
-      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-      return res.ok ? 0 : 1;
+      child.unref();
+      process.stdout.write(`${JSON.stringify({ spawned: true, pid: child.pid ?? null })}\n`);
+      return 0;
+    }
+    case "check": {
+      const controller = new AbortController();
+      const onSignal = () => {
+        if (!controller.signal.aborted) controller.abort();
+      };
+      process.once("SIGTERM", onSignal);
+      process.once("SIGINT", onSignal);
+      try {
+        const runWorker = flags.prepareOnly
+          ? null
+          : createTwoStageWorker({ runtime: flags.runner || "auto" });
+        const res = await runAutoArchitectureSync(target, {
+          owner: flags.owner || "cli",
+          immediate: Boolean(flags.immediate),
+          retryActionable: Boolean(flags.retry),
+          skipRemoteFetch: Boolean(flags.skipRemote),
+          runWorker,
+          signal: controller.signal,
+        });
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        return res.ok ? 0 : 1;
+      } finally {
+        process.removeListener("SIGTERM", onSignal);
+        process.removeListener("SIGINT", onSignal);
+      }
     }
     case "enable": {
       const repoRoot = await findGitRoot(target);
@@ -697,11 +816,37 @@ async function runCli() {
         process.stderr.write(`auto-architecture-sync enable: missing ${POINTER_RELATIVE}\n`);
         return 1;
       }
+      const { verdict, fullCommit } = await resolveSeedVerdict(repoRoot, pointer, flags);
       const saved = await setAutoUpdatePreference(pointer.documentId, {
         enabled: true,
         consentedBy: flags.owner || "cli",
-        title: pointer.title || basename(repoRoot),
+        title: (typeof flags.title === "string" && flags.title.trim()) || pointer.title || basename(repoRoot),
         clearError: true,
+        verdict,
+        lastCheckedDefaultCommit: verdict?.state === "current" ? fullCommit : null,
+      });
+      process.stdout.write(`${JSON.stringify(saved, null, 2)}\n`);
+      return 0;
+    }
+    case "record-verdict": {
+      const repoRoot = await findGitRoot(target);
+      if (!repoRoot) {
+        process.stderr.write("auto-architecture-sync record-verdict: not inside a git repository\n");
+        return 1;
+      }
+      const pointer = await readRepoPointer(repoRoot);
+      if (!pointer) {
+        process.stderr.write(`auto-architecture-sync record-verdict: missing ${POINTER_RELATIVE}\n`);
+        return 1;
+      }
+      const { verdict, fullCommit } = await resolveSeedVerdict(repoRoot, pointer, flags);
+      if (!verdict) {
+        process.stderr.write("auto-architecture-sync record-verdict: valid --state is required\n");
+        return 1;
+      }
+      const saved = await recordManualVerdict(pointer.documentId, verdict, {
+        fullCommit: verdict.state === "current" ? fullCommit : null,
+        title: verdict.title,
       });
       process.stdout.write(`${JSON.stringify(saved, null, 2)}\n`);
       return 0;
@@ -762,7 +907,7 @@ async function runCli() {
     }
     default:
       process.stderr.write(
-        "usage: auto-architecture-sync.mjs check [path] [--immediate] [--owner <name>] [--retry] | enable [path] | disable [path] | status [path] | sweep\n"
+        "usage: auto-architecture-sync.mjs check|check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] | enable [path] [--by <name>] [--commit <sha>] | disable [path] | record-verdict [path] --state <state> [--commit <sha>] | status [path] | sweep\n"
       );
       return 1;
   }

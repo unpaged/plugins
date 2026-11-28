@@ -12,8 +12,8 @@ export const EXTEND_COALESCE_MS = 120_000; // 2 minutes on subsequent commits
 export const MAX_COALESCE_MS = 180_000; // 3 minutes hard ceiling from first commit
 export const PERIODIC_CHECK_MS = 5 * 60 * 1000;
 export const LOCK_STALE_MS = 2 * 60 * 1000;
-export const LOCK_MAX_AGE_MS = 20 * 60 * 1000;
-export const WORKTREE_MAX_AGE_MS = 30 * 60 * 1000;
+export const LOCK_MAX_AGE_MS = 30 * 60 * 1000;
+export const WORKTREE_MAX_AGE_MS = 35 * 60 * 1000;
 export const LARGE_DIFF_FILE_LIMIT = 80;
 export const LARGE_DIFF_LINE_LIMIT = 4000;
 export const MAX_PATCH_PREVIEW_CHARS = 80_000;
@@ -64,7 +64,7 @@ export const TRANSIENT_ERROR_CODES = Object.freeze([
 ]);
 
 export const GIT_OR_PR_COMMAND =
-  /(?:^|[\s;&|(`])(?:git\s+(?:(?:-C|-c)\s+\S+\s+)*(?:pull|merge|push|fetch|rebase|cherry-pick|commit|reset)\b|gh\s+pr\s+(?:merge|create)\b)/;
+  /(?:^|[\s;&|(`])(?:git\s+(?:(?:-C|-c)\s+\S+\s+)*(?:pull|merge|push|fetch|rebase|cherry-pick|commit|reset)\b|gh\s+pr\s+merge\b)/;
 
 const DAY_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const COMMIT_SHAPE = /^[0-9a-f]{7,40}$/;
@@ -439,6 +439,8 @@ export function normalizeLockedSession(raw, expectedConversationId = null) {
     worktreePath,
     stage,
     expiresAt,
+    cancelled: parsed.cancelled === true,
+    cancelledAt: parsed.cancelled === true ? validIsoTimestamp(parsed.cancelledAt) : null,
   };
 }
 
@@ -507,8 +509,59 @@ export function isRetryBackoffActive(errorRecord, nowMs = Date.now()) {
   return Number.isFinite(retryMs) && nowMs < retryMs;
 }
 
+const FS_ERROR_CODES = new Set([
+  "EACCES",
+  "EPERM",
+  "ENOENT",
+  "ENOSPC",
+  "EROFS",
+  "EISDIR",
+  "ENOTDIR",
+  "EEXIST",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+]);
+
+function inferErrorSource(input, codeHint, rawMessage) {
+  const explicit =
+    typeof input === "object" && input && typeof input.source === "string"
+      ? input.source.trim().toLowerCase()
+      : "";
+  if (explicit) return explicit;
+  if (
+    typeof input === "object" &&
+    input &&
+    (Number.isFinite(Number(input.apiErrorStatus)) || typeof input.apiErrorType === "string")
+  ) {
+    return "model_api";
+  }
+  if (/^\s*git\b|\bgit\s+(?:worktree|fetch|diff|log|rev-parse|merge-base|status)\b/i.test(rawMessage)) {
+    return "git";
+  }
+  if (
+    codeHint !== "ENOENT" &&
+    (FS_ERROR_CODES.has(codeHint.toUpperCase()) ||
+      /\b(?:EACCES|EPERM|ENOSPC|EROFS|EISDIR|ENOTDIR)\b|,\s*(?:mkdir|open|unlink|rename|stat|rmdir|lstat|scandir)\b/i.test(
+        rawMessage
+      ))
+  ) {
+    return "fs";
+  }
+  if (
+    !/\bunpaged\b|\bmcp\b/i.test(rawMessage) &&
+    /\b(?:api error:\s*\d+|authentication_error|invalid_api_key|oauth token has expired|claude code.*login|anthropic)\b/i.test(
+      rawMessage
+    )
+  ) {
+    return "model_api";
+  }
+  return "unknown";
+}
+
 /**
- * Classifies background sync errors into transient (retry silently on next check)
+ * Classifies background sync errors by origin (`git`, `fs`, `model_api`,
+ * `worker_cli`, `unpaged_mcp`) into transient (retry silently on next check)
  * versus actionable (flip status light red with one clear fix).
  */
 export function classifyBackgroundError(input) {
@@ -522,54 +575,15 @@ export function classifyBackgroundError(input) {
           : String(input || "");
   const codeHint = typeof input === "object" && input && typeof input.code === "string" ? input.code.trim() : "";
   const status = typeof input === "object" && input && Number.isFinite(Number(input.status)) ? Number(input.status) : null;
+  const source = inferErrorSource(input, codeHint, rawMessage);
   const combined = `${codeHint} ${rawMessage}`.toLowerCase();
 
-  if (
-    codeHint === "auth_expired" ||
-    status === 401 ||
-    /\b(401|unauthorized|unauthenticated|authentication required|auth expired|token expired|invalid_token|sign in to unpaged|not signed in|oauth.*expired|mcp.*not authenticated)\b/i.test(
-      combined
-    )
-  ) {
-    return {
-      kind: "actionable",
-      code: "auth_expired",
-      message: "Your Unpaged sign-in expired. Sign in to resume automatic background updates.",
-      actionLabel: "Sign in to Unpaged",
-    };
-  }
-
-  if (
-    codeHint === "access_denied" ||
-    status === 403 ||
-    /\b(403|forbidden|permission denied|edit access|read-only|viewer cannot|lack[s]? access|cannot edit)\b/i.test(
-      combined
-    )
-  ) {
-    return {
-      kind: "actionable",
-      code: "access_denied",
-      message: "This Unpaged account cannot edit the architecture canvas. Ask its owner for edit access or switch accounts.",
-      actionLabel: "Check canvas access",
-    };
-  }
-
-  if (
-    codeHint === "canvas_deleted" ||
-    status === 404 ||
-    /\b(404|document not found|canvas not found|no such document|does not exist|deleted)\b/i.test(combined)
-  ) {
-    return {
-      kind: "actionable",
-      code: "canvas_deleted",
-      message: "The architecture canvas was deleted or cannot be found. Check the pointer file or create a new canvas.",
-      actionLabel: "Create architecture canvas",
-    };
-  }
-
+  // CLI binary missing is always actionable regardless of source.
   if (
     codeHint === "cli_unavailable" ||
-    /\b(enoent.*(?:claude|agy)|command not found.*(?:claude|agy)|runner unavailable)\b/i.test(combined)
+    /\b(enoent.*(?:claude|agy)|command not found.*(?:claude|agy)|(?:claude|agy)\s+cli\s+not\s+found|runner unavailable)\b/i.test(
+      combined
+    )
   ) {
     return {
       kind: "actionable",
@@ -577,6 +591,91 @@ export function classifyBackgroundError(input) {
       message: "Background architecture runner is unavailable in this environment. Run manual Update or install the CLI.",
       actionLabel: "Update canvas",
     };
+  }
+
+  // Local git or filesystem failures are NEVER Unpaged auth/access/canvas errors.
+  if (source === "git" || source === "fs") {
+    if (/\b(enotfound|eai_again|enetunreach|ehostunreach|could not resolve host|dns)\b/i.test(combined)) {
+      return {
+        kind: "transient",
+        code: "offline",
+        message: "Offline; will retry quietly when back online.",
+        actionLabel: null,
+      };
+    }
+    if (/\b(etimedout|timed? ?out|deadline exceeded|abort)\b/i.test(combined)) {
+      return {
+        kind: "transient",
+        code: "timeout",
+        message: "Background check timed out; will retry quietly on the next check.",
+        actionLabel: null,
+      };
+    }
+    return {
+      kind: "transient",
+      code: "worker_failed",
+      message:
+        source === "git"
+          ? "Local git check did not complete; will retry quietly on the next check."
+          : "Local file-system check did not complete; will retry quietly on the next check.",
+      actionLabel: null,
+    };
+  }
+
+  // Unpaged-specific actionable errors: only from Unpaged MCP (or explicit unpaged hints,
+  // never from model_api / worker_cli failures unless Unpaged is explicitly implicated).
+  const allowUnpagedActionable =
+    source === "unpaged_mcp" ||
+    codeHint === "auth_expired" ||
+    codeHint === "access_denied" ||
+    codeHint === "canvas_deleted" ||
+    (source === "unknown" && !/\b(?:api error:\s*\d+|authentication_error|git\s+|mkdir|eacces|eperm)\b/i.test(combined)) ||
+    (source === "worker_cli" && /\b(unpaged|document_get|canvas not found|document not found|sign in to unpaged)\b/i.test(combined));
+
+  if (allowUnpagedActionable) {
+    if (
+      codeHint === "auth_expired" ||
+      (source === "unpaged_mcp" && status === 401) ||
+      (source !== "model_api" &&
+        /\b(401|unauthorized|unauthenticated|authentication required|auth expired|token expired|invalid_token|sign in to unpaged|not signed in|mcp.*not authenticated)\b/i.test(
+          combined
+        ))
+    ) {
+      return {
+        kind: "actionable",
+        code: "auth_expired",
+        message: "Your Unpaged sign-in expired. Sign in to resume automatic background updates.",
+        actionLabel: "Sign in to Unpaged",
+      };
+    }
+
+    if (
+      codeHint === "access_denied" ||
+      (source === "unpaged_mcp" && status === 403) ||
+      /\b(403|forbidden|edit access|read-only|viewer cannot|lack[s]? access|cannot edit)\b/i.test(combined) ||
+      (source === "unpaged_mcp" && /\bpermission denied\b/i.test(combined))
+    ) {
+      return {
+        kind: "actionable",
+        code: "access_denied",
+        message: "This Unpaged account cannot edit the architecture canvas. Ask its owner for edit access or switch accounts.",
+        actionLabel: "Check canvas access",
+      };
+    }
+
+    if (
+      codeHint === "canvas_deleted" ||
+      (source === "unpaged_mcp" && status === 404) ||
+      /\b(404|document not found|canvas not found|no such document)\b/i.test(combined) ||
+      (source === "unpaged_mcp" && /\b(does not exist|deleted)\b/i.test(combined))
+    ) {
+      return {
+        kind: "actionable",
+        code: "canvas_deleted",
+        message: "The architecture canvas was deleted or cannot be found. Check the pointer file or create a new canvas.",
+        actionLabel: "Create architecture canvas",
+      };
+    }
   }
 
   if (
@@ -727,11 +826,15 @@ export function decideUpdateStrategy({
   changedFiles = [],
   totalChangedLines = 0,
   hasDateNote = true,
+  liveCanvasKnown = true,
   largeFileLimit = LARGE_DIFF_FILE_LIMIT,
   largeLineLimit = LARGE_DIFF_LINE_LIMIT,
 } = {}) {
   if (sameCommit) {
     return { strategy: "already_current", reason: "same_commit" };
+  }
+  if (!baseCommit && !liveCanvasKnown) {
+    return { strategy: "stage1_discover", reason: "discover_live_canvas" };
   }
   if (!hasDateNote) {
     return { strategy: "stage2_full_fallback", reason: "no_date_note" };

@@ -1,31 +1,187 @@
 // Locked-down two-stage background runners for Claude Code (`claude -p`),
-// Antigravity CLI (`agy -p`), and Antigravity Desktop (`ConversationService`
-// with automatic archival + PreToolUse session lock-down).
-// Every runner executes strictly against the clean default-branch checkout and
-// never injects turns into the engineer's active coding conversation.
+// Antigravity CLI (`agy --input-format stream-json`), and Antigravity Desktop
+// (`ConversationService` with automatic archival + fail-closed PreToolUse lock-down).
+// Every runner executes strictly against the isolated temporary default-branch
+// worktree, delivers prompts off-argv where supported (preventing E2BIG and `ps`
+// exposure), enforces single-canvas `documentId` boundaries, and never injects
+// turns into the engineer's active coding conversation.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDocumentId } from "./listen-core.mjs";
 import { localTodayIso } from "./auto-architecture-core.mjs";
 import {
+  markLockedSessionCancelled,
   registerLockedSession,
+  sharedArchitecturePaths,
   unregisterLockedSession,
 } from "./auto-architecture-store.mjs";
 import {
   buildAgyWorkerArgs,
+  buildClaudeLockedSettings,
   buildClaudeWorkerArgs,
   buildStage1Prompt,
   buildStage2Prompt,
+  capPromptForDesktopArgv,
+  extractAgyStreamResult,
+  formatAgyStreamPrompt,
   parseStage1Result,
   parseStage2Result,
 } from "./auto-architecture-worker-core.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const GUARD_SCRIPT_PATH = join(__dirname, "auto-lock-guard.mjs");
 
 const STAGE1_TIMEOUT_MS = 5 * 60 * 1000;
 const STAGE2_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_CLI_BUFFER = 16 * 1024 * 1024;
 const DESKTOP_POLL_INTERVAL_MS = 2_000;
+const KILL_ESCALATION_MS = 2_000;
+
+function killChildTree(child, sig = "SIGTERM") {
+  if (!child || !child.pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, sig);
+      return;
+    } catch {
+      // Fall back to direct child kill.
+    }
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // Already exited.
+  }
+}
+
+export function defaultSpawnCli(file, args, options = {}) {
+  const {
+    cwd,
+    env,
+    timeout = 0,
+    stdinText = null,
+    signal = null,
+    maxBuffer = MAX_CLI_BUFFER,
+  } = options;
+  return new Promise((resolvePromise) => {
+    if (signal?.aborted) {
+      resolvePromise({
+        ok: false,
+        code: 1,
+        timedOut: false,
+        aborted: true,
+        stdout: "",
+        stderr: "aborted",
+      });
+      return;
+    }
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timeoutTimer = null;
+    let killTimer = null;
+
+    const child = spawn(file, args, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+
+    function terminate(reason) {
+      if (reason === "timeout") timedOut = true;
+      if (reason === "abort") aborted = true;
+      killChildTree(child, "SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => killChildTree(child, "SIGKILL"), KILL_ESCALATION_MS);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+      }
+    }
+
+    function cleanupListeners() {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolvePromise(result);
+    }
+
+    const onAbort = () => terminate("abort");
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (timeout > 0) {
+      timeoutTimer = setTimeout(() => terminate("timeout"), timeout);
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+    }
+
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      const len = Buffer.byteLength(chunk, "utf8");
+      if (stdoutBytes + len <= maxBuffer) {
+        stdout += chunk;
+        stdoutBytes += len;
+      }
+    });
+    child.stderr?.on("data", (chunk) => {
+      const len = Buffer.byteLength(chunk, "utf8");
+      if (stderrBytes + len <= maxBuffer) {
+        stderr += chunk;
+        stderrBytes += len;
+      }
+    });
+
+    child.on("error", (error) => {
+      finish({
+        ok: false,
+        code: error?.code === "ENOENT" ? "ENOENT" : typeof error?.code === "number" ? error.code : 1,
+        timedOut,
+        aborted,
+        stdout,
+        stderr: stderr || error?.message || String(error),
+      });
+    });
+
+    child.on("close", (code, sig) => {
+      const ok = !timedOut && !aborted && code === 0;
+      finish({
+        ok,
+        code: code ?? (sig ? 1 : 0),
+        timedOut,
+        aborted,
+        stdout,
+        stderr,
+      });
+    });
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      if (typeof stdinText === "string" && stdinText.length > 0) {
+        child.stdin.end(stdinText, "utf8");
+      } else {
+        child.stdin.end();
+      }
+    }
+  });
+}
 
 function defaultExecFile(file, args, options) {
   return new Promise((resolvePromise) => {
@@ -51,98 +207,242 @@ function defaultExecFile(file, args, options) {
   });
 }
 
-function extractCliFailureMessage(res, binaryName) {
+function makeTaggedError(message, { source = "worker_cli", code = null, status = null, apiErrorStatus = null, apiErrorType = null } = {}) {
+  const err = new Error(message);
+  if (source) err.source = source;
+  if (code) err.code = code;
+  if (Number.isFinite(status)) err.status = status;
+  if (Number.isFinite(apiErrorStatus)) err.apiErrorStatus = apiErrorStatus;
+  if (apiErrorType) err.apiErrorType = apiErrorType;
+  return err;
+}
+
+function extractCliFailureError(res, binaryName) {
   if (res.code === "ENOENT") {
-    return `${binaryName} CLI not found (ENOENT: runner unavailable)`;
+    return makeTaggedError(`${binaryName} CLI not found (ENOENT: runner unavailable)`, {
+      source: "worker_cli",
+      code: "cli_unavailable",
+    });
   }
   if (res.timedOut) {
-    return `${binaryName} background worker timed out`;
+    return makeTaggedError(`${binaryName} background worker timed out`, {
+      source: "worker_cli",
+      code: "timeout",
+    });
+  }
+  if (res.aborted) {
+    return makeTaggedError(`${binaryName} background worker aborted`, {
+      source: "worker_cli",
+      code: "timeout",
+    });
   }
   const stdoutTrim = (res.stdout || "").trim();
   if (stdoutTrim) {
+    // Try Agy stream-json envelope first, then plain JSON envelope.
+    const streamResult = binaryName === "agy" ? extractAgyStreamResult(stdoutTrim) : null;
+    if (streamResult && streamResult.error) {
+      return makeTaggedError(String(streamResult.error), { source: "model_api" });
+    }
     try {
       const parsed = JSON.parse(stdoutTrim);
-      if (parsed?.error) return String(parsed.error);
-      if (parsed?.is_error && parsed?.result) return String(parsed.result);
+      const apiStatus = Number.isFinite(Number(parsed?.api_error_status)) ? Number(parsed.api_error_status) : null;
+      const apiType = typeof parsed?.api_error_type === "string" ? parsed.api_error_type : null;
+      if (parsed?.error) {
+        return makeTaggedError(String(parsed.error), {
+          source: apiStatus !== null || apiType ? "model_api" : "worker_cli",
+          apiErrorStatus: apiStatus,
+          apiErrorType: apiType,
+        });
+      }
+      if (parsed?.is_error && parsed?.result) {
+        return makeTaggedError(String(parsed.result), {
+          source: apiStatus !== null || apiType ? "model_api" : "worker_cli",
+          apiErrorStatus: apiStatus,
+          apiErrorType: apiType,
+        });
+      }
     } catch {
       // Fall through to stderr/stdout snippet.
     }
   }
-  return (res.stderr || stdoutTrim || `${binaryName} exited with code ${res.code}`).slice(0, 400);
+  const snippet = (res.stderr || stdoutTrim || `${binaryName} exited with code ${res.code}`).slice(0, 400);
+  const isModelApi = /\b(?:api error:\s*\d+|authentication_error|invalid_api_key|anthropic)\b/i.test(snippet);
+  return makeTaggedError(snippet, { source: isModelApi ? "model_api" : "worker_cli" });
+}
+
+async function createEphemeralPolicy({ documentId, worktreePath, stage, timeoutMs, homeDir }) {
+  if (!isDocumentId(documentId) || !worktreePath) return null;
+  const policyId = `policy-${process.pid}-${randomBytes(6).toString("hex")}`;
+  await registerLockedSession(
+    policyId,
+    { documentId, worktreePath, stage, ttlMs: timeoutMs + 60_000 },
+    { homeDir }
+  );
+  const { lockedSessionsDir } = sharedArchitecturePaths(homeDir);
+  return {
+    policyId,
+    policyPath: join(lockedSessionsDir, `${policyId}.json`),
+  };
 }
 
 /**
  * Runs a locked-down headless Claude Code worker (`claude -p --restricted ...`)
- * pointed strictly at `worktreePath` with zero shell or local-edit tools.
+ * pointed strictly at the isolated `worktreePath` with zero shell or local-edit
+ * tools, prompt piped via stdin (zero argv exposure / E2BIG), and an ephemeral
+ * `--settings` `PreToolUse` guard enforcing exact single-canvas `documentId`
+ * and canonical worktree read confinement.
  */
 export async function runClaudeHeadless({
   stage = "stage1",
   prompt,
+  documentId = null,
   worktreePath,
   model = null,
   timeoutMs = stage === "stage2" ? STAGE2_TIMEOUT_MS : STAGE1_TIMEOUT_MS,
   claudeBin = process.env.UNPAGED_CLAUDE_BIN || "claude",
-  execFn = defaultExecFile,
+  guardScriptPath = GUARD_SCRIPT_PATH,
+  nodeBin = process.execPath || "node",
+  homeDir = homedir(),
+  execFn = defaultSpawnCli,
+  signal = null,
   env = process.env,
 } = {}) {
-  const args = buildClaudeWorkerArgs({ stage, prompt, model });
-  const res = await execFn(claudeBin, args, {
-    cwd: worktreePath,
-    timeout: timeoutMs,
-    env: { ...env, UNPAGED_AUTO_ARCH_WORKER: "1" },
-  });
-  if (!res.ok) {
-    return { ok: false, error: new Error(extractCliFailureMessage(res, "claude")), raw: res.stdout };
+  if (typeof prompt !== "string" || !prompt.trim()) {
+    return { ok: false, error: makeTaggedError("prompt is required", { source: "worker_cli" }), raw: "" };
   }
-  // Check if Claude JSON envelope itself reports is_error.
+  if (execFn === defaultSpawnCli && !isDocumentId(documentId)) {
+    return {
+      ok: false,
+      error: makeTaggedError("Valid documentId is required to enforce single-canvas lock-down", { source: "worker_cli" }),
+      raw: "",
+    };
+  }
+
+  let policy = null;
+  let settings = null;
+  if (isDocumentId(documentId) && worktreePath) {
+    policy = await createEphemeralPolicy({ documentId, worktreePath, stage, timeoutMs, homeDir });
+    settings = buildClaudeLockedSettings({ guardScriptPath, nodeBin });
+  }
+
+  const args = buildClaudeWorkerArgs({ stage, model, settings });
+  const childEnv = {
+    ...env,
+    UNPAGED_AUTO_ARCH_WORKER: "1",
+    ...(policy ? { UNPAGED_AUTO_LOCK_POLICY_FILE: policy.policyPath } : {}),
+  };
+
   try {
-    const envJson = JSON.parse((res.stdout || "").trim());
-    if (envJson?.is_error) {
-      return { ok: false, error: new Error(String(envJson.result || envJson.error || "claude worker error")), raw: res.stdout };
+    const res = await execFn(claudeBin, args, {
+      cwd: worktreePath,
+      timeout: timeoutMs,
+      env: childEnv,
+      stdinText: prompt,
+      signal,
+    });
+    if (!res.ok) {
+      return { ok: false, error: extractCliFailureError(res, "claude"), raw: res.stdout };
     }
-  } catch {
-    // Non-JSON text output handled by structured parser downstream.
+    try {
+      const envJson = JSON.parse((res.stdout || "").trim());
+      if (envJson?.is_error) {
+        const apiStatus = Number.isFinite(Number(envJson.api_error_status)) ? Number(envJson.api_error_status) : null;
+        const apiType = typeof envJson.api_error_type === "string" ? envJson.api_error_type : null;
+        return {
+          ok: false,
+          error: makeTaggedError(String(envJson.result || envJson.error || "claude worker error"), {
+            source: apiStatus !== null || apiType ? "model_api" : "worker_cli",
+            apiErrorStatus: apiStatus,
+            apiErrorType: apiType,
+          }),
+          raw: res.stdout,
+        };
+      }
+    } catch {
+      // Non-JSON text output handled by structured parser downstream.
+    }
+    return { ok: true, raw: res.stdout };
+  } finally {
+    if (policy) {
+      await unregisterLockedSession(policy.policyId, { homeDir }).catch(() => {});
+    }
   }
-  return { ok: true, raw: res.stdout };
 }
 
 /**
- * Runs a locked-down headless Antigravity CLI worker (`agy -p --settings ...`)
- * with command(*), write_file(*), read_url(*), and execute_url(*) denied.
+ * Runs a locked-down headless Antigravity CLI worker (`agy --input-format
+ * stream-json --output-format stream-json --settings ...`) with prompt piped
+ * via NDJSON stdin, deny-overrides for shell/writes/web, and an active
+ * `UNPAGED_AUTO_LOCK_POLICY_FILE` enforced by `auto-lock-guard.mjs`.
  */
 export async function runAgyHeadless({
   stage = "stage1",
   prompt,
+  documentId = null,
   worktreePath,
   model = null,
   timeoutMs = stage === "stage2" ? STAGE2_TIMEOUT_MS : STAGE1_TIMEOUT_MS,
   agyBin = process.env.UNPAGED_AGY_BIN || "agy",
-  execFn = defaultExecFile,
+  homeDir = homedir(),
+  execFn = defaultSpawnCli,
+  signal = null,
   env = process.env,
 } = {}) {
+  if (typeof prompt !== "string" || !prompt.trim()) {
+    return { ok: false, error: makeTaggedError("prompt is required", { source: "worker_cli" }), raw: "" };
+  }
+  if (execFn === defaultSpawnCli && !isDocumentId(documentId)) {
+    return {
+      ok: false,
+      error: makeTaggedError("Valid documentId is required to enforce single-canvas lock-down", { source: "worker_cli" }),
+      raw: "",
+    };
+  }
+
+  let policy = null;
+  if (isDocumentId(documentId) && worktreePath) {
+    policy = await createEphemeralPolicy({ documentId, worktreePath, stage, timeoutMs, homeDir });
+  }
+
   const timeoutFlag = `${Math.max(1, Math.ceil(timeoutMs / 60_000))}m`;
-  const args = buildAgyWorkerArgs({ stage, prompt, worktreePath, model, timeout: timeoutFlag });
-  const res = await execFn(agyBin, args, {
-    cwd: worktreePath,
-    timeout: timeoutMs + 15_000,
-    env: { ...env, UNPAGED_AUTO_ARCH_WORKER: "1" },
-  });
-  if (!res.ok) {
-    return { ok: false, error: new Error(extractCliFailureMessage(res, "agy")), raw: res.stdout };
-  }
+  const args = buildAgyWorkerArgs({ stage, worktreePath, model, timeout: timeoutFlag });
+  const stdinText = formatAgyStreamPrompt(prompt);
+  const childEnv = {
+    ...env,
+    UNPAGED_AUTO_ARCH_WORKER: "1",
+    ...(policy ? { UNPAGED_AUTO_LOCK_POLICY_FILE: policy.policyPath } : {}),
+  };
+
   try {
-    const envJson = JSON.parse((res.stdout || "").trim());
-    if (envJson?.status && envJson.status !== "SUCCESS") {
-      return {
-        ok: false,
-        error: new Error(String(envJson.error || `agy worker ended with status ${envJson.status}`)),
-        raw: res.stdout,
-      };
+    const res = await execFn(agyBin, args, {
+      cwd: worktreePath,
+      timeout: timeoutMs + 15_000,
+      env: childEnv,
+      stdinText,
+      signal,
+    });
+    if (!res.ok) {
+      return { ok: false, error: extractCliFailureError(res, "agy"), raw: res.stdout };
     }
-  } catch {
-    // Parsed downstream.
+    const streamRes = extractAgyStreamResult(res.stdout || "");
+    if (streamRes) {
+      if (streamRes.status && streamRes.status !== "SUCCESS") {
+        return {
+          ok: false,
+          error: makeTaggedError(String(streamRes.error || `agy worker ended with status ${streamRes.status}`), {
+            source: "model_api",
+          }),
+          raw: res.stdout,
+        };
+      }
+      return { ok: true, raw: typeof streamRes.response === "string" ? streamRes.response : res.stdout };
+    }
+    return { ok: true, raw: res.stdout };
+  } finally {
+    if (policy) {
+      await unregisterLockedSession(policy.policyId, { homeDir }).catch(() => {});
+    }
   }
-  return { ok: true, raw: res.stdout };
 }
 
 async function callConversationService(
@@ -159,7 +459,11 @@ async function callConversationService(
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 200)}`);
+    const err = makeTaggedError(`ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 200)}`, {
+      source: "worker_cli",
+      status: res.status,
+    });
+    throw err;
   }
   return text.trim() ? JSON.parse(text) : {};
 }
@@ -168,14 +472,17 @@ async function defaultSendDesktopMessage(conversationId, message, { projectId = 
   const exe = env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
   const file = exe || "agentapi";
   const isDirectAgentApi = !exe || basename(exe).toLowerCase().startsWith("agentapi");
+  const safeMessage = capPromptForDesktopArgv(message);
   const args = isDirectAgentApi
-    ? ["send-message", conversationId, message]
-    : ["agentapi", "send-message", conversationId, message];
+    ? ["send-message", conversationId, safeMessage]
+    : ["agentapi", "send-message", conversationId, safeMessage];
   const childEnv = { ...env };
   if (projectId) childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
   const res = await execFn(file, args, { env: childEnv, timeout: 30_000 });
   if (!res.ok) {
-    throw new Error(`agentapi send-message failed: ${res.stderr || res.stdout || res.code}`);
+    throw makeTaggedError(`agentapi send-message failed: ${res.stderr || res.stdout || res.code}`, {
+      source: "worker_cli",
+    });
   }
   return res.stdout;
 }
@@ -216,10 +523,13 @@ async function readLastAssistantResponseFromTranscript(conversationId, { appData
  * 1. Creates an idle conversation with no initial prompt.
  * 2. Registers its `conversationId` in `~/.unpaged/architecture/locked-sessions/`
  *    so the `PreToolUse` hook enforces read-only + single-canvas bounds with zero race.
- * 3. Sends the prompt via `agentapi send-message`.
- * 4. Polls `GetConversation` until `RUN_STATE_IDLE` (or timeout).
- * 5. In `finally`, auto-archives the conversation (`annotations.archived = true`)
- *    and removes the locked-session entry.
+ * 3. Sends the bounded prompt via `agentapi send-message`.
+ * 4. Polls `GetConversation` until `RUN_STATE_IDLE` (or timeout/abort).
+ * 5. In `finally`:
+ *    - If confirmed idle: archives the conversation and unregisters the lock record.
+ *    - If timed out, cancelled, or still running: marks the lock record `cancelled`
+ *      immediately (fail-closed!), requests deletion/archival, and ONLY removes the
+ *      lock record once the conversation is confirmed idle or deleted.
  */
 export async function runAntigravityDesktopConversation({
   stage = "stage1",
@@ -240,13 +550,22 @@ export async function runAntigravityDesktopConversation({
   readTranscriptFn = readLastAssistantResponseFromTranscript,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = () => Date.now(),
+  signal = null,
   env = process.env,
 } = {}) {
   if (!lsAddress || !csrfToken) {
-    return { ok: false, error: new Error("Antigravity Desktop ConversationService unavailable (runner unavailable)") };
+    return {
+      ok: false,
+      error: makeTaggedError("Antigravity Desktop ConversationService unavailable (runner unavailable)", {
+        source: "worker_cli",
+        code: "cli_unavailable",
+      }),
+    };
   }
 
   let conversationId = null;
+  let messageSent = false;
+  let confirmedIdle = false;
   try {
     const createBody = {
       title: String(title || "Unpaged Architecture Auto-update").slice(0, 120),
@@ -264,7 +583,7 @@ export async function runAntigravityDesktopConversation({
     });
     conversationId = created?.conversation?.id || created?.id || null;
     if (!conversationId) {
-      return { ok: false, error: new Error("CreateConversation returned no conversation id") };
+      return { ok: false, error: makeTaggedError("CreateConversation returned no conversation id", { source: "worker_cli" }) };
     }
 
     // Register lock-down record BEFORE sending the prompt (zero PreToolUse race!).
@@ -274,13 +593,22 @@ export async function runAntigravityDesktopConversation({
       { homeDir, now }
     );
 
-    await sendMessageFn(conversationId, prompt, { projectId, env });
+    const boundedPrompt = capPromptForDesktopArgv(prompt);
+    await sendMessageFn(conversationId, boundedPrompt, { projectId, env });
+    messageSent = true;
     const sendCompletedAt = now();
 
     const deadline = sendCompletedAt + timeoutMs;
     let sawRunning = false;
     let lastState = null;
     while (now() < deadline) {
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          conversationId,
+          error: makeTaggedError("Background architecture conversation aborted", { source: "worker_cli", code: "timeout" }),
+        };
+      }
       await sleepFn(pollIntervalMs);
       const got = await callConversationService({
         lsAddress,
@@ -299,6 +627,7 @@ export async function runAntigravityDesktopConversation({
       if (runState === "RUN_STATE_IDLE") {
         const transcriptText = await readTranscriptFn(conversationId, { appDataDir, homeDir });
         if (sawRunning || transcriptText.trim() || now() - sendCompletedAt >= idleGraceMs) {
+          confirmedIdle = true;
           return {
             ok: true,
             conversationId,
@@ -307,24 +636,84 @@ export async function runAntigravityDesktopConversation({
         }
       }
       if (runState === "RUN_STATE_CANCELLING") {
-        return { ok: false, conversationId, error: new Error("Background architecture conversation was cancelled") };
+        return {
+          ok: false,
+          conversationId,
+          error: makeTaggedError("Background architecture conversation was cancelled", { source: "worker_cli" }),
+        };
       }
     }
-    return { ok: false, conversationId, error: new Error("Background architecture conversation timed out") };
+    return {
+      ok: false,
+      conversationId,
+      error: makeTaggedError("Background architecture conversation timed out", { source: "worker_cli", code: "timeout" }),
+    };
   } catch (err) {
-    return { ok: false, conversationId, error: err instanceof Error ? err : new Error(String(err)) };
+    const wrapped = err instanceof Error ? err : makeTaggedError(String(err), { source: "worker_cli" });
+    return { ok: false, conversationId, error: wrapped };
   } finally {
     if (conversationId) {
-      await callConversationService({
-        lsAddress,
-        csrfToken,
-        method: "UpdateConversation",
-        body: { conversationId, annotations: { archived: true } },
-        fetchFn,
-      }).catch(() => {});
-      await unregisterLockedSession(conversationId, { homeDir }).catch(() => {});
+      if (confirmedIdle || !messageSent) {
+        await callConversationService({
+          lsAddress,
+          csrfToken,
+          method: "UpdateConversation",
+          body: { conversationId, annotations: { archived: true } },
+          fetchFn,
+        }).catch(() => {});
+        await unregisterLockedSession(conversationId, { homeDir }).catch(() => {});
+      } else {
+        // Fail CLOSED immediately before any network call: even if the runaway
+        // conversation continues invoking tools, auto-lock-guard.mjs denies them.
+        await markLockedSessionCancelled(conversationId, { homeDir, now }).catch(() => {});
+        await callConversationService({
+          lsAddress,
+          csrfToken,
+          method: "UpdateConversation",
+          body: { conversationId, annotations: { archived: true } },
+          fetchFn,
+        }).catch(() => {});
+        let safeToUnregister = false;
+        const deleted = await callConversationService({
+          lsAddress,
+          csrfToken,
+          method: "DeleteConversation",
+          body: { conversationId },
+          fetchFn,
+        })
+          .then(() => true)
+          .catch(() => false);
+        try {
+          const check = await callConversationService({
+            lsAddress,
+            csrfToken,
+            method: "GetConversation",
+            body: { conversationId },
+            fetchFn,
+          });
+          const rs = check?.conversation?.state?.runState || check?.state?.runState || "";
+          if (rs === "RUN_STATE_IDLE") {
+            safeToUnregister = true;
+          }
+        } catch (err) {
+          // 404 after DeleteConversation confirms the conversation is gone.
+          if (deleted && err?.status === 404) {
+            safeToUnregister = true;
+          }
+        }
+        if (safeToUnregister) {
+          await unregisterLockedSession(conversationId, { homeDir }).catch(() => {});
+        }
+      }
     }
   }
+}
+
+function errorFromStructuredVerdict(parsed) {
+  const source = parsed?.errorSource || "unpaged_mcp";
+  const code = parsed?.errorCode || null;
+  const msg = parsed?.reason || parsed?.summary || "Unpaged MCP tool returned an error";
+  return makeTaggedError(msg, { source, code });
 }
 
 /**
@@ -339,7 +728,7 @@ export function createTwoStageWorker({
   agyModelStage1 = null,
   agyModelStage2 = null,
   desktopConfig = {},
-  execFn = defaultExecFile,
+  execFn = defaultSpawnCli,
   fetchFn = fetch,
   sendMessageFn = defaultSendDesktopMessage,
   readTranscriptFn = readLastAssistantResponseFromTranscript,
@@ -347,7 +736,7 @@ export function createTwoStageWorker({
   now = () => Date.now(),
   env = process.env,
 } = {}) {
-  async function invokeStage({ stage, prompt, documentId, worktreePath, title }) {
+  async function invokeStage({ stage, prompt, documentId, worktreePath, title, signal }) {
     const chosen =
       runtime !== "auto"
         ? runtime
@@ -359,9 +748,12 @@ export function createTwoStageWorker({
       return runClaudeHeadless({
         stage,
         prompt,
+        documentId,
         worktreePath,
         model: stage === "stage1" ? claudeModelStage1 : claudeModelStage2,
+        homeDir,
         execFn,
+        signal,
         env,
       });
     }
@@ -369,9 +761,12 @@ export function createTwoStageWorker({
       return runAgyHeadless({
         stage,
         prompt,
+        documentId,
         worktreePath,
         model: stage === "stage1" ? agyModelStage1 : agyModelStage2,
+        homeDir,
         execFn,
+        signal,
         env,
       });
     }
@@ -392,36 +787,137 @@ export function createTwoStageWorker({
         readTranscriptFn,
         sleepFn,
         now,
+        signal,
         env,
       });
       if (!desktopRes.ok && /ConversationService unavailable/i.test(desktopRes.error?.message || "")) {
         return runAgyHeadless({
           stage,
           prompt,
+          documentId,
           worktreePath,
           model: stage === "stage1" ? agyModelStage1 : agyModelStage2,
+          homeDir,
           execFn,
+          signal,
           env,
         });
       }
       return desktopRes;
     }
-    return { ok: false, error: new Error(`Unsupported background worker runtime: ${chosen}`) };
+    return {
+      ok: false,
+      error: makeTaggedError(`Unsupported background worker runtime: ${chosen}`, { source: "worker_cli" }),
+    };
   }
 
   return async function runTwoStageWorker(ctx) {
     const today = localTodayIso(now());
     const repoTitle = ctx.pointer?.title || basename(ctx.repoRoot || "repository");
+    let activeStrategy = ctx.strategy;
+    let activeDiff = ctx.diff;
     let stage1Reason = "";
 
-    if (ctx.strategy === "stage1_diff") {
+    // When no local baseCommit was cached yet and live canvas wasn't pre-fetched,
+    // use lightweight Stage 1 to inspect the canvas commit note first before
+    // deciding whether a diff or whole-canvas Stage 2 is even needed.
+    if (activeStrategy === "stage1_discover") {
+      const discoverPrompt = buildStage1Prompt({
+        documentId: ctx.documentId,
+        worktreePath: ctx.worktreePath,
+        defaultBranch: ctx.defaultBranch || "main",
+        shortTargetCommit: ctx.shortTargetCommit,
+        today,
+        mode: "discover",
+        diff: activeDiff,
+        skipPatterns: ctx.pointer?.skip || [],
+      });
+      const discoverRun = await invokeStage({
+        stage: "stage1",
+        prompt: discoverPrompt,
+        documentId: ctx.documentId,
+        worktreePath: ctx.worktreePath,
+        title: `Auto-check · ${repoTitle}`,
+        signal: ctx.signal,
+      });
+      if (!discoverRun.ok) {
+        return { error: discoverRun.error };
+      }
+      const parsedDiscover = parseStage1Result(discoverRun.raw, {
+        fallbackCommit: ctx.shortTargetCommit,
+        fallbackDay: today,
+      });
+      if (!parsedDiscover) {
+        return { error: makeTaggedError("Stage 1 discovery worker returned malformed result", { source: "worker_cli" }) };
+      }
+      if (parsedDiscover.verdict === "error") {
+        return { error: errorFromStructuredVerdict(parsedDiscover) };
+      }
+      if (parsedDiscover.verdict === "already_synced") {
+        return {
+          outcome: "teammate_synced",
+          summary: parsedDiscover.summary || `Already updated on canvas (${parsedDiscover.commit || ctx.shortTargetCommit}) · 0 edits`,
+          verdict: {
+            state: parsedDiscover.state,
+            checkedAt: parsedDiscover.checkedAt,
+            commit: parsedDiscover.commit,
+            mergeBase: parsedDiscover.commit,
+            behindSince: parsedDiscover.behindSince,
+          },
+          stageRan: "stage1",
+        };
+      }
+      if (parsedDiscover.verdict === "discovered_base" && parsedDiscover.canvasCommit && typeof ctx.computeDiffFromBase === "function") {
+        const computed = await ctx.computeDiffFromBase(parsedDiscover.canvasCommit, parsedDiscover.canvasMergeBase);
+        if (computed.alreadyCovered || computed.strategyDecision.strategy === "already_current") {
+          return {
+            outcome: "teammate_synced",
+            summary: `Already updated on canvas (${parsedDiscover.canvasCommit}) · 0 edits`,
+            verdict: {
+              state: parsedDiscover.state,
+              checkedAt: parsedDiscover.checkedAt || today,
+              commit: parsedDiscover.canvasCommit,
+              mergeBase: parsedDiscover.canvasMergeBase || parsedDiscover.canvasCommit,
+              behindSince: parsedDiscover.behindSince,
+            },
+            stageRan: "stage1",
+          };
+        }
+        if (computed.strategyDecision.strategy === "skip_trivial") {
+          return {
+            outcome: "skipped_trivial",
+            summary: `Changed only skipped files (${ctx.shortTargetCommit})`,
+            verdict: {
+              state: parsedDiscover.state,
+              checkedAt: today,
+              commit: ctx.shortTargetCommit,
+              mergeBase: ctx.shortTargetCommit,
+              behindSince: parsedDiscover.behindSince,
+            },
+            stageRan: "stage1",
+          };
+        }
+        activeDiff = computed.diff;
+        activeStrategy = computed.strategyDecision.strategy;
+      } else {
+        // Missing date note or unresolved base -> fall back to whole-canvas Stage 2.
+        stage1Reason = parsedDiscover.reason || "Canvas has no prior compared commit note";
+        activeStrategy = "stage2_full_fallback";
+        if (typeof ctx.updateStage === "function") {
+          await ctx.updateStage("stage2");
+        }
+      }
+    }
+
+    if (activeStrategy === "stage1_diff") {
       const s1Prompt = buildStage1Prompt({
         documentId: ctx.documentId,
         worktreePath: ctx.worktreePath,
         defaultBranch: ctx.defaultBranch || "main",
         shortTargetCommit: ctx.shortTargetCommit,
         today,
-        diff: ctx.diff,
+        mode: "diff",
+        diff: activeDiff,
         skipPatterns: ctx.pointer?.skip || [],
       });
       const s1Run = await invokeStage({
@@ -430,6 +926,7 @@ export function createTwoStageWorker({
         documentId: ctx.documentId,
         worktreePath: ctx.worktreePath,
         title: `Auto-check · ${repoTitle}`,
+        signal: ctx.signal,
       });
       if (!s1Run.ok) {
         return { error: s1Run.error };
@@ -439,7 +936,10 @@ export function createTwoStageWorker({
         fallbackDay: today,
       });
       if (!parsed1) {
-        return { error: new Error("Stage 1 worker returned malformed triage result") };
+        return { error: makeTaggedError("Stage 1 worker returned malformed triage result", { source: "worker_cli" }) };
+      }
+      if (parsed1.verdict === "error") {
+        return { error: errorFromStructuredVerdict(parsed1) };
       }
 
       if (parsed1.verdict === "already_synced") {
@@ -479,7 +979,7 @@ export function createTwoStageWorker({
       }
     }
 
-    const s2Mode = ctx.strategy === "stage2_full_fallback" ? "whole_canvas" : "incremental";
+    const s2Mode = activeStrategy === "stage2_full_fallback" ? "whole_canvas" : "incremental";
     const s2Prompt = buildStage2Prompt({
       documentId: ctx.documentId,
       worktreePath: ctx.worktreePath,
@@ -487,7 +987,7 @@ export function createTwoStageWorker({
       shortTargetCommit: ctx.shortTargetCommit,
       today,
       mode: s2Mode,
-      diff: ctx.diff,
+      diff: activeDiff,
       stage1Reason,
       skipPatterns: ctx.pointer?.skip || [],
     });
@@ -498,6 +998,7 @@ export function createTwoStageWorker({
       documentId: ctx.documentId,
       worktreePath: ctx.worktreePath,
       title: `Auto-update · ${repoTitle}`,
+      signal: ctx.signal,
     });
     if (!s2Run.ok) {
       return { error: s2Run.error };
@@ -508,7 +1009,10 @@ export function createTwoStageWorker({
       fallbackDay: today,
     });
     if (!parsed2) {
-      return { error: new Error("Stage 2 worker returned malformed update result") };
+      return { error: makeTaggedError("Stage 2 worker returned malformed update result", { source: "worker_cli" }) };
+    }
+    if (parsed2.verdict === "error") {
+      return { error: errorFromStructuredVerdict(parsed2) };
     }
 
     const outcome =

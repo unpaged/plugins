@@ -576,7 +576,7 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(paneTexts).toContain('clean snapshot of the default branch')
     expect(paneTexts).toContain('Never runs terminal commands')
     await pane.press({ key: 'confirm-auto' })
-    await until(() => w.calls.process.some(p => p.argv.includes('check')))
+    await until(() => w.calls.process.some(p => p.argv.includes('check-detached')))
     await pane.unmount()
 
     expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: true, autoConsented: true }))
@@ -585,8 +585,8 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(w.calls.toasts).toEqual([])
     expect(w.calls.process.map(p => p.argv)).toEqual(
       expect.arrayContaining([
-        expect.arrayContaining(['enable']),
-        expect.arrayContaining(['check', '--runner', 'claude']),
+        expect.arrayContaining(['enable', '--commit', 'abc1234']),
+        expect.arrayContaining(['check-detached', '--runner', 'claude']),
       ]),
     )
 
@@ -602,7 +602,7 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(w.calls.panes.length).toBe(panesBefore)
   })
 
-  test('creating a new canvas automatically turns Auto-update on', async ($, on) => {
+  test('creating a new canvas automatically turns Auto-update on and seeds the baseline commit', async ($, on) => {
     const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
     repo(on, w, { pointer: false })
     await start($, w)
@@ -610,7 +610,40 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     w.files.set(POINTER, pointerFor())
     await $.tool.call({ tool: REPORT, documentId: ARCH, state: 'current', checkedAt: '2026-11-10', commit: 'ddd4444', autoEnable: true } as never)
     expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: true, autoConsented: true }))
-    expect(w.calls.process.some(p => p.argv.includes('enable') && p.argv.includes('create'))).toBe(true)
+    expect(w.calls.process.some(p => p.argv.includes('enable') && p.argv.includes('create') && p.argv.includes('ddd4444'))).toBe(true)
+  })
+
+  test('reporting a newly-discovered teammate pointer without autoEnable NEVER bypasses consent', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
+    repo(on, w, { pointer: false })
+    await start($, w)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'none' }))
+    // Teammate pointer appears mid-session (e.g. git checkout main), then Create step 1 reports existing canvas WITHOUT autoEnable.
+    w.files.set(POINTER, pointerFor())
+    await $.tool.call({ tool: REPORT, documentId: ARCH, state: 'current', checkedAt: '2026-11-10', commit: 'eee5555' } as never)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: false, autoConsented: false }))
+    expect(w.calls.process.some(p => p.argv.includes('enable'))).toBe(false)
+  })
+
+  test('turning Auto-update on refuses cleanly and rolls back when Node is missing on PATH', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' }, noNode: true })
+    repo(on, w)
+    w.store.set(`architecture:${ARCH}`, verdict())
+    await start($, w)
+    await press($, 'arch-auto')
+    const pane = await $.ui.mount({
+      plugin: 'unpaged',
+      surface: 'terminal',
+      component: 'Pane',
+      props: paneProps('Auto-update Architecture'),
+      requestId: 'unpaged-auto-consent',
+    })
+    await pane.press({ key: 'confirm-auto' })
+    await until(() => w.calls.toasts.length > 0)
+    await pane.unmount()
+
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: false, autoConsented: false }))
+    expect(w.calls.toasts.at(-1)).toContain('Node.js 22')
   })
 
   test('mirrors an active shared lock from Antigravity as blinking yellow and surfaces only actionable errors in red', async ($, on) => {
@@ -697,12 +730,15 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
       }),
     )
     await start($, w)
-    await until(() => w.calls.process.some(p => p.argv.includes('check')))
-    const beforeCount = w.calls.process.filter(p => p.argv.includes('check')).length
+    await until(() => w.calls.process.some(p => p.argv.includes('check-detached')))
+    const beforeCount = w.calls.process.filter(p => p.argv.includes('check-detached')).length
     expect(beforeCount).toBeGreaterThanOrEqual(1)
+    // Opening a PR must NOT start a background check!
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --title "feat"' } as never)
+    expect(w.calls.process.filter(p => p.argv.includes('check-detached')).length).toBe(beforeCount)
     await $.tool.call({ tool: 'Bash', command: 'git pull origin main' } as never)
-    await until(() => w.calls.process.filter(p => p.argv.includes('check')).length > beforeCount)
-    expect(w.calls.process.filter(p => p.argv.includes('check')).length).toBeGreaterThan(beforeCount)
+    await until(() => w.calls.process.filter(p => p.argv.includes('check-detached')).length > beforeCount)
+    expect(w.calls.process.filter(p => p.argv.includes('check-detached')).length).toBeGreaterThan(beforeCount)
     expect(w.calls.submits).toEqual([])
     expect(w.calls.toasts).toEqual([])
   })

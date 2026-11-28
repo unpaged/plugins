@@ -293,7 +293,9 @@ export async function computeDeterministicDiff(
 ) {
   const fullTarget = await resolveFullCommit(repoRoot, targetCommit, { gitRunner });
   if (!fullTarget) {
-    throw new Error("invalid_target_commit");
+    const err = new Error("git rev-parse failed: invalid_target_commit");
+    err.source = "git";
+    throw err;
   }
   const shortRes = await gitRunner(repoRoot, ["rev-parse", "--short", fullTarget]);
   const shortTargetCommit = shortRes.ok ? validCommit(shortRes.stdout.trim()) ?? fullTarget.slice(0, 7) : fullTarget.slice(0, 7);
@@ -445,11 +447,12 @@ export async function computeDeterministicDiff(
 }
 
 /**
- * Prepares a clean snapshot at `targetCommit`. When the open workspace is on
- * another branch or has uncommitted edits (or `forceTempWorktree` is true),
- * creates a detached temporary worktree inside ~/.unpaged/architecture/worktrees/
- * (mode 0700, outside the repository) with hooks disabled and returns a cleanup
- * function guaranteed to remove it and prune git metadata.
+ * Prepares a clean snapshot at `targetCommit`. Always creates a detached
+ * temporary worktree inside ~/.unpaged/architecture/worktrees/ (mode 0700,
+ * outside the repository) with hooks disabled, so gitignored files such as
+ * `.env` and concurrent edits in the user's live checkout are never exposed
+ * to the background worker. Returns a cleanup function guaranteed to remove
+ * the worktree and prune git metadata.
  */
 export async function createCleanCheckout(
   repoRoot,
@@ -457,7 +460,6 @@ export async function createCleanCheckout(
   {
     documentId = "canvas",
     homeDir = homedir(),
-    forceTempWorktree = false,
     pid = process.pid,
     now = () => Date.now(),
     gitRunner = runGit,
@@ -465,18 +467,11 @@ export async function createCleanCheckout(
 ) {
   const fullTarget = await resolveFullCommit(repoRoot, targetCommit, { gitRunner });
   if (!fullTarget) {
-    throw new Error("invalid_target_commit");
+    const err = new Error("git rev-parse failed: invalid_target_commit");
+    err.source = "git";
+    throw err;
   }
   const workspaceState = await inspectWorkspaceState(repoRoot, fullTarget, { gitRunner });
-  if (!forceTempWorktree && workspaceState.isCleanAtTarget) {
-    return {
-      path: resolve(repoRoot),
-      isTemp: false,
-      metaPath: null,
-      workspaceState,
-      cleanup: async () => {},
-    };
-  }
 
   const { worktreesDir, emptyHooksDir } = sharedArchitecturePaths(homeDir);
   await mkdir(worktreesDir, { recursive: true, mode: 0o700 });
@@ -514,7 +509,9 @@ export async function createCleanCheckout(
   if (!addRes.ok) {
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
     await rm(metaPath, { force: true }).catch(() => {});
-    throw new Error(`git worktree add failed: ${addRes.stderr.trim() || addRes.code}`);
+    const err = new Error(`git worktree add failed: ${addRes.stderr.trim() || addRes.code}`);
+    err.source = "git";
+    throw err;
   }
 
   let cleaned = false;

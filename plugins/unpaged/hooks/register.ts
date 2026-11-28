@@ -845,11 +845,14 @@ const light = atom({ plugin: 'unpaged', key: 'architecture' } as const, null as 
 
 // Module records: the pointer the working folder holds, the last verdict,
 // the Auto-update snapshot, and the comparison under way. The atom is the line's view of them.
+const AUTO_WATCH_MS = 3000
 let pointer: Pointer | null = null
 let verdict: Verdict | null = null
 let currentAuto: AutoSnapshot = { ...DEFAULT_AUTO }
 let blink: { cancel: () => void } | null = null
 let autoScheduler: { cancel: () => void } | null = null
+let autoWatch: { cancel: () => void } | null = null
+let autoWatchGraceTicks = 0
 let backgroundChecking = false
 /**
  * The comparison under way: what the line showed before, whether the turn
@@ -1205,13 +1208,81 @@ function pickNewerVerdict(local: Verdict | null, shared: Verdict | null): Verdic
   return local
 }
 
+function verdictCliArgs(v: Verdict | null): string[] {
+  if (!v) return []
+  const args: string[] = ['--state', v.state]
+  if (v.commit) args.push('--commit', v.commit)
+  if (v.checkedAt) args.push('--checked-at', v.checkedAt)
+  if (v.behindSince) args.push('--behind-since', v.behindSince)
+  if (v.title) args.push('--title', v.title)
+  return args
+}
+
+async function mirrorVerdictToShared($: Api, reported: Verdict) {
+  if (!currentAuto.autoUpdate) return
+  const home = await resolveHomeDir($)
+  const root = await repositoryRoot($)
+  if (!home || !root) return
+  await $.process
+    .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'record-verdict', root, ...verdictCliArgs(reported)], {
+      timeoutMs: 10000,
+    })
+    .catch(() => undefined)
+}
+
 async function setAutoUpdate(
   $: Api,
   found: Pointer,
   enabled: boolean,
   consentedBy: string,
-  { triggerImmediate = false } = {},
-) {
+  { triggerImmediate = false, seedVerdict = null }: { triggerImmediate?: boolean; seedVerdict?: Verdict | null } = {},
+): Promise<boolean> {
+  const home = await resolveHomeDir($)
+  const root = await repositoryRoot($)
+  if (enabled) {
+    const baseVerdict = seedVerdict ?? verdict
+    const ran =
+      home && root
+        ? await $.process
+            .run(
+              [
+                'node',
+                `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                'enable',
+                root,
+                '--by',
+                consentedBy,
+                ...verdictCliArgs(baseVerdict),
+              ],
+              { timeoutMs: 10000 },
+            )
+            .catch(() => null)
+        : null
+    if (!ran || ran.exitCode !== 0) {
+      const reason =
+        ran?.exitCode === 127
+          ? 'Could not turn on Auto-update: Node.js 22 or newer is required on PATH.'
+          : !home || !root
+            ? 'Could not turn on Auto-update: repository root or home directory is unavailable.'
+            : 'Could not turn on Auto-update: background sync script failed.'
+      currentAuto = { ...currentAuto, autoUpdate: false, running: false }
+      if (!comparing) {
+        await update($, light, () => lightFrom(found, verdict, currentAuto))
+      }
+      $.ui.toast(reason, { timeoutMs: 10000 })
+      return false
+    }
+  } else if (home && root) {
+    const ran = await $.process
+      .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'disable', root], {
+        timeoutMs: 10000,
+      })
+      .catch(() => null)
+    if (!ran || ran.exitCode !== 0) {
+      $.ui.toast('Turned Auto-update off in this session, but could not update shared state on disk.', { timeoutMs: 8000 })
+    }
+  }
+
   const nextAuto: AutoSnapshot = {
     ...currentAuto,
     autoUpdate: enabled,
@@ -1231,36 +1302,49 @@ async function setAutoUpdate(
     await update($, light, () => lightFrom(found, verdict, currentAuto))
   }
 
-  const home = await resolveHomeDir($)
-  const root = await repositoryRoot($)
-  if (home && root) {
-    if (enabled) {
-      await $.process
-        .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'enable', root, '--by', consentedBy], {
-          timeoutMs: 10000,
-        })
-        .catch(() => undefined)
-    } else {
-      await $.process
-        .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'disable', root], {
-          timeoutMs: 10000,
-        })
-        .catch(() => undefined)
-    }
-  }
-
   if (enabled) {
     startAutoScheduler($)
     if (triggerImmediate) {
       void triggerQuietBackgroundCheck($, { immediate: true, retryActionable: true, repoRootOverride: root })
     }
   }
+  return true
+}
+
+function stopAutoWatch() {
+  autoWatch?.cancel()
+  autoWatch = null
+  autoWatchGraceTicks = 0
+}
+
+function startAutoWatch($: Api, graceTicks = 0) {
+  if (graceTicks > autoWatchGraceTicks) autoWatchGraceTicks = graceTicks
+  if (autoWatch) return
+  autoWatch = $.clock.every(AUTO_WATCH_MS, () => {
+    if (!pointer || comparing) {
+      stopAutoWatch()
+      return
+    }
+    void refresh($)
+      .then(() => {
+        if (currentAuto.running) {
+          autoWatchGraceTicks = 0
+        } else if (autoWatchGraceTicks > 0) {
+          autoWatchGraceTicks -= 1
+        } else {
+          stopAutoWatch()
+        }
+      })
+      .catch(() => undefined)
+  })
 }
 
 /**
- * Triggers a quiet locked-down background architecture check on the default
- * branch. Never injects a prompt into the active coding chat and stays
- * completely silent on success or transient retries.
+ * Spawns a detached, locked-down background architecture check on the default
+ * branch (`check-detached` exits in <50 ms so the host's 600 s process ceiling
+ * and `session.end` never kill a long-running worker mid-edit). Never injects
+ * a prompt into the active coding chat and stays completely silent on success
+ * or transient retries.
  */
 async function triggerQuietBackgroundCheck(
   $: Api,
@@ -1282,55 +1366,73 @@ async function triggerQuietBackgroundCheck(
   }
   await update($, light, () => lightFrom(found, verdict, currentAuto)).catch(() => undefined)
   startBlinking($)
+  let spawnedOk = false
+  let exitCode: number | null = null
   try {
-    if (immediate && retryActionable) {
-      await $.process
-        .run(
-          [
-            'node',
-            `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
-            'check',
-            root,
-            '--owner',
-            'claude',
-            '--runner',
-            'claude',
-            '--immediate',
-            '--retry',
-          ],
-          { timeoutMs: 600_000 },
-        )
-        .catch(() => undefined)
-    } else if (immediate) {
-      await $.process
-        .run(
-          [
-            'node',
-            `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
-            'check',
-            root,
-            '--owner',
-            'claude',
-            '--runner',
-            'claude',
-            '--immediate',
-          ],
-          { timeoutMs: 600_000 },
-        )
-        .catch(() => undefined)
-    } else {
-      await $.process
-        .run(
-          ['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'check', root, '--owner', 'claude', '--runner', 'claude'],
-          { timeoutMs: 600_000 },
-        )
-        .catch(() => undefined)
-    }
+    const ran =
+      immediate && retryActionable
+        ? await $.process
+            .run(
+              [
+                'node',
+                `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                'check-detached',
+                root,
+                '--owner',
+                'claude',
+                '--runner',
+                'claude',
+                '--immediate',
+                '--retry',
+              ],
+              { timeoutMs: 10_000 },
+            )
+            .catch(() => null)
+        : immediate
+          ? await $.process
+              .run(
+                [
+                  'node',
+                  `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                  'check-detached',
+                  root,
+                  '--owner',
+                  'claude',
+                  '--runner',
+                  'claude',
+                  '--immediate',
+                ],
+                { timeoutMs: 10_000 },
+              )
+              .catch(() => null)
+          : await $.process
+              .run(
+                ['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'check-detached', root, '--owner', 'claude', '--runner', 'claude'],
+                { timeoutMs: 10_000 },
+              )
+              .catch(() => null)
+    exitCode = ran?.exitCode ?? null
+    spawnedOk = exitCode === 0
   } finally {
     backgroundChecking = false
     if (!comparing) {
-      await refresh($).catch(() => undefined)
-      if (!currentAuto.running) stopBlinking()
+      if (!spawnedOk) {
+        const message =
+          exitCode === 127
+            ? 'Auto-update needs Node.js 22 or newer on PATH.'
+            : 'Could not launch the background Auto-update check.'
+        currentAuto = { ...currentAuto, running: false, attentionMessage: message }
+        stopBlinking()
+        stopAutoWatch()
+        await update($, light, () => lightFrom(found, verdict, currentAuto)).catch(() => undefined)
+      } else {
+        await refresh($).catch(() => undefined)
+        // Watch for a few ticks even if the detached child is still finishing
+        // git fetch before writing its lock file, so the line starts blinking
+        // as soon as the lock appears and settles as soon as it clears.
+        startAutoWatch($, currentAuto.running ? 0 : 4)
+        if (!currentAuto.running) stopBlinking()
+      }
     }
   }
 }
@@ -1409,13 +1511,21 @@ async function refresh($: Api) {
   currentAuto = autoLoaded.auto
   if (!comparing) {
     await update($, light, () => lightFrom(found, verdict, currentAuto))
-    if (currentAuto.running) startBlinking($)
-    else stopBlinking()
+    if (currentAuto.running) {
+      startBlinking($)
+      startAutoWatch($)
+    } else {
+      stopBlinking()
+      if (autoWatchGraceTicks === 0) stopAutoWatch()
+    }
   }
   const probed = await probe($, found)
   if (!probed || pointer?.documentId !== found.documentId) return
   verdict = probed
   await $.store.set(storedVerdictFor(found.documentId), probed).catch(() => undefined)
+  if (currentAuto.autoUpdate) {
+    await mirrorVerdictToShared($, probed)
+  }
   if (!comparing) await update($, light, () => lightFrom(found, probed, currentAuto))
 }
 
@@ -1484,7 +1594,7 @@ async function giveUp($: Api, why: string) {
 }
 
 /** A verdict the command reported: kept on this machine, drawn, and said. */
-async function settleVerdict($: Api, found: Pointer, reported: Verdict) {
+async function settleVerdict($: Api, found: Pointer, reported: Verdict, { skipSharedMirror = false } = {}) {
   verdict = reported
   comparing = null
   if (reported.state !== 'lost' && currentAuto.attentionMessage) {
@@ -1492,6 +1602,9 @@ async function settleVerdict($: Api, found: Pointer, reported: Verdict) {
   }
   stopBlinking()
   await $.store.set(storedVerdictFor(reported.documentId), reported).catch(() => undefined)
+  if (!skipSharedMirror && currentAuto.autoUpdate) {
+    await mirrorVerdictToShared($, reported)
+  }
   await update($, light, () => lightFrom(found, reported, currentAuto))
 }
 
@@ -1674,6 +1787,7 @@ async function helperRunning($: Api) {
 function stopArchitecture() {
   stopBlinking()
   stopAutoScheduler()
+  stopAutoWatch()
 }
 
 export const register: Register = on => {
@@ -1691,7 +1805,6 @@ export const register: Register = on => {
     const documentId = text(input.documentId)
     if (!isDocumentId(documentId)) return { result: 'architecture_report: documentId must be the canvas id the pointer file names.' }
     if (!isVerdictState(input.state)) return { result: 'architecture_report: state must be current, behind or lost.' }
-    const hadPointerBefore = pointer !== null && pointer.documentId === documentId
     // The pointer may have just been written (create) or changed: read it again.
     pointer = await readPointer($)
     if (!pointer || pointer.documentId !== documentId) {
@@ -1707,10 +1820,12 @@ export const register: Register = on => {
       behindSince: input.state === 'behind' ? (day(input.behindSince) ?? checkedAt) : null,
       reportedAt: new Date(await $.clock.now()).toISOString(),
     }
-    await settleVerdict($, pointer, reported)
-    // Creating a new canvas turns Auto-update on automatically for this machine.
-    if ((input.autoEnable === true || !hadPointerBefore) && input.state === 'current') {
-      await setAutoUpdate($, pointer, true, 'create', { triggerImmediate: false })
+    const willAutoEnable = input.autoEnable === true && input.state === 'current'
+    await settleVerdict($, pointer, reported, { skipSharedMirror: willAutoEnable })
+    // Only explicit Create (`autoEnable: true`) turns Auto-update on automatically;
+    // reporting a newly-discovered teammate pointer must stay opted out until confirmed.
+    if (willAutoEnable) {
+      await setAutoUpdate($, pointer, true, 'create', { triggerImmediate: false, seedVerdict: reported })
     }
     const l = lightFrom(pointer, reported, currentAuto)
     return { result: `Reported. The line above the prompt now shows the architecture document as: ${describeLight(l, await $.clock.now())}.` }

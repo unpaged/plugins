@@ -48,6 +48,8 @@ export function world(
     revokeRule?: 'allow' | 'ask' | 'deny'
     /** No `hostname` program, as on some Linux images: `uname -n` answers instead. */
     noHostname?: boolean
+    /** Simulate Node.js missing from PATH (auto-architecture-sync exits 127). */
+    noNode?: boolean
     /** The rules on document_get: allowed lets the plugin read the architecture canvas's date note at session start; `ask` (the default) leaves it unread. */
     docRule?: 'allow' | 'ask' | 'deny'
     /** What document_get answers: the whiteboard, or an error saying it is not found. */
@@ -143,6 +145,9 @@ export function world(
     const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (argv[0] === 'hostname') return settings.noHostname ? ok('', 127) : ok('testbox.local\n')
     if (argv[0] === 'uname' && argv[1] === '-n') return ok('linuxbox\n')
+    if (argv[0] === 'node' && argv[1]?.endsWith('auto-architecture-sync.mjs')) {
+      return settings.noNode ? ok('', 127) : ok('{"ok":true}\n', 0)
+    }
     return ok('', 127)
   })
   on('mcp.connect', () => ({ value: { isConnected: true, server: 'unpaged' } }))

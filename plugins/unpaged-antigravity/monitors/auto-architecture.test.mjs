@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +46,7 @@ import { runAutoArchitectureSync } from "./auto-architecture-sync.mjs";
 
 const DOC_1 = "21655eba-fa32-4a7d-8249-4ee28c8f1157";
 const CORE_PATH = fileURLToPath(new URL("./auto-architecture-core.mjs", import.meta.url));
+const SYNC_CLI_PATH = fileURLToPath(new URL("./auto-architecture-sync.mjs", import.meta.url));
 
 async function withTempDir(fn) {
   const dir = await mkdtemp(join(tmpdir(), "unpaged-auto-arch-"));
@@ -140,6 +141,7 @@ test("pure pointer, branch, skip-pattern, and command trigger validation enforce
   assert.equal(shouldTriggerCheckForCommand("git pull --rebase"), true);
   assert.equal(shouldTriggerCheckForCommand("gh pr merge 42 --merge"), true);
   assert.equal(shouldTriggerCheckForCommand("git -C /repo fetch origin"), true);
+  assert.equal(shouldTriggerCheckForCommand("gh pr create --title 'feat'"), false);
   assert.equal(shouldTriggerCheckForCommand("gh pr create --dry-run"), false);
   assert.equal(shouldTriggerCheckForCommand("git status"), false);
 });
@@ -179,11 +181,40 @@ test("computeCoalesceWindow bundles rapid commits within 2-3 minutes without sta
   assert.equal(ready.pending.targetCommit, c3);
 });
 
-test("classifyBackgroundError separates transient retries from actionable attention states", () => {
-  assert.equal(classifyBackgroundError("HTTP 401 Unauthorized: token expired").kind, "actionable");
+test("classifyBackgroundError separates transient retries from actionable attention states by error origin", () => {
+  assert.equal(classifyBackgroundError({ source: "unpaged_mcp", status: 401, message: "Unauthorized" }).kind, "actionable");
+  assert.equal(classifyBackgroundError({ source: "unpaged_mcp", status: 401, message: "Unauthorized" }).code, "auth_expired");
   assert.equal(classifyBackgroundError("HTTP 401 Unauthorized: token expired").code, "auth_expired");
   assert.equal(classifyBackgroundError("403 Forbidden: viewer cannot edit canvas").code, "access_denied");
   assert.equal(classifyBackgroundError("404 Document not found").code, "canvas_deleted");
+
+  // Model API, git, and filesystem errors MUST NEVER be misclassified as Unpaged errors!
+  const claudeOAuth401 = classifyBackgroundError(
+    'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired"}}'
+  );
+  assert.equal(claudeOAuth401.kind, "transient");
+  assert.equal(claudeOAuth401.code, "worker_failed");
+
+  const modelApiTagged = classifyBackgroundError({
+    source: "model_api",
+    apiErrorStatus: 401,
+    apiErrorType: "authentication_error",
+    message: "401 Unauthorized: OAuth token has expired",
+  });
+  assert.equal(modelApiTagged.kind, "transient");
+  assert.equal(modelApiTagged.code, "worker_failed");
+
+  const gitDoesNotExist = classifyBackgroundError(
+    "git worktree add failed: fatal: '/tmp/wt/demo' does not exist"
+  );
+  assert.equal(gitDoesNotExist.kind, "transient");
+  assert.equal(gitDoesNotExist.code, "worker_failed");
+
+  const fsEacces = classifyBackgroundError(
+    "EACCES: permission denied, mkdir '/home/dev/.unpaged/architecture/worktrees'"
+  );
+  assert.equal(fsEacces.kind, "transient");
+  assert.equal(fsEacces.code, "worker_failed");
 
   const rateLimit = classifyBackgroundError("429 Too Many Requests: rate limit exceeded");
   assert.equal(rateLimit.kind, "transient");
@@ -661,13 +692,147 @@ test("history rewrite (unreachable previous commit after force-push) falls back 
   });
 });
 
-test("shared Phase 1 auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {
+test("clean main checkout still uses an isolated detached temp worktree so gitignored .env files never leak", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    // Add .gitignore + gitignored .env directly inside the clean main checkout!
+    await writeFile(join(seedDir, ".gitignore"), ".env\n", "utf8");
+    git(seedDir, "add", ".gitignore");
+    git(seedDir, "commit", "-m", "chore: ignore env files");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    git(cloneDir, "pull", "--quiet", "origin", "main");
+    await writeFile(join(cloneDir, ".env"), "SECRET_KEY=super-secret-value\n", "utf8");
+
+    // Verify cloneDir looks clean to `git status --porcelain` AND is at origin/main HEAD.
+    assert.equal(git(cloneDir, "status", "--porcelain", "--untracked-files=normal"), "");
+
+    const now = () => Date.parse("2026-11-29T10:00:00Z");
+    await setAutoUpdatePreference(
+      DOC_1,
+      {
+        enabled: true,
+        consentedBy: "create",
+        title: "demo-app",
+        verdict: { state: "current", checkedAt: "2026-11-29", commit: baseCommit.slice(0, 7) },
+        lastCheckedDefaultCommit: baseCommit,
+      },
+      { homeDir, now }
+    );
+
+    let workerCwd = null;
+    let sawEnvInWorker = true;
+    const res = await runAutoArchitectureSync(cloneDir, {
+      homeDir,
+      now,
+      immediate: true,
+      runWorker: async (ctx) => {
+        workerCwd = ctx.worktreePath;
+        assert.equal(ctx.usedTempWorktree, true, "must ALWAYS isolate in a detached temp worktree");
+        assert.notEqual(ctx.worktreePath, cloneDir);
+        try {
+          await access(join(ctx.worktreePath, ".env"));
+          sawEnvInWorker = true;
+        } catch {
+          sawEnvInWorker = false;
+        }
+        return { outcome: "holds", verdict: { state: "current", checkedAt: "2026-11-29", commit: ctx.shortTargetCommit } };
+      },
+    });
+    assert.equal(res.outcome, "holds");
+    assert.equal(sawEnvInWorker, false, "gitignored .env MUST NOT exist inside worker checkout");
+    await assert.rejects(() => access(workerCwd), "temp worktree must be removed after run");
+    // Original .env in user's checkout stays untouched!
+    assert.equal(await readFile(join(cloneDir, ".env"), "utf8"), "SECRET_KEY=super-secret-value\n");
+  });
+});
+
+test("CLI enable --commit seeds baseline so first check is zero AI cost and subsequent diffs run Stage 1 (not whole-canvas Stage 2)", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+
+    // 1. Enable with --commit from Create -> first check at same commit is already_up_to_date (zero AI cost).
+    const enableRes = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "enable", cloneDir, "--by", "create", "--commit", baseCommit.slice(0, 7), "--checked-at", "2026-11-29", "--state", "current"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(enableRes.status, 0, enableRes.stderr);
+
+    const firstCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(firstCheck.status, 0, firstCheck.stderr);
+    const firstJson = JSON.parse(firstCheck.stdout);
+    assert.equal(firstJson.outcome, "already_up_to_date");
+    assert.equal(firstJson.zeroAiCost, true);
+
+    // 2. Small commit lands -> prepares stage1_diff (NOT stage2_full_fallback) in an isolated temp worktree.
+    await writeFile(join(seedDir, "src", "feature.ts"), "export const feat = 1;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: small change");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const c2 = git(seedDir, "rev-parse", "HEAD");
+
+    const secondCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(secondCheck.status, 0, secondCheck.stderr);
+    const secondJson = JSON.parse(secondCheck.stdout);
+    assert.equal(secondJson.outcome, "prepared");
+    assert.equal(secondJson.strategy, "stage1_diff");
+    assert.equal(secondJson.usedTempWorktree, true);
+
+    // 3. record-verdict seeds c2 so the next check is again already_up_to_date!
+    const recordRes = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "record-verdict", cloneDir, "--state", "current", "--commit", c2.slice(0, 7), "--checked-at", "2026-11-29"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(recordRes.status, 0, recordRes.stderr);
+    const thirdCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(JSON.parse(thirdCheck.stdout).outcome, "already_up_to_date");
+
+    // 4. Fresh clone enabling without a prior verdict uses lightweight stage1_discover (not stage2_full_fallback).
+    const freshHome = join(dir, "fresh-home");
+    const freshEnv = { ...process.env, HOME: freshHome, USERPROFILE: freshHome };
+    assert.equal(
+      spawnSync(process.execPath, [SYNC_CLI_PATH, "enable", cloneDir, "--by", "user"], { env: freshEnv, encoding: "utf8" }).status,
+      0
+    );
+    const discoverCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env: freshEnv, encoding: "utf8" }
+    );
+    assert.equal(discoverCheck.status, 0, discoverCheck.stderr);
+    const discoverJson = JSON.parse(discoverCheck.stdout);
+    assert.equal(discoverJson.outcome, "prepared");
+    assert.equal(discoverJson.strategy, "stage1_discover");
+    assert.equal(discoverJson.strategyReason, "discover_live_canvas");
+  });
+});
+
+test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [
     "auto-architecture-core.mjs",
     "auto-architecture-store.mjs",
     "auto-architecture-git.mjs",
     "auto-architecture-sync.mjs",
+    "auto-architecture-worker-core.mjs",
+    "auto-architecture-worker.mjs",
+    "auto-lock-guard.mjs",
   ];
   for (const name of files) {
     const a = await readFile(join(repoRoot, "plugins", "unpaged-antigravity", "monitors", name), "utf8");

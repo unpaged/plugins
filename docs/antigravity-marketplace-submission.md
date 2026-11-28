@@ -10,7 +10,7 @@ Reference answers for submitting `plugins/unpaged-antigravity` to the Google Ant
 | Display name | Unpaged |
 | Repository | https://github.com/unpaged/plugins |
 | Plugin path in repository | `plugins/unpaged-antigravity` |
-| Version | `0.5.0` (passes `agy plugin validate --strict` with zero warnings) |
+| Version | `0.9.0` (passes `agy plugin validate --strict` with zero warnings) |
 | Homepage | https://unpaged.io |
 | Privacy policy | https://unpaged.io/privacy |
 | Terms of service | https://unpaged.io/terms |
@@ -22,7 +22,7 @@ Reference answers for submitting `plugins/unpaged-antigravity` to the Google Ant
 
 ## Short description
 
-Visual plans, architecture documents, and whiteboards on Unpaged — render plans as interactive canvases, keep repository architecture docs in step with the code from a native side panel, attach Can view invite links to GitHub PRs, receive @agent comments, keep Decision logs, and compile as-built records.
+Visual plans, architecture documents, and whiteboards on Unpaged — render plans as interactive canvases, keep repository architecture docs in step with the code via manual checks or opt-in background Auto-update from a native side panel, attach Can view invite links to GitHub PRs, receive @agent comments, keep Decision logs, and compile as-built records.
 
 ## What it does (long)
 
@@ -50,6 +50,7 @@ Unpaged for Google Antigravity turns implementation plans and system architectur
   - `https://mcp.unpaged.io/mcp` (MCP tools via OAuth 2.0) and `https://mcp.unpaged.io/events/poll` (short authenticated HTTPS polls per armed canvas using a receive-only, canvas-scoped listener key).
   - When a plan includes existing mock pictures and the user's account has Premium, mock files/screenshots upload via one-time ten-minute signed links to Unpaged's picture-upload Cloud Function (`europe-west1-knowledgegraph-72939.cloudfunctions.net`), and picture URLs are fetched by Unpaged's server.
   - When a GitHub pull request exists or is created for the branch, `gh pr view` / `gh pr edit` updates only a bounded `<!-- unpaged-plan:start --> ... <!-- unpaged-plan:end -->` preview block in the PR description.
+  - When a repository is opted into Architecture **Auto-update**, `monitors/auto-architecture-sync.mjs` runs non-interactive `git fetch` against the repository's configured `origin` remote and its locked-down background worker invokes your Antigravity/Claude model backend and Unpaged MCP.
 - **Local storage:** Per-canvas receive-only listener keys at `~/.gemini/unpaged/listeners/<documentId>.json`, poll cursors at `~/.gemini/unpaged/monitors/<documentId>.json`, listener ownership records at `~/.gemini/unpaged/monitors/ownership/<documentId>.json`, architecture verdicts and active-run states at `~/.gemini/unpaged/architecture/`, branch-to-plan records at `~/.gemini/unpaged/plans/`, and shared Auto-update preferences, single-owner locks, follow-up queues, locked-session records, and temporary clean worktrees under `~/.unpaged/architecture/` (all mode `0600` files in mode `0700` dirs, written atomically via temp file + rename; temporary worktrees are deleted immediately after each run and swept if orphaned). The plugin reads no other credential stores and sends no telemetry.
 - **Local sockets & sidecar UI:** While a canvas is armed, `monitors/listen.mjs` holds a majority (three of five) of deterministic loopback-only TCP ports on `127.0.0.1` (in `20000–59999`, derived from the canvas ID and state directory) so a single local listener owns each canvas. The **Unpaged Architecture** sidecar (`sidecars/architecture/server.mjs`) binds strictly to `127.0.0.1`, requires Antigravity's `X-Sidecar-Token` on all POST requests, enforces active-workspace repository checks on every action, and holds no Unpaged OAuth tokens.
 - **Hooks (`hooks.json`):** Registers `SessionStart` (`monitors/session-start.mjs`, zero-token attention-only banner plus detached check for opted-in repos), `PreToolUse` (`monitors/auto-lock-guard.mjs`, returning `{"decision":"allow"}` immediately for normal chats and enforcing canonical worktree-only reads + single-canvas Unpaged MCP allowlists for registered background runs), and `PostToolUse` on `run_command` (`monitors/post-command-check.mjs`, triggering a non-blocking check after git/PR commands only for opted-in repos).

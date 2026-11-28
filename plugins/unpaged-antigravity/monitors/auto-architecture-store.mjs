@@ -4,7 +4,7 @@
 // coalescing, active locks, and verdicts stay in sync across tools and worktrees.
 
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isDocumentId } from "./listen-core.mjs";
@@ -18,10 +18,13 @@ import {
   normalizeLockRecord,
   normalizeLockedSession,
   normalizeSharedState,
+  normalizeVerdictPayload,
+  validCommit,
 } from "./auto-architecture-core.mjs";
 
 const MAX_STORE_BYTES = 256 * 1024;
 const SAFE_CONV_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+export const LOCKED_SESSION_SWEEP_GRACE_MS = 24 * 60 * 60 * 1000;
 
 export function sharedArchitecturePaths(homeDir = homedir()) {
   const rootDir = join(homeDir, SHARED_ARCH_DIR_RELATIVE);
@@ -113,7 +116,15 @@ export async function updateSharedState(
 
 export async function setAutoUpdatePreference(
   documentId,
-  { enabled, consentedBy = "user", title = null, defaultBranch = null, clearError = false } = {},
+  {
+    enabled,
+    consentedBy = "user",
+    title = null,
+    defaultBranch = null,
+    clearError = false,
+    verdict = null,
+    lastCheckedDefaultCommit = null,
+  } = {},
   { homeDir = homedir(), now = () => Date.now(), pid = process.pid } = {}
 ) {
   return updateSharedState(
@@ -133,10 +144,72 @@ export async function setAutoUpdatePreference(
       } else {
         next.pending = null;
       }
+      const normalizedVerdict = verdict ? normalizeVerdictPayload({ ...verdict, reportedAt: verdict.reportedAt || nowIso }) : null;
+      if (normalizedVerdict) {
+        next.verdict = normalizedVerdict;
+        next.lastCheckedAt = nowIso;
+        if (normalizedVerdict.title) next.title = normalizedVerdict.title;
+      }
+      const cleanChecked = validCommit(lastCheckedDefaultCommit);
+      if (cleanChecked) {
+        next.lastCheckedDefaultCommit = cleanChecked;
+        next.lastSeenDefaultCommit = cleanChecked;
+      }
       return next;
     },
     { homeDir, now, pid, defaults: { title, defaultBranch } }
   );
+}
+
+export async function recordManualVerdict(
+  documentId,
+  verdict,
+  {
+    fullCommit = null,
+    defaultBranch = null,
+    title = null,
+    homeDir = homedir(),
+    now = () => Date.now(),
+    pid = process.pid,
+  } = {}
+) {
+  const nowIso = new Date(now()).toISOString();
+  const normalizedVerdict = normalizeVerdictPayload({
+    ...(verdict && typeof verdict === "object" ? verdict : {}),
+    title: verdict?.title || title || null,
+    reportedAt: verdict?.reportedAt || nowIso,
+  });
+  if (!normalizedVerdict) return null;
+  const saved = await updateSharedState(
+    documentId,
+    (current) => {
+      const cleanFull = validCommit(fullCommit);
+      const next = {
+        ...current,
+        title: normalizedVerdict.title || title || current.title,
+        defaultBranch: defaultBranch || current.defaultBranch,
+        verdict: normalizedVerdict,
+        lastCheckedAt: nowIso,
+        error: normalizedVerdict.state === "lost" ? current.error : null,
+      };
+      if (cleanFull) {
+        next.lastCheckedDefaultCommit = cleanFull;
+        next.lastSeenDefaultCommit = cleanFull;
+        if (next.pending?.targetCommit === cleanFull) {
+          next.pending = null;
+        }
+      }
+      return next;
+    },
+    { homeDir, now, pid, defaults: { title: normalizedVerdict.title || title, defaultBranch } }
+  );
+  await mirrorLegacyGeminiVerdict(documentId, normalizedVerdict, {
+    homeDir,
+    now,
+    pid,
+    title: normalizedVerdict.title || title,
+  }).catch(() => {});
+  return saved;
 }
 
 /**
@@ -395,6 +468,30 @@ export async function registerLockedSession(
   return record;
 }
 
+export async function markLockedSessionCancelled(
+  conversationId,
+  { homeDir = homedir(), now = () => Date.now(), pid = process.pid } = {}
+) {
+  if (typeof conversationId !== "string" || !SAFE_CONV_ID.test(conversationId)) return null;
+  const { lockedSessionsDir } = sharedArchitecturePaths(homeDir);
+  const full = join(lockedSessionsDir, `${conversationId}.json`);
+  try {
+    const raw = await readBoundedText(full);
+    const existing = raw ? normalizeLockedSession(raw, conversationId) : null;
+    if (!existing) return null;
+    const nowIso = new Date(now()).toISOString();
+    const updated = {
+      ...existing,
+      cancelled: true,
+      cancelledAt: nowIso,
+    };
+    await writeAtomicPrivateJson(full, updated, { pid });
+    return updated;
+  } catch {
+    return null;
+  }
+}
+
 export async function inspectLockedSession(conversationId, { homeDir = homedir(), now = () => Date.now() } = {}) {
   if (typeof conversationId !== "string" || !SAFE_CONV_ID.test(conversationId)) {
     return { status: "none", session: null };
@@ -405,6 +502,7 @@ export async function inspectLockedSession(conversationId, { homeDir = homedir()
     if (!raw) return { status: "corrupt", session: null };
     const record = normalizeLockedSession(raw, conversationId);
     if (!record) return { status: "corrupt", session: null };
+    if (record.cancelled) return { status: "cancelled", session: null };
     if (now() >= Date.parse(record.expiresAt)) return { status: "expired", session: null };
     return { status: "locked", session: record };
   } catch (error) {
@@ -424,7 +522,11 @@ export async function unregisterLockedSession(conversationId, { homeDir = homedi
   await rm(join(lockedSessionsDir, `${conversationId}.json`), { force: true }).catch(() => {});
 }
 
-export async function sweepStaleLockedSessions({ homeDir = homedir(), now = () => Date.now() } = {}) {
+export async function sweepStaleLockedSessions({
+  homeDir = homedir(),
+  now = () => Date.now(),
+  graceMs = LOCKED_SESSION_SWEEP_GRACE_MS,
+} = {}) {
   const { lockedSessionsDir } = sharedArchitecturePaths(homeDir);
   let entries;
   try {
@@ -434,19 +536,29 @@ export async function sweepStaleLockedSessions({ homeDir = homedir(), now = () =
   }
   let removed = 0;
   const nowMs = now();
+  const safeGrace = Math.max(0, Number(graceMs) || 0);
   for (const name of entries) {
     if (!name.endsWith(".json")) continue;
     const full = join(lockedSessionsDir, name);
     try {
       const raw = await readBoundedText(full);
       const record = raw ? normalizeLockedSession(raw) : null;
-      if (!record || nowMs >= Date.parse(record.expiresAt)) {
-        await rm(full, { force: true });
-        removed += 1;
+      if (record) {
+        // Retain expired/cancelled records for graceMs (default 24h) so a runaway
+        // background conversation remains fail-closed in auto-lock-guard.mjs.
+        if (nowMs >= Date.parse(record.expiresAt) + safeGrace) {
+          await rm(full, { force: true });
+          removed += 1;
+        }
+      } else {
+        const st = await stat(full);
+        if (nowMs - st.mtimeMs >= safeGrace) {
+          await rm(full, { force: true });
+          removed += 1;
+        }
       }
     } catch {
-      await rm(full, { force: true }).catch(() => {});
-      removed += 1;
+      // Leave unreadable files alone unless already gone; guard fails closed on them.
     }
   }
   return removed;
