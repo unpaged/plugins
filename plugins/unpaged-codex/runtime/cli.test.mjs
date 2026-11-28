@@ -126,6 +126,23 @@ test("digest ignores only volatile metadata and declared status, rejects incompl
   assert.throws(() => planDigest(baseline), /partial_document/);
 });
 
+test("digest keeps the Planned by pill hashed and rejects it as a status exclusion", () => {
+  const baseline = snapshot();
+  baseline.document.nodes[0].elements.push({
+    id: OTHER,
+    elementType: "text",
+    properties: { text: "**Planned by:** Codex · GPT-5.4" }
+  });
+  const afterStatusChange = structuredClone(baseline);
+  afterStatusChange.document.nodes[0].elements[1].properties.text = "**Status:** 🚀 EXECUTING";
+  assert.equal(planDigest(afterStatusChange), planDigest(baseline));
+
+  const afterModelChange = structuredClone(baseline);
+  afterModelChange.document.nodes[0].elements[2].properties.text = "**Planned by:** Codex · GPT-5.3";
+  assert.notEqual(planDigest(afterModelChange), planDigest(baseline));
+  assert.throws(() => planDigest({ ...baseline, statusElementIds: [STATUS, OTHER] }), /invalid_status/);
+});
+
 test("digest ignores new envelope metadata but preserves all domain content and arbitrary plugin properties", () => {
   const baseline = snapshot();
   const same = structuredClone(baseline);

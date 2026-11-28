@@ -6,7 +6,7 @@ See the plan before the code. The `visual-plan` skill renders the plan Antigravi
 
 ## What you get
 
-- **`visual-plan`** — turns the current plan (an Antigravity implementation plan artifact, a plan in chat, or a feature you name) into an Unpaged canvas and hands you the edit link.
+- **`visual-plan`** — turns the current plan (an Antigravity implementation plan artifact, a plan in chat, or a feature you name) into an Unpaged canvas and hands you the edit link. When the session drafted the plan (or you name who wrote a pasted one), the Overview header also includes a quiet `Planned by:` pill next to Status naming Antigravity and the model, kept separate from Status so approval and `as-built` never overwrite it.
 - **`@agent` comments wake the session** — leave a comment on any element of that canvas and mention `@agent`. The background listener (`monitors/listen.mjs --once <documentId>`) polls every 30 seconds (60 seconds after an idle hour), exits as soon as a new comment arrives to trigger Antigravity's reactive background-task wakeup, replies on the canvas, and re-arms itself for the next comment.
 - **Approval flips the status** — when you approve the plan in Antigravity (clicking **Proceed** on an implementation plan artifact or approving in chat), the agent stamps the canvas `**Status:** 🚀 EXECUTING`.
 - **The why is kept while you build** — every plan canvas carries a `📝 Decision log` node. While implementing the plan, the agent appends one row per deviation from the plan, dropped or added task, or choice a reviewer would later ask "why" about — at the moment of the choice, naming the alternative rejected.
