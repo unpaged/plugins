@@ -30,21 +30,49 @@ const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const DEFAULT_SSH_NON_INTERACTIVE = "ssh -o BatchMode=yes -o ConnectTimeout=10";
 
-export function nonInteractiveGitEnv(baseEnv = process.env) {
+function isSshExecutable(command) {
+  const trimmed = typeof command === "string" ? command.trim() : "";
+  if (!trimmed) return false;
+  const quoted = trimmed.match(/^"([^"]+)"|^'([^']+)'/);
+  const exe = quoted ? (quoted[1] ?? quoted[2]) : trimmed.split(/\s+/)[0];
+  return /(?:^|[\\/])ssh(?:\.exe)?$/i.test(exe);
+}
+
+/**
+ * Builds a non-interactive git environment while preserving Git's own SSH
+ * precedence (`GIT_SSH_COMMAND` > `core.sshCommand` > `GIT_SSH` > default
+ * `ssh`). Only appends `-o BatchMode=yes` when the resolved executable is
+ * OpenSSH (`ssh`, an absolute path to `ssh`, or `ssh.exe`), and never sets
+ * `GIT_SSH_COMMAND` over a custom `core.sshCommand` script or `GIT_SSH`.
+ */
+export function nonInteractiveGitEnv(baseEnv = process.env, { coreSshCommand = null } = {}) {
   const env = { ...baseEnv };
   env.GIT_TERMINAL_PROMPT = "0";
   env.GCM_INTERACTIVE = "never";
   env.GIT_ASKPASS = "";
   env.SSH_ASKPASS = "";
-  if (!env.GIT_SSH_COMMAND || !env.GIT_SSH_COMMAND.trim()) {
+
+  const existingCmd = typeof env.GIT_SSH_COMMAND === "string" ? env.GIT_SSH_COMMAND.trim() : "";
+  const repoCoreCmd = typeof coreSshCommand === "string" ? coreSshCommand.trim() : "";
+  const existingGitSsh = typeof env.GIT_SSH === "string" ? env.GIT_SSH.trim() : "";
+
+  if (existingCmd) {
+    if (isSshExecutable(existingCmd) && !/\bBatchMode=yes\b/i.test(existingCmd)) {
+      env.GIT_SSH_COMMAND = `${existingCmd} -o BatchMode=yes`;
+    }
+  } else if (repoCoreCmd) {
+    if (isSshExecutable(repoCoreCmd) && !/\bBatchMode=yes\b/i.test(repoCoreCmd)) {
+      env.GIT_SSH_COMMAND = `${repoCoreCmd} -o BatchMode=yes`;
+    }
+  } else if (existingGitSsh) {
+    // Respect GIT_SSH (e.g. plink.exe / custom wrapper) without overriding it.
+  } else {
     env.GIT_SSH_COMMAND = DEFAULT_SSH_NON_INTERACTIVE;
-  } else if (!/\bBatchMode=yes\b/i.test(env.GIT_SSH_COMMAND) && /^ssh(?:\s|$)/.test(env.GIT_SSH_COMMAND.trim())) {
-    env.GIT_SSH_COMMAND = `${env.GIT_SSH_COMMAND.trim()} -o BatchMode=yes`;
   }
   return env;
 }
 
-export function runGit(
+function execGitRaw(
   repoRoot,
   args,
   {
@@ -59,7 +87,7 @@ export function runGit(
       ["-C", repoRoot, ...args],
       {
         encoding: "utf8",
-        env: nonInteractiveGitEnv(env),
+        env,
         timeout: timeoutMs,
         maxBuffer,
       },
@@ -83,6 +111,37 @@ export function runGit(
         });
       }
     );
+  });
+}
+
+export async function runGit(
+  repoRoot,
+  args,
+  {
+    timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+    maxBuffer = DEFAULT_GIT_MAX_BUFFER,
+    env = process.env,
+  } = {}
+) {
+  let coreSshCommand = null;
+  const needsRemoteSsh =
+    !(typeof env.GIT_SSH_COMMAND === "string" && env.GIT_SSH_COMMAND.trim()) &&
+    Array.isArray(args) &&
+    args.some((a) => a === "fetch" || a === "ls-remote");
+  if (needsRemoteSsh) {
+    const cfg = await execGitRaw(repoRoot, ["config", "--get", "core.sshCommand"], {
+      env: nonInteractiveGitEnv(env),
+      timeoutMs: Math.min(timeoutMs, 5_000),
+      maxBuffer: 64 * 1024,
+    });
+    if (cfg.ok && cfg.stdout.trim()) {
+      coreSshCommand = cfg.stdout.trim();
+    }
+  }
+  return execGitRaw(repoRoot, args, {
+    env: nonInteractiveGitEnv(env, { coreSshCommand }),
+    timeoutMs,
+    maxBuffer,
   });
 }
 

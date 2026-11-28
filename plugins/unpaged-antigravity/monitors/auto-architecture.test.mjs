@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1098,6 +1098,121 @@ test("non-standard default branch (develop) with missing origin/HEAD never treat
     git(localOnly, "checkout", "-b", "feature/secret");
     const ambiguousInfo = await resolveDefaultBranch(localOnly);
     assert.equal(ambiguousInfo, null, "must not guess checked-out feature branch when multiple local branches exist");
+  });
+});
+
+test("nonInteractiveGitEnv and remote git operations preserve user core.sshCommand and GIT_SSH", async () => {
+  // Unit checks for SSH precedence and BatchMode injection.
+  const defEnv = nonInteractiveGitEnv({});
+  assert.match(defEnv.GIT_SSH_COMMAND, /^ssh -o BatchMode=yes/);
+
+  const absSsh = nonInteractiveGitEnv({ GIT_SSH_COMMAND: "/usr/bin/ssh -i ~/.ssh/id_work" });
+  assert.equal(absSsh.GIT_SSH_COMMAND, "/usr/bin/ssh -i ~/.ssh/id_work -o BatchMode=yes");
+
+  const winSsh = nonInteractiveGitEnv({}, { coreSshCommand: "C:/Windows/System32/OpenSSH/ssh.exe" });
+  assert.equal(winSsh.GIT_SSH_COMMAND, "C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes");
+
+  const customCore = nonInteractiveGitEnv({}, { coreSshCommand: "/tmp/work-ssh" });
+  assert.equal(customCore.GIT_SSH_COMMAND, undefined, "custom core.sshCommand wrapper must not be hidden by GIT_SSH_COMMAND");
+
+  const gitSshOnly = nonInteractiveGitEnv({ GIT_SSH: "plink.exe" });
+  assert.equal(gitSshOnly.GIT_SSH_COMMAND, undefined, "GIT_SSH must not be hidden by GIT_SSH_COMMAND");
+  assert.equal(gitSshOnly.GIT_SSH, "plink.exe");
+
+  // End-to-end check with a real core.sshCommand remote (develop default branch, missing origin/HEAD).
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const bareDir = join(dir, "origin-ssh.git");
+    const teammateDir = join(dir, "teammate");
+    const repoDir = join(dir, "work-repo");
+    const fakeSshScript = join(dir, "work-ssh.mjs");
+    await mkdir(bareDir, { recursive: true });
+    await mkdir(join(repoDir, ".unpaged"), { recursive: true });
+    await mkdir(join(repoDir, "src"), { recursive: true });
+
+    // Cross-platform fake SSH wrapper: ignores host/flags and executes git's remote command locally.
+    await writeFile(
+      fakeSshScript,
+      'import { execSync } from "node:child_process";\nconst cmd = process.argv[process.argv.length - 1];\nexecSync(cmd, { stdio: "inherit" });\n',
+      "utf8"
+    );
+    const sshCmd = `"${process.execPath.replace(/\\/g, "/")}" "${fakeSshScript.replace(/\\/g, "/")}"`;
+
+    git(bareDir, "init", "--bare", "--initial-branch=develop");
+    git(repoDir, "init", "--initial-branch=develop");
+    git(repoDir, "config", "core.sshCommand", sshCmd);
+    await writeFile(join(repoDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "ssh-app" }), "utf8");
+    await writeFile(join(repoDir, "src", "index.ts"), "export const v = 1;\n", "utf8");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "initial commit");
+    git(repoDir, "remote", "add", "origin", `work-host:${bareDir.replace(/\\/g, "/")}`);
+    git(repoDir, "push", "-u", "origin", "develop");
+    const initialHead = git(repoDir, "rev-parse", "HEAD");
+
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    delete env.GIT_SSH_COMMAND;
+    delete env.GIT_SSH;
+
+    // 1. enable resolves develop through core.sshCommand (even with origin/HEAD missing).
+    const enableRes = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "enable", repoDir, "--by", "consent", "--state", "current", "--commit", initialHead.slice(0, 7)],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(enableRes.status, 0, enableRes.stderr);
+    const stateAfterEnable = await readSharedState(DOC_1, { homeDir });
+    assert.equal(stateAfterEnable?.defaultBranch, "develop");
+
+    // 2. Teammate pushes a new commit directly to bare origin -> check must fetch it via core.sshCommand!
+    git(dir, "clone", "--quiet", bareDir, teammateDir);
+    await writeFile(join(teammateDir, "src", "teammate-ssh.ts"), "export const remotePush = true;\n", "utf8");
+    git(teammateDir, "add", ".");
+    git(teammateDir, "commit", "-m", "feat: teammate push over custom SSH");
+    git(teammateDir, "push", "--quiet", "origin", "develop");
+    const teammateHead = git(teammateDir, "rev-parse", "HEAD");
+
+    const checkRes = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", repoDir, "--prepare-only", "--immediate"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+    const checkJson = JSON.parse(checkRes.stdout);
+    assert.equal(checkJson.outcome, "prepared");
+    assert.equal(checkJson.strategy, "stage1_diff");
+    assert.equal(checkJson.targetCommit, teammateHead);
+    assert.deepEqual(checkJson.diff.changedFiles, ["src/teammate-ssh.ts"]);
+
+    // 3. When only GIT_SSH is configured (no core.sshCommand), quietRemoteFetch still runs GIT_SSH.
+    if (process.platform !== "win32") {
+      git(repoDir, "config", "--unset", "core.sshCommand");
+      const gitSshBin = join(dir, "fake-git-ssh.sh");
+      await writeFile(gitSshBin, '#!/bin/sh\nshift\nexec sh -c "$1"\n', "utf8");
+      await chmod(gitSshBin, 0o755);
+
+      await writeFile(join(teammateDir, "src", "teammate-git-ssh.ts"), "export const viaGitSsh = true;\n", "utf8");
+      git(teammateDir, "add", ".");
+      git(teammateDir, "commit", "-m", "feat: push via GIT_SSH");
+      git(teammateDir, "push", "--quiet", "origin", "develop");
+      const head3 = git(teammateDir, "rev-parse", "HEAD");
+
+      const prevGitSsh = process.env.GIT_SSH;
+      const prevGitSshCmd = process.env.GIT_SSH_COMMAND;
+      process.env.GIT_SSH = gitSshBin;
+      delete process.env.GIT_SSH_COMMAND;
+      try {
+        const fetched3 = await quietRemoteFetch(repoDir);
+        assert.equal(fetched3.ok, true);
+        assert.equal(fetched3.fetched, true);
+        assert.equal(fetched3.branchName, "develop");
+        assert.equal(fetched3.targetCommit, head3);
+      } finally {
+        if (prevGitSsh === undefined) delete process.env.GIT_SSH;
+        else process.env.GIT_SSH = prevGitSsh;
+        if (prevGitSshCmd === undefined) delete process.env.GIT_SSH_COMMAND;
+        else process.env.GIT_SSH_COMMAND = prevGitSshCmd;
+      }
+    }
   });
 });
 
