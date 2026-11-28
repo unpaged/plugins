@@ -8,7 +8,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 
 ### Added
 
-- **Visual plans show the coding app and model that made them.** `/unpaged:visual-plan` now places a quiet recessed `Planned by:` pill next to the `Status:` pill in the Overview header naming the coding app (`Claude Code` or `GitHub Copilot`) and human-readable model name that drafted the plan (falling back to the app name alone if the model is unknown, never guessing). Because it is its own separate element, status transitions to `EXECUTING` and `BUILT` never overwrite it, so unimplemented plans keep showing which app and model to return to.
+- **Visual plans show the coding app and model that made them.** When the session drafted the plan, `/unpaged:visual-plan` now places a quiet recessed `Planned by:` pill next to the `Status:` pill in the Overview header naming the coding app (`Claude Code` or `GitHub Copilot`) and human-readable model name (falling back to the app name alone if the model is unknown, never guessing). For a passed or pasted plan that the session did not draft, it records the author only if the user states one and otherwise leaves the pill out. Because it is its own separate element, status transitions to `EXECUTING` and `BUILT` never overwrite it, so unimplemented plans keep showing which app and model to return to.
 
 ## [unpaged-antigravity 0.8.0] - 2026-11-28
 

@@ -160,26 +160,29 @@ minimal cognitive load:
 
 Use the root node as the reviewer-first overview:
 
-- **Header bar:** project eyebrow + `Outfit` title on the left; on the right,
-  two recessed `#efe6d6` pills (`#cbb99f` border, `strokeWidth: 1`,
-  `cornerRadius: 18`, non-clickable — no blue border) placed side by side with a
-  12–16px gap and sized so neither wraps or crowds the title. On the left, a
-  quiet planned-by pill holding its own `text` element (`Inter` 13 `#4a3a2d`):
-  `**Planned by:** Codex · <model>` using the human-readable model name that
-  made the plan (e.g. `Codex · GPT-5.4` — never a raw snapshot ID; if the user
-  explicitly states another app or model wrote a supplied plan, record that; if
-  you cannot tell the exact model name, write only `**Planned by:** Codex` and
-  never guess). Keep this pill separate from the status element and out of
+- **Header bar:** project eyebrow + `Outfit` title on the left; on the right, a
+  recessed `#efe6d6` status pill (`#cbb99f` border, `strokeWidth: 1`,
+  `cornerRadius: 18`, non-clickable — no blue border) holding one dedicated root
+  text element, kept separate from plan content, beginning exactly `**Status:**`.
+  Let review-plan initialize `**Status:** 📋 PROPOSED` and the phrase
+  `@agent I accept this plan`. Verified owner acceptance on the canvas or
+  explicit user approval in this Codex task changes it to ACCEPTED. Only an
+  explicit implementation instruction in this task starts EXECUTING. Even a plan
+  approved before the canvas existed needs a verified baseline and the trusted
+  lifecycle transitions described by review-plan. Immediately to its left with a
+  12–16px gap (matching recessed pill styling, sized so neither pill wraps or
+  crowds the title), place a quiet planned-by pill holding its own `text`
+  element (`Inter` 13 `#4a3a2d`): `**Planned by:** Codex · <model>` when this
+  task drafted the plan (the draft-first path or a plan it wrote earlier), using
+  the human-readable model name (e.g. `Codex · GPT-5.4` — never a raw snapshot
+  ID; if you cannot tell the exact model name, write only `**Planned by:**
+  Codex` and never guess). For an explicit user-supplied or pasted plan that
+  this task did not draft, record the author only if the user explicitly states
+  it; otherwise omit the planned-by pill so the header shows the status pill
+  alone. Keep this pill separate from the status element and out of
   `statusElementIds` so lifecycle updates never overwrite it and `planDigest`
   hashes it as ordinary header metadata (it is review scaffolding, not an added
-  implementation task). On the right, the recessed status pill holding one
-  dedicated root text element, kept separate from plan content, beginning
-  exactly `**Status:**`. Let review-plan initialize `**Status:** 📋 PROPOSED`
-  and the phrase `@agent I accept this plan`. Verified owner acceptance on the
-  canvas or explicit user approval in this Codex task changes it to ACCEPTED.
-  Only an explicit implementation instruction in this task starts EXECUTING.
-  Even a plan approved before the canvas existed needs a verified baseline and
-  the trusted lifecycle transitions described by review-plan.
+  implementation task).
 - **Hero band (above the phases):** two side-by-side cards — **WHAT THIS IS
   ABOUT** (`#fffaf1` elevated card, 2–3 plain-English sentences taken from what
   the plan itself says about the problem or feature and its stated reason; when
