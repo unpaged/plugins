@@ -4,6 +4,24 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-11-28
+
+### Changed
+
+- **Pull requests carry a Can view team link again, not a public link.** Reverts 1.20.0's public-link switch so opening a pull request on a branch with a visual plan, or running `/unpaged:visual-plan` or `/unpaged:as-built` while a pull request is open, calls `document_join_link` with `role: "viewer"` and puts `/join/<token>` and `/join/<token>/preview.png` into the bounded `<!-- unpaged-plan:start -->` section instead of making the plan public with `document_update` (keeping private-repository plans private). Anyone who opens the link signs in with a verified account, joins with **Can view** access, and takes a collaborator seat (up to 5 on Free, 50 on Premium); revoking the link in Share stops new joins while existing collaborators keep access until removed there. `/unpaged:visual-plan` and `/unpaged:as-built` still attach only a plan that is about the open pull request. `monitors/plans.mjs splice` requires `/join/<token>` (and optional matching `/join/<token>/preview.png`) and refuses `/share/<documentId>` public links; an existing `<!-- unpaged-plan:start -->` section written by 1.20.0 is replaced in place on the next update, while any plan 1.20.0 already made public stays public until turned off under **Share → Public link**.
+
+## [unpaged-antigravity 0.7.0] - 2026-11-28
+
+### Changed
+
+- `skills/visual-plan`, `skills/as-built` and `rules/AGENTS.md` revert, as in 1.21.0, to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as 0.6.0 did; `monitors/plans.mjs splice` requires `/join/<token>` again.
+
+## [unpaged-codex 0.13.0] - 2026-11-28
+
+### Changed
+
+- `skills/visual-plan` and `skills/as-built` revert, as in 1.21.0, to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as 0.12.0 did; `runtime/pr-preview.mjs splice` and the local `pr_splice` operation require `/join/<token>` again.
+
 ## [1.20.0] - 2026-11-25
 
 ### Changed
