@@ -5,9 +5,9 @@
 // CLI verbs:
 //   node auto-architecture-sync.mjs check [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] [--prepare-only]
 //   node auto-architecture-sync.mjs check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry]
-//   node auto-architecture-sync.mjs enable [path] [--by <name>] [--commit <sha>] [--checked-at <day>] [--state <state>] [--behind-since <day>] [--title <title>]
+//   node auto-architecture-sync.mjs enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--state <state>] [--behind-since <day>] [--title <title>]
 //   node auto-architecture-sync.mjs disable [path]
-//   node auto-architecture-sync.mjs record-verdict [path] --state <state> [--commit <sha>] [--checked-at <day>] [--behind-since <day>] [--title <title>]
+//   node auto-architecture-sync.mjs record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--behind-since <day>] [--title <title>] [--clear-error]
 //   node auto-architecture-sync.mjs status [path]
 //   node auto-architecture-sync.mjs sweep
 
@@ -57,6 +57,7 @@ import {
   isCommitAncestor,
   quietRemoteFetch,
   resolveFullCommit,
+  resolveMergeBaseWithDefault,
   runGit,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
@@ -716,12 +717,15 @@ function parseCliFlags(argv) {
     else if (arg === "--prepare-only") flags.prepareOnly = true;
     else if (arg === "--retry") flags.retry = true;
     else if (arg === "--skip-remote") flags.skipRemote = true;
+    else if (arg === "--clear-error") flags.clearError = true;
     else if (arg === "--owner" || arg === "--by") {
       flags.owner = argv[++i] || "plugin";
     } else if (arg === "--runner") {
       flags.runner = argv[++i] || "auto";
     } else if (arg === "--commit") {
       flags.commit = argv[++i] || "";
+    } else if (arg === "--merge-base") {
+      flags.mergeBase = argv[++i] || "";
     } else if (arg === "--checked-at") {
       flags.checkedAt = argv[++i] || "";
     } else if (arg === "--state") {
@@ -739,20 +743,31 @@ function parseCliFlags(argv) {
 
 async function resolveSeedVerdict(repoRoot, pointer, flags) {
   const cleanCommit = validCommit(flags.commit);
+  const cleanMergeBaseFlag = validCommit(flags.mergeBase);
   const cleanState = VERDICT_STATES.includes(flags.state) ? flags.state : cleanCommit ? "current" : null;
-  if (!cleanState) return { verdict: null, fullCommit: null };
+  if (!cleanState) return { verdict: null, fullCommit: null, defaultBranch: null };
   const checkedAt = validDay(flags.checkedAt) ?? localTodayIso();
   const behindSince = cleanState === "behind" ? (validDay(flags.behindSince) ?? checkedAt) : null;
-  const fullCommit = cleanCommit ? await resolveFullCommit(repoRoot, cleanCommit).catch(() => null) : null;
+  const baseInfo = cleanCommit
+    ? await resolveMergeBaseWithDefault(repoRoot, cleanCommit).catch(() => null)
+    : null;
+  const resolvedFlagBase = cleanMergeBaseFlag
+    ? await resolveFullCommit(repoRoot, cleanMergeBaseFlag).catch(() => cleanMergeBaseFlag)
+    : null;
+  const mergeBase = resolvedFlagBase || baseInfo?.mergeBase || null;
   const verdict = {
     state: cleanState,
     title: (typeof flags.title === "string" && flags.title.trim()) || pointer.title || basename(repoRoot),
     checkedAt,
     commit: cleanCommit,
-    mergeBase: cleanCommit,
+    mergeBase,
     behindSince,
   };
-  return { verdict, fullCommit: fullCommit || cleanCommit };
+  return {
+    verdict,
+    fullCommit: baseInfo?.isOnDefaultBranch ? baseInfo.fullCommit : null,
+    defaultBranch: baseInfo?.defaultBranch ?? null,
+  };
 }
 
 async function runCli() {
@@ -816,11 +831,12 @@ async function runCli() {
         process.stderr.write(`auto-architecture-sync enable: missing ${POINTER_RELATIVE}\n`);
         return 1;
       }
-      const { verdict, fullCommit } = await resolveSeedVerdict(repoRoot, pointer, flags);
+      const { verdict, fullCommit, defaultBranch } = await resolveSeedVerdict(repoRoot, pointer, flags);
       const saved = await setAutoUpdatePreference(pointer.documentId, {
         enabled: true,
         consentedBy: flags.owner || "cli",
         title: (typeof flags.title === "string" && flags.title.trim()) || pointer.title || basename(repoRoot),
+        defaultBranch,
         clearError: true,
         verdict,
         lastCheckedDefaultCommit: verdict?.state === "current" ? fullCommit : null,
@@ -839,14 +855,16 @@ async function runCli() {
         process.stderr.write(`auto-architecture-sync record-verdict: missing ${POINTER_RELATIVE}\n`);
         return 1;
       }
-      const { verdict, fullCommit } = await resolveSeedVerdict(repoRoot, pointer, flags);
+      const { verdict, fullCommit, defaultBranch } = await resolveSeedVerdict(repoRoot, pointer, flags);
       if (!verdict) {
         process.stderr.write("auto-architecture-sync record-verdict: valid --state is required\n");
         return 1;
       }
       const saved = await recordManualVerdict(pointer.documentId, verdict, {
         fullCommit: verdict.state === "current" ? fullCommit : null,
+        defaultBranch,
         title: verdict.title,
+        clearError: Boolean(flags.clearError),
       });
       process.stdout.write(`${JSON.stringify(saved, null, 2)}\n`);
       return 0;
@@ -907,7 +925,7 @@ async function runCli() {
     }
     default:
       process.stderr.write(
-        "usage: auto-architecture-sync.mjs check|check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] | enable [path] [--by <name>] [--commit <sha>] | disable [path] | record-verdict [path] --state <state> [--commit <sha>] | status [path] | sweep\n"
+        "usage: auto-architecture-sync.mjs check|check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] | enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] | disable [path] | record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--clear-error] | status [path] | sweep\n"
       );
       return 1;
   }

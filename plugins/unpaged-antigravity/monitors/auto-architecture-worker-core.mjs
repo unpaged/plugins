@@ -102,7 +102,7 @@ export const OVERVIEW_SUMMARY_PREFIX = "Architecture auto-update";
 export const DESKTOP_MAX_PROMPT_CHARS = 18_000;
 export const DESKTOP_MAX_PATCH_PREVIEW_CHARS = 8_000;
 const SAFE_MODEL_SHAPE = /^[A-Za-z0-9._:-]{1,80}$/;
-const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged"]);
+const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged", "claude_ai_Unpaged"]);
 const UNSAFE_COMMAND_CHARS = /["`$;\r\n]/;
 
 export function unpagedToolsForStage(stage) {
@@ -115,6 +115,7 @@ export function claudeAllowedToolsForStage(stage) {
   for (const tool of unpagedTools) {
     allowed.push(`mcp__plugin_unpaged_unpaged__${tool}`);
     allowed.push(`mcp__unpaged__${tool}`);
+    allowed.push(`mcp__claude_ai_Unpaged__${tool}`);
   }
   return allowed;
 }
@@ -155,13 +156,20 @@ export function buildClaudeLockedSettings({ guardScriptPath, nodeBin = "node" } 
  * never placed in argv (avoiding E2BIG on Linux/Windows and `ps` exposure);
  * callers deliver the prompt on stdin.
  */
-export function buildClaudeWorkerArgs({ stage = "stage1", model = null, settings = null } = {}) {
+export function buildClaudeWorkerArgs({
+  stage = "stage1",
+  model = null,
+  settings = null,
+  pluginDir = null,
+  mcpConfig = null,
+} = {}) {
   const allowedTools = claudeAllowedToolsForStage(stage);
   const disallowedTools = [
     ...CLAUDE_FORBIDDEN_TOOLS,
     ...UNPAGED_FORBIDDEN_TOOLS.flatMap((t) => [
       `mcp__plugin_unpaged_unpaged__${t}`,
       `mcp__unpaged__${t}`,
+      `mcp__claude_ai_Unpaged__${t}`,
     ]),
   ];
   const args = [
@@ -182,6 +190,13 @@ export function buildClaudeWorkerArgs({ stage = "stage1", model = null, settings
     "--disallowedTools",
     disallowedTools.join(","),
   ];
+  if (typeof pluginDir === "string" && pluginDir.trim()) {
+    args.push("--plugin-dir", pluginDir.trim());
+  } else if (mcpConfig && typeof mcpConfig === "object") {
+    args.push("--mcp-config", JSON.stringify(mcpConfig));
+  } else if (typeof mcpConfig === "string" && mcpConfig.trim()) {
+    args.push("--mcp-config", mcpConfig.trim());
+  }
   if (settings && typeof settings === "object") {
     args.push("--settings", JSON.stringify(settings));
   } else if (typeof settings === "string" && settings.trim()) {
@@ -285,16 +300,52 @@ export function extractAgyStreamResult(rawStdout) {
   return null;
 }
 
+function truncateBlockContent(content, maxChars, label) {
+  const text = String(content || "(none)");
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) return text;
+  const note = `\n... [${label} truncated to ${maxChars} chars; read full files inside the clean checkout with view_file]`;
+  const keep = Math.max(0, maxChars - note.length);
+  return `${text.slice(0, keep)}${note}`;
+}
+
 /**
  * Caps prompt size before passing as a CLI argument to `agentapi send-message`
  * so Windows (32 KiB) and Linux (128 KiB single-arg) limits can never be hit.
- * The Desktop worker can read full files inside `worktreePath` with `view_file`.
+ * Trims ONLY the interior of `<untrusted_*>` diff/file/commit blocks first so
+ * closing tags, `STEPS`, and the `FINAL OUTPUT` JSON schema always survive intact.
  */
 export function capPromptForDesktopArgv(prompt, maxChars = DESKTOP_MAX_PROMPT_CHARS) {
-  const text = String(prompt || "");
+  let text = String(prompt || "");
   if (text.length <= maxChars) return text;
+
+  const shrinkableTags = [
+    "untrusted_diff_preview",
+    "untrusted_diff_stat",
+    "untrusted_changed_files",
+    "untrusted_commit_log",
+  ];
+  for (const tag of shrinkableTags) {
+    if (text.length <= maxChars) break;
+    const openTag = `<${tag}>\n`;
+    const closeTag = `\n</${tag}>`;
+    const startIdx = text.indexOf(openTag);
+    if (startIdx < 0) continue;
+    const contentStart = startIdx + openTag.length;
+    const endIdx = text.indexOf(closeTag, contentStart);
+    if (endIdx < 0) continue;
+    const body = text.slice(contentStart, endIdx);
+    const excess = text.length - maxChars;
+    const note = "\n... [truncated for transport safety; inspect changed files directly inside the clean checkout with view_file]";
+    const targetLen = Math.max(0, body.length - excess - note.length);
+    const nextBody = targetLen > 0 ? `${body.slice(0, targetLen)}${note}` : note.trimStart();
+    if (nextBody.length >= body.length) continue;
+    text = `${text.slice(0, contentStart)}${nextBody}${text.slice(endIdx)}`;
+  }
+
+  if (text.length <= maxChars) return text;
+  // Last-resort fallback only if non-block prompt text itself exceeds maxChars.
   const suffix =
-    "\n\n[Prompt diff preview truncated for transport safety; inspect changed files directly inside the clean checkout with view_file and end with the required JSON output block.]\n";
+    "\n\n[Prompt truncated for transport safety; inspect changed files directly inside the clean checkout with view_file and end with the required JSON output block.]\n";
   const keep = Math.max(1000, maxChars - suffix.length);
   return `${text.slice(0, keep)}${suffix}`;
 }
@@ -541,14 +592,22 @@ export function buildStage1Prompt({
   mode = "diff",
   diff = {},
   skipPatterns = [],
+  maxPatchChars = null,
+  maxDiffStatChars = null,
+  maxFilesChars = null,
+  maxCommitsChars = null,
 } = {}) {
   const isDiscover = mode === "discover";
-  const commitsText = Array.isArray(diff.commits) && diff.commits.length > 0
+  const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
     : "(none)";
-  const filesText = Array.isArray(diff.changedFiles) && diff.changedFiles.length > 0
+  const rawFilesText = Array.isArray(diff.changedFiles) && diff.changedFiles.length > 0
     ? diff.changedFiles.join("\n")
     : "(none)";
+  const commitsText = truncateBlockContent(rawCommitsText, maxCommitsChars, "commit log");
+  const filesText = truncateBlockContent(rawFilesText, maxFilesChars, "changed files");
+  const diffStatText = truncateBlockContent(diff.diffStatText || "(none)", maxDiffStatChars, "diff stat");
+  const patchPreviewText = truncateBlockContent(diff.patchPreview || "(none)", maxPatchChars, "diff preview");
   const ancestorsText = Array.isArray(diff.recentAncestors) && diff.recentAncestors.length > 0
     ? diff.recentAncestors.slice(0, 32).map((s) => s.slice(0, 7)).join(", ")
     : shortTargetCommit;
@@ -614,10 +673,10 @@ export function buildStage1Prompt({
     formatUntrustedBlock("changed_files", filesText),
     "",
     "Diff stat:",
-    formatUntrustedBlock("diff_stat", diff.diffStatText || "(none)"),
+    formatUntrustedBlock("diff_stat", diffStatText),
     "",
     "Diff preview:",
-    formatUntrustedBlock("diff_preview", diff.patchPreview || "(none)"),
+    formatUntrustedBlock("diff_preview", patchPreviewText),
     "",
     "STEPS (follow in exact order):",
     `1. Call document_get with {"documentId": "${documentId}"} on the Unpaged MCP server.`,
@@ -666,14 +725,22 @@ export function buildStage2Prompt({
   diff = {},
   stage1Reason = "",
   skipPatterns = [],
+  maxDiffStatChars = null,
+  maxFilesChars = null,
+  maxCommitsChars = null,
 } = {}) {
   const isWholeCanvas = mode === "whole_canvas";
-  const commitsText = Array.isArray(diff.commits) && diff.commits.length > 0
+  const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
     : "(whole-canvas check — diff unavailable or exceeded incremental limit)";
-  const filesText = Array.isArray(diff.changedFiles) && diff.changedFiles.length > 0
+  const rawFilesText = Array.isArray(diff.changedFiles) && diff.changedFiles.length > 0
     ? diff.changedFiles.join("\n")
     : "(inspect repository files from the clean checkout)";
+  const commitsText = truncateBlockContent(rawCommitsText, maxCommitsChars, "commit log");
+  const filesText = truncateBlockContent(rawFilesText, maxFilesChars, "changed files");
+  const diffStatText = diff.diffStatText
+    ? truncateBlockContent(diff.diffStatText, maxDiffStatChars, "diff stat")
+    : "";
 
   return [
     "You are a locked-down Stage 2 autonomous architecture update worker running quietly in the background.",
@@ -694,7 +761,7 @@ export function buildStage2Prompt({
     "",
     "Changed files:",
     formatUntrustedBlock("changed_files", filesText),
-    diff.diffStatText ? `\nDiff stat:\n${formatUntrustedBlock("diff_stat", diff.diffStatText)}` : "",
+    diffStatText ? `\nDiff stat:\n${formatUntrustedBlock("diff_stat", diffStatText)}` : "",
     "",
     "STEPS (follow carefully):",
     `1. Live re-check: call document_get({"documentId": "${documentId}"}) AND comments_list_unresolved({"documentId": "${documentId}"}).`,

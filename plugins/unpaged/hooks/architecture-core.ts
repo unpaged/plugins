@@ -48,6 +48,8 @@ export type Verdict = {
   /** YYYY-MM-DD, the day of the last comparison. */
   checkedAt: string | null
   commit: string | null
+  /** Optional merge base with the default branch, from `(base <sha>)` on the canvas commit note. */
+  mergeBase?: string | null
   /** YYYY-MM-DD, the day the canvas fell behind. */
   behindSince: string | null
   reportedAt: string
@@ -136,6 +138,7 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
   let commitDay: string | null = null
   let behindSince: string | null = null
   let commit: string | null = null
+  let mergeBase: string | null = null
   for (const element of Array.isArray(root.elements) ? root.elements : []) {
     const content = text(element?.properties?.text).trim()
     if (content.startsWith(CHECKED_PREFIX)) {
@@ -145,16 +148,27 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
       state = 'behind'
       behindSince = day(content.slice(BEHIND_PREFIX.length))
     } else if (content.startsWith(COMMIT_PREFIX)) {
-      // `compared at <commit> on <day>`: the commit only in its shape, the day only at the end.
+      // `compared at <commit> (base <merge base>) on <day>`: commit and optional merge base only in their shape, day at the end.
       const rest = content.slice(COMMIT_PREFIX.length).trim()
       const sha = rest.split(/\s+/)[0]
       commit = isCommit(sha) ? sha : null
+      const baseMatch = rest.match(/\(base\s+([0-9a-f]{7,40})\)/)
+      mergeBase = isCommit(baseMatch?.[1]) ? baseMatch[1] : null
       commitDay = day(rest.match(/\bon\s+(\d{4}-\d{2}-\d{2})\s*$/)?.[1])
     }
   }
   if (!state) return null
   // The commit note's day is the last comparison's, whatever the order of the notes; a canvas behind has no other.
-  return { documentId, state, title: text(doc.title) || null, checkedAt: commitDay ?? noteDay, commit, behindSince, reportedAt }
+  return {
+    documentId,
+    state,
+    title: text(doc.title) || null,
+    checkedAt: commitDay ?? noteDay,
+    commit,
+    ...(mergeBase ? { mergeBase } : {}),
+    behindSince,
+    reportedAt,
+  }
 }
 
 export function lightFrom(found: Pointer, known: Verdict | null, auto: AutoSnapshot = DEFAULT_AUTO): ArchitectureLight {

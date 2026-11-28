@@ -101,6 +101,8 @@ export function world(
     fs: [] as string[],
     /** Panes opened or closed through $.ui.open / $.ui.close. */
     panes: [] as Array<{ action: 'open' | 'close'; id: string }>,
+    /** Tools registered by the plugin via $.tool.register. */
+    registeredTools: [] as string[],
   }
   // The band's view of the armed set and of the architecture line, as the plugin writes them.
   on('state.set', (_$, e, next) => {
@@ -114,7 +116,11 @@ export function world(
   on('turn.complete', () => ({ text: '', reason: 'answer' }) as never)
   // The session's start beneath the plugin: what it registers there is taken, and the session goes on.
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('tool.register', (_$, e) => ({ value: { tool: `mcp__unpaged__${(e as { name?: string }).name ?? ''}` } }))
+  on('tool.register', (_$, e) => {
+    const name = (e as { name?: string }).name ?? ''
+    calls.registeredTools.push(name)
+    return { value: { tool: `mcp__unpaged__${name}` } }
+  })
   on('command.register', (_$, e) => ({ value: { command: (e as { name?: string }).name ?? '' } }))
   on('ui.log', () => ({ value: undefined }))
   // The engine's own drawing beneath the plugin: an empty box where the band would be.

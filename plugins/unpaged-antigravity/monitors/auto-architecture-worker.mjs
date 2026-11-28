@@ -8,6 +8,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -21,6 +22,7 @@ import {
   unregisterLockedSession,
 } from "./auto-architecture-store.mjs";
 import {
+  DESKTOP_MAX_PATCH_PREVIEW_CHARS,
   buildAgyWorkerArgs,
   buildClaudeLockedSettings,
   buildClaudeWorkerArgs,
@@ -34,7 +36,16 @@ import {
 } from "./auto-architecture-worker-core.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PLUGIN_ROOT = dirname(__dirname);
 const GUARD_SCRIPT_PATH = join(__dirname, "auto-lock-guard.mjs");
+const DEFAULT_UNPAGED_MCP_CONFIG = Object.freeze({
+  mcpServers: {
+    unpaged: {
+      type: "http",
+      url: "https://mcp.unpaged.io/mcp",
+    },
+  },
+});
 
 const STAGE1_TIMEOUT_MS = 5 * 60 * 1000;
 const STAGE2_TIMEOUT_MS = 15 * 60 * 1000;
@@ -298,6 +309,8 @@ export async function runClaudeHeadless({
   documentId = null,
   worktreePath,
   model = null,
+  pluginDir = undefined,
+  mcpConfig = undefined,
   timeoutMs = stage === "stage2" ? STAGE2_TIMEOUT_MS : STAGE1_TIMEOUT_MS,
   claudeBin = process.env.UNPAGED_CLAUDE_BIN || "claude",
   guardScriptPath = GUARD_SCRIPT_PATH,
@@ -325,7 +338,26 @@ export async function runClaudeHeadless({
     settings = buildClaudeLockedSettings({ guardScriptPath, nodeBin });
   }
 
-  const args = buildClaudeWorkerArgs({ stage, model, settings });
+  // `--restricted` ignores user `enabledPlugins`, so explicitly load this
+  // plugin directory (when running from the Claude Code plugin) or fall back
+  // to an explicit Unpaged HTTP MCP config so the worker has Unpaged tools.
+  let effectivePluginDir = pluginDir;
+  let effectiveMcpConfig = mcpConfig;
+  if (effectivePluginDir === undefined && effectiveMcpConfig === undefined) {
+    if (existsSync(join(DEFAULT_PLUGIN_ROOT, ".claude-plugin", "plugin.json"))) {
+      effectivePluginDir = DEFAULT_PLUGIN_ROOT;
+    } else {
+      effectiveMcpConfig = DEFAULT_UNPAGED_MCP_CONFIG;
+    }
+  }
+
+  const args = buildClaudeWorkerArgs({
+    stage,
+    model,
+    settings,
+    pluginDir: effectivePluginDir,
+    mcpConfig: effectiveMcpConfig,
+  });
   const childEnv = {
     ...env,
     UNPAGED_AUTO_ARCH_WORKER: "1",
@@ -716,6 +748,14 @@ function errorFromStructuredVerdict(parsed) {
   return makeTaggedError(msg, { source, code });
 }
 
+function resolveWorkerRuntime(runtime, env = process.env) {
+  return runtime !== "auto"
+    ? runtime
+    : env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN && !env.UNPAGED_PREFER_AGY_CLI
+      ? "antigravity-desktop"
+      : "claude";
+}
+
 /**
  * Selects the execution backend (`claude`, `agy`, or `antigravity-desktop`) and
  * builds a two-stage `runWorker(ctx)` callback for `runAutoArchitectureSync`.
@@ -736,13 +776,18 @@ export function createTwoStageWorker({
   now = () => Date.now(),
   env = process.env,
 } = {}) {
+  const chosenRuntime = resolveWorkerRuntime(runtime, env);
+  const desktopPromptLimits = chosenRuntime === "antigravity-desktop"
+    ? {
+        maxPatchChars: DESKTOP_MAX_PATCH_PREVIEW_CHARS,
+        maxDiffStatChars: 2_500,
+        maxFilesChars: 2_500,
+        maxCommitsChars: 2_500,
+      }
+    : {};
+
   async function invokeStage({ stage, prompt, documentId, worktreePath, title, signal }) {
-    const chosen =
-      runtime !== "auto"
-        ? runtime
-        : env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN && !env.UNPAGED_PREFER_AGY_CLI
-          ? "antigravity-desktop"
-          : "claude";
+    const chosen = chosenRuntime;
 
     if (chosen === "claude") {
       return runClaudeHeadless({
@@ -831,6 +876,7 @@ export function createTwoStageWorker({
         mode: "discover",
         diff: activeDiff,
         skipPatterns: ctx.pointer?.skip || [],
+        ...desktopPromptLimits,
       });
       const discoverRun = await invokeStage({
         stage: "stage1",
@@ -919,6 +965,7 @@ export function createTwoStageWorker({
         mode: "diff",
         diff: activeDiff,
         skipPatterns: ctx.pointer?.skip || [],
+        ...desktopPromptLimits,
       });
       const s1Run = await invokeStage({
         stage: "stage1",
@@ -990,6 +1037,7 @@ export function createTwoStageWorker({
       diff: activeDiff,
       stage1Reason,
       skipPatterns: ctx.pointer?.skip || [],
+      ...desktopPromptLimits,
     });
 
     const s2Run = await invokeStage({

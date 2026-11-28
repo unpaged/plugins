@@ -846,6 +846,7 @@ const light = atom({ plugin: 'unpaged', key: 'architecture' } as const, null as 
 // Module records: the pointer the working folder holds, the last verdict,
 // the Auto-update snapshot, and the comparison under way. The atom is the line's view of them.
 const AUTO_WATCH_MS = 3000
+let isWorkerProcess: boolean | null = null
 let pointer: Pointer | null = null
 let verdict: Verdict | null = null
 let currentAuto: AutoSnapshot = { ...DEFAULT_AUTO }
@@ -1081,6 +1082,16 @@ async function prPreviewContextForResult(
   )
 }
 
+async function inAutoArchWorker($: Api): Promise<boolean> {
+  if (isWorkerProcess !== null) return isWorkerProcess
+  try {
+    isWorkerProcess = (await $.env.get('UNPAGED_AUTO_ARCH_WORKER')) === '1'
+  } catch {
+    isWorkerProcess = false
+  }
+  return isWorkerProcess
+}
+
 async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> {
   const stored = (await $.store.get(storedVerdictFor(documentId))) as Partial<Verdict> | undefined
   if (!stored || stored.documentId !== documentId || !isVerdictState(stored.state)) return null
@@ -1090,6 +1101,7 @@ async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> 
     title: text(stored.title) || null,
     checkedAt: day(stored.checkedAt),
     commit: isCommit(stored.commit) ? stored.commit : null,
+    ...(isCommit(stored.mergeBase) ? { mergeBase: stored.mergeBase } : {}),
     behindSince: day(stored.behindSince),
     reportedAt: text(stored.reportedAt),
   }
@@ -1144,6 +1156,7 @@ async function loadAutoSnapshot(
           title?: string | null
           checkedAt?: string | null
           commit?: string | null
+          mergeBase?: string | null
           behindSince?: string | null
           reportedAt?: string
         } | null
@@ -1164,6 +1177,7 @@ async function loadAutoSnapshot(
             title: text(parsed.verdict.title) || null,
             checkedAt: day(parsed.verdict.checkedAt),
             commit: isCommit(parsed.verdict.commit) ? parsed.verdict.commit : null,
+            ...(isCommit(parsed.verdict.mergeBase) ? { mergeBase: parsed.verdict.mergeBase } : {}),
             behindSince: day(parsed.verdict.behindSince),
             reportedAt: text(parsed.verdict.reportedAt),
           }
@@ -1212,19 +1226,22 @@ function verdictCliArgs(v: Verdict | null): string[] {
   if (!v) return []
   const args: string[] = ['--state', v.state]
   if (v.commit) args.push('--commit', v.commit)
+  if (v.mergeBase) args.push('--merge-base', v.mergeBase)
   if (v.checkedAt) args.push('--checked-at', v.checkedAt)
   if (v.behindSince) args.push('--behind-since', v.behindSince)
   if (v.title) args.push('--title', v.title)
   return args
 }
 
-async function mirrorVerdictToShared($: Api, reported: Verdict) {
+async function mirrorVerdictToShared($: Api, reported: Verdict, { clearError = false } = {}) {
   if (!currentAuto.autoUpdate) return
   const home = await resolveHomeDir($)
   const root = await repositoryRoot($)
   if (!home || !root) return
+  const extra = verdictCliArgs(reported)
+  if (clearError) extra.push('--clear-error')
   await $.process
-    .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'record-verdict', root, ...verdictCliArgs(reported)], {
+    .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'record-verdict', root, ...extra], {
       timeoutMs: 10000,
     })
     .catch(() => undefined)
@@ -1325,7 +1342,7 @@ function startAutoWatch($: Api, graceTicks = 0) {
       stopAutoWatch()
       return
     }
-    void refresh($)
+    void refreshLocal($)
       .then(() => {
         if (currentAuto.running) {
           autoWatchGraceTicks = 0
@@ -1426,7 +1443,7 @@ async function triggerQuietBackgroundCheck(
         stopAutoWatch()
         await update($, light, () => lightFrom(found, verdict, currentAuto)).catch(() => undefined)
       } else {
-        await refresh($).catch(() => undefined)
+        await refreshLocal($).catch(() => undefined)
         // Watch for a few ticks even if the detached child is still finishing
         // git fetch before writing its lock file, so the line starts blinking
         // as soon as the lock appears and settles as soon as it clears.
@@ -1446,7 +1463,7 @@ function startAutoScheduler($: Api) {
   if (autoScheduler) return
   autoScheduler = $.clock.every(PERIODIC_CHECK_MS, () => {
     if (!pointer || comparing) return
-    void refresh($)
+    void refreshLocal($)
       .then(() => {
         if (pointer && currentAuto.autoUpdate && !currentAuto.running && !currentAuto.attentionMessage) {
           return triggerQuietBackgroundCheck($)
@@ -1485,12 +1502,12 @@ async function probe($: Api, found: Pointer): Promise<Verdict | null> {
 }
 
 /**
- * Reads the pointer and the verdict stored on this machine again and draws
- * the line from them, at once; then, where the rules allow it, reads the date
- * note off the canvas and draws again from that. A comparison under way is
- * left as it is.
+ * Pure local refresh from the pointer file, plugin store, and shared
+ * `~/.unpaged/architecture/` JSON files — zero MCP calls and zero Node spawns.
+ * Used by the 3-second active-run watch, the 5-minute scheduler, and post-spawn
+ * status updates.
  */
-async function refresh($: Api) {
+async function refreshLocal($: Api): Promise<Pointer | null> {
   pointer = await readPointer($)
   if (!pointer) {
     verdict = null
@@ -1498,9 +1515,10 @@ async function refresh($: Api) {
     const repository = await isRepository($)
     if (!comparing) {
       stopBlinking()
+      stopAutoWatch()
       await update($, light, () => (repository ? NONE : null))
     }
-    return
+    return null
   }
   const found = pointer
   const [storedVerdict, autoLoaded] = await Promise.all([
@@ -1519,13 +1537,22 @@ async function refresh($: Api) {
       if (autoWatchGraceTicks === 0) stopAutoWatch()
     }
   }
+  return found
+}
+
+/**
+ * Reads the pointer and local verdict/Auto-update files at once; when
+ * `allowProbe` is true (session start and `/clear`/`/resume` redraws only) and
+ * permission rules allow `document_get`, also reads the live canvas date note
+ * without touching shared error state or spawning Node.
+ */
+async function refresh($: Api, { allowProbe = false } = {}) {
+  const found = await refreshLocal($)
+  if (!allowProbe || !found) return
   const probed = await probe($, found)
   if (!probed || pointer?.documentId !== found.documentId) return
   verdict = probed
   await $.store.set(storedVerdictFor(found.documentId), probed).catch(() => undefined)
-  if (currentAuto.autoUpdate) {
-    await mirrorVerdictToShared($, probed)
-  }
   if (!comparing) await update($, light, () => lightFrom(found, probed, currentAuto))
 }
 
@@ -1599,11 +1626,19 @@ async function settleVerdict($: Api, found: Pointer, reported: Verdict, { skipSh
   comparing = null
   if (reported.state !== 'lost' && currentAuto.attentionMessage) {
     currentAuto = { ...currentAuto, attentionMessage: null }
+    await $.store
+      .set(storedAutoFor(found.documentId), {
+        autoUpdate: currentAuto.autoUpdate,
+        autoConsented: currentAuto.autoConsented,
+        defaultBranch: currentAuto.defaultBranch,
+        attentionMessage: null,
+      })
+      .catch(() => undefined)
   }
   stopBlinking()
   await $.store.set(storedVerdictFor(reported.documentId), reported).catch(() => undefined)
   if (!skipSharedMirror && currentAuto.autoUpdate) {
-    await mirrorVerdictToShared($, reported)
+    await mirrorVerdictToShared($, reported, { clearError: true })
   }
   await update($, light, () => lightFrom(found, reported, currentAuto))
 }
@@ -1732,7 +1767,7 @@ async function registerArchitectureTool($: Api) {
 
 /** Once the session has started: the line from the pointer file and the last verdict, and the canvas's date note after it, where it may be read. */
 async function startArchitecture($: Api) {
-  await refresh($).catch(() => undefined)
+  await refresh($, { allowProbe: true }).catch(() => undefined)
   if (pointer && currentAuto.autoUpdate) {
     startAutoScheduler($)
     if (!currentAuto.running && !currentAuto.attentionMessage) {
@@ -1749,7 +1784,7 @@ async function startArchitecture($: Api) {
  */
 async function redrawArchitecture($: Api, source: string) {
   const under = comparing
-  if (!under) return refresh($).catch(() => undefined)
+  if (!under) return refresh($, { allowProbe: true }).catch(() => undefined)
   if (source === 'clear' && !under.started) return giveUp($, 'the conversation was cleared before its turn started').catch(() => undefined)
   await update($, light, () => ({ ...under.previous, state: 'comparing' as const, source: under.source, on: true })).catch(() => undefined)
   startBlinking($)
@@ -1832,6 +1867,8 @@ export const register: Register = on => {
   })
 
   on('session.start', async ($, e, next) => {
+    isWorkerProcess = null
+    if (await inAutoArchWorker($)) return next(e)
     await registerArchitectureTool($)
     try {
       await $.tool.register({
@@ -1878,6 +1915,7 @@ export const register: Register = on => {
 
   // /clear and /resume reset the atoms but not this module: rebuild the view.
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (e.source === 'clear' || e.source === 'resume') currentSessionPlan = null
     await sync($)
     await redrawArchitecture($, String(e.source))
@@ -1967,6 +2005,7 @@ export const register: Register = on => {
   // to FIRST_POLL_WAIT_MS for the first poll. Where the rules do not, the
   // answer carries one line for the agent, once per canvas: offer listening.
   on('tool.call', { tool: unpagedTool([...CREATES, ...EDITS]) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     const input = e as unknown as Record<string, unknown>
@@ -1997,6 +2036,7 @@ export const register: Register = on => {
   // answering its polls until the session ends. The stop runs beside the
   // delete's answer, since its revoke can wait on a permission decision.
   on('tool.call', { tool: unpagedTool(['document_delete']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const documentId = text((e as unknown as Record<string, unknown>).documentId)
     if (ran.deny === undefined && ran.isError !== true) {
@@ -2018,6 +2058,7 @@ export const register: Register = on => {
   // for this repository and a git/PR command finishes cleanly, trigger a quiet
   // locked-down background check (never injects a turn into the active chat).
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const command = text((e as unknown as { command?: unknown }).command)
     if (ran.deny === undefined && ran.isError !== true && pointer && currentAuto.autoUpdate && shouldTriggerCheckForCommand(command)) {
@@ -2029,6 +2070,7 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: GITHUB_PR_MERGE_TOOL }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     if (ran.deny === undefined && ran.isError !== true && pointer && currentAuto.autoUpdate) {
       void triggerQuietBackgroundCheck($)
@@ -2037,6 +2079,7 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: GITHUB_PR_CREATE_TOOL }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const input = e as unknown as Record<string, unknown>
     const toolArgs = { owner: text(input.owner), repo: text(input.repo), head: text(input.head) }
@@ -2052,6 +2095,7 @@ export const register: Register = on => {
   // mod's own mint is a tool call these hooks see too, raised under this
   // plugin's name; it goes on to the server.
   on('tool.call', { tool: unpagedTool(['agent_listener_key_create']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (next.origin.plugin === $.plugin.name) return next(e)
     const input = e as unknown as Record<string, unknown>
     const documentId = text(input.documentId)
@@ -2075,6 +2119,7 @@ export const register: Register = on => {
   // The mod's own revokes are tool calls these hooks see too, raised under
   // this plugin's name; the stop or arm that made them forgets the key itself.
   on('tool.call', { tool: unpagedTool(['agent_listener_key_revoke']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (next.origin.plugin === $.plugin.name) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
@@ -2086,6 +2131,7 @@ export const register: Register = on => {
   // The reply turn is over: the comments it answered are no longer new, on the
   // canvases it covered. A comparison turn over without a report is put back.
   on('turn.complete', async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const covered = await read($, replying)
     if (covered.length > 0) {
       for (const documentId of covered) record(documentId, { unread: 0 })
@@ -2099,6 +2145,7 @@ export const register: Register = on => {
   // The band above the prompt: one line while this session listens, and one
   // for the repository's architecture document while there is something to say.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (e.props.hasSurvey) return next(e)
     const list = await read($, armed)
     const line = await architectureLine($)
@@ -2241,6 +2288,10 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    if (await inAutoArchWorker($)) {
+      isWorkerProcess = null
+      return next(e)
+    }
     if (ENDING_REASONS.has(e.reason)) {
       currentSessionPlan = null
       for (const loop of loops.values()) loop.controller.abort()

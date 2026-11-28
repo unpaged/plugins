@@ -858,6 +858,39 @@ test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transi
     );
     assert.equal(noticeStart.injectSteps.length, 1);
     assert.match(noticeStart.injectSteps[0].systemMessage.metadata.user_markdown, /Auto-update needs attention/);
+
+    // Read-only report-document sync preserves actionable error AND preserves (base <sha>) mergeBase!
+    const docSync = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_1,
+        title: "auto-repo",
+        rootNodeId: "root",
+        nodes: [
+          {
+            id: "root",
+            elements: [
+              { properties: { text: "**Checked:** 2026-11-28" } },
+              { properties: { text: "compared at fedcba9 (base 0123456) on 2026-11-28" } },
+            ],
+          },
+        ],
+      },
+      { homeDir, now: () => t0 + 4000 }
+    );
+    assert.equal(docSync.ok, true);
+    const afterDocSync = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterDocSync?.error?.kind, "actionable", "report-document sync must NOT wipe actionable error");
+    assert.equal(afterDocSync?.verdict?.mergeBase, "0123456", "report-document sync must preserve mergeBase");
+
+    // Manual report DOES clear actionable error.
+    await saveVerdictForRepo(
+      repo,
+      { documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "fedcba9" },
+      { homeDir, now: () => t0 + 5000 }
+    );
+    const afterManualReport = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterManualReport?.error, null);
   });
 });
 

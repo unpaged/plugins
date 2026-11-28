@@ -37,6 +37,11 @@ import {
   verdictFromDocument,
 } from "./architecture-core.mjs";
 import {
+  extractDocumentVerdict,
+  validCommit,
+} from "./auto-architecture-core.mjs";
+import { resolveMergeBaseWithDefault } from "./auto-architecture-git.mjs";
+import {
   readCanvasLock,
   readSharedState,
   updateSharedState,
@@ -246,6 +251,8 @@ export async function saveVerdictForRepo(
     pid = process.pid,
     enableAuto = false,
     consentedBy = "create",
+    clearError = true,
+    mergeBase = null,
   } = {}
 ) {
   const repoRoot = await findRepositoryRoot(targetPath, fs);
@@ -281,6 +288,23 @@ export async function saveVerdictForRepo(
   });
   await fs.rm(join(runDir, `${runKeyForRepo(repoRoot)}.json`), { force: true }).catch(() => {});
 
+  const baseInfo = saved.commit
+    ? await resolveMergeBaseWithDefault(repoRoot, saved.commit).catch(() => null)
+    : null;
+  let parsedRawVerdict = rawVerdict;
+  if (typeof rawVerdict === "string") {
+    try {
+      parsedRawVerdict = JSON.parse(rawVerdict);
+    } catch {
+      parsedRawVerdict = null;
+    }
+  }
+  const rawMergeBase =
+    parsedRawVerdict && typeof parsedRawVerdict === "object" && !Array.isArray(parsedRawVerdict)
+      ? parsedRawVerdict.mergeBase
+      : null;
+  const resolvedMergeBase = validCommit(mergeBase) || validCommit(rawMergeBase) || baseInfo?.mergeBase || null;
+
   // Mirror manual verdicts (and Create's automatic Auto-update opt-in) into
   // ~/.unpaged/architecture/repos/<documentId>.json so Claude Code and
   // Antigravity share the exact same state.
@@ -291,18 +315,27 @@ export async function saveVerdictForRepo(
       const next = {
         ...current,
         title: saved.title || current.title,
-        verdict: saved,
+        defaultBranch: baseInfo?.defaultBranch || current.defaultBranch,
+        verdict: {
+          ...saved,
+          mergeBase: resolvedMergeBase,
+        },
         lastCheckedAt: nowIso,
-        error: saved.state === "lost" ? current.error : null,
+        error: clearError && saved.state !== "lost" ? null : current.error,
       };
+      if (saved.state === "current" && baseInfo?.isOnDefaultBranch && baseInfo.fullCommit) {
+        next.lastCheckedDefaultCommit = baseInfo.fullCommit;
+        next.lastSeenDefaultCommit = baseInfo.fullCommit;
+      }
       if (enableAuto) {
         next.autoUpdate = true;
         next.consentedAt = current.consentedAt || nowIso;
         next.consentedBy = current.consentedBy || consentedBy;
+        next.error = null;
       }
       return next;
     },
-    { homeDir, now, pid, defaults: { title: saved.title } }
+    { homeDir, now, pid, defaults: { title: saved.title, defaultBranch: baseInfo?.defaultBranch || null } }
   ).catch(() => {});
 
   return { ok: true, verdict: saved, repoRoot, autoEnabled: Boolean(enableAuto) };
@@ -356,7 +389,15 @@ export async function saveVerdictFromDocumentForRepo(
     await clearRunState(repoRoot, { homeDir, fs });
     return { ok: true, found: false, documentId: pointer.documentId, repoRoot };
   }
-  const saved = await saveVerdictForRepo(repoRoot, extracted, { homeDir, fs, now, pid });
+  const richExtracted = extractDocumentVerdict(pointer.documentId, parsed);
+  const saved = await saveVerdictForRepo(repoRoot, extracted, {
+    homeDir,
+    fs,
+    now,
+    pid,
+    clearError: false,
+    mergeBase: richExtracted?.mergeBase ?? null,
+  });
   if (!saved.ok) {
     return saved;
   }

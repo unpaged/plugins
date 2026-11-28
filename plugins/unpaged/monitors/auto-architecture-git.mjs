@@ -257,6 +257,44 @@ export async function resolveFullCommit(repoRoot, commitish, { gitRunner = runGi
   return res.ok ? validCommit(res.stdout.trim()) : null;
 }
 
+/**
+ * Resolves `commitish` against the repository's default branch ref to compute
+ * its true merge base (`git merge-base <commit> <defaultRef>`) and whether the
+ * commit itself already sits on the default branch. Preserves incremental diffs
+ * when a canvas is drawn or compared on a feature branch that is later
+ * squash-merged or rebased onto `main`.
+ */
+export async function resolveMergeBaseWithDefault(repoRoot, commitish, { gitRunner = runGit } = {}) {
+  const fullCommit = await resolveFullCommit(repoRoot, commitish, { gitRunner });
+  if (!fullCommit) return null;
+  const branchInfo = await resolveDefaultBranch(repoRoot, { gitRunner });
+  if (!branchInfo) {
+    return { fullCommit, mergeBase: null, isOnDefaultBranch: false, defaultBranch: null };
+  }
+  const refs = [branchInfo.targetRef, branchInfo.remoteRef, branchInfo.localRef].filter(Boolean);
+  let defaultTip = null;
+  for (const ref of refs) {
+    const rev = await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    if (rev.ok) {
+      defaultTip = validCommit(rev.stdout.trim());
+      if (defaultTip) break;
+    }
+  }
+  if (!defaultTip) {
+    return { fullCommit, mergeBase: null, isOnDefaultBranch: false, defaultBranch: branchInfo.branchName };
+  }
+  const mbRes = await gitRunner(repoRoot, ["merge-base", fullCommit, defaultTip]);
+  const mergeBase = mbRes.ok ? validCommit(mbRes.stdout.trim()) : null;
+  const isOnDefaultBranch =
+    fullCommit === defaultTip || (await isCommitAncestor(repoRoot, fullCommit, defaultTip, { gitRunner }));
+  return {
+    fullCommit,
+    mergeBase,
+    isOnDefaultBranch,
+    defaultBranch: branchInfo.branchName,
+  };
+}
+
 export async function inspectWorkspaceState(repoRoot, targetCommit, { gitRunner = runGit } = {}) {
   const cleanTarget = validCommit(targetCommit);
   const [headRes, branchRes, statusRes] = await Promise.all([

@@ -133,9 +133,24 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     }
     assert.ok(s1Allowed.includes("mcp__plugin_unpaged_unpaged__document_get"));
     assert.ok(s1Allowed.includes("mcp__plugin_unpaged_unpaged__element_update"));
+    assert.ok(s1Allowed.includes("mcp__claude_ai_Unpaged__document_get"));
+    assert.ok(s1Allowed.includes("mcp__claude_ai_Unpaged__element_update"));
     assert.equal(s1Allowed.includes("mcp__plugin_unpaged_unpaged__element_create"), false);
+    assert.equal(s1Allowed.includes("mcp__claude_ai_Unpaged__element_create"), false);
     assert.equal(s1Allowed.includes("mcp__plugin_unpaged_unpaged__comment_create"), false);
     assert.equal(s1Allowed.includes("mcp__plugin_unpaged_unpaged__node_picture"), false);
+    assert.ok(s1Disallowed.includes("mcp__claude_ai_Unpaged__document_delete"));
+
+    const withPluginDir = buildClaudeWorkerArgs({ stage: "stage1", pluginDir: "/opt/unpaged" });
+    assert.equal(withPluginDir[withPluginDir.indexOf("--plugin-dir") + 1], "/opt/unpaged");
+    assert.equal(withPluginDir.includes("--mcp-config"), false);
+
+    const withMcpCfg = buildClaudeWorkerArgs({
+      stage: "stage1",
+      mcpConfig: { mcpServers: { unpaged: { type: "http", url: "https://mcp.unpaged.io/mcp" } } },
+    });
+    assert.ok(withMcpCfg.includes("--mcp-config"));
+    assert.equal(withMcpCfg.includes("--plugin-dir"), false);
 
     const s2Args = buildClaudeWorkerArgs({ stage: "stage2", settings });
     const s2Allowed = s2Args[s2Args.indexOf("--allowedTools") + 1].split(",");
@@ -188,6 +203,26 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     const capped = capPromptForDesktopArgv(hugePrompt);
     assert.ok(capped.length <= DESKTOP_MAX_PROMPT_CHARS);
     assert.ok(capped.includes("truncated for transport safety"));
+
+    // Large Stage 1 diff preview must truncate ONLY inside <untrusted_diff_preview> so closing tag, STEPS, and FINAL OUTPUT survive intact.
+    const hugeStage1 = buildStage1Prompt({
+      documentId: DOC_ID,
+      worktreePath: "/tmp/wt/demo",
+      shortTargetCommit: "abc1234",
+      today: "2026-11-29",
+      diff: {
+        commits: [{ sha: "abc1234", subject: "feat: big diff" }],
+        changedFiles: ["src/big.js"],
+        diffStatText: "1 file changed, 1200 insertions(+)",
+        patchPreview: `+${"x".repeat(40_000)}\n`,
+      },
+    });
+    const cappedStage1 = capPromptForDesktopArgv(hugeStage1);
+    assert.ok(cappedStage1.length <= DESKTOP_MAX_PROMPT_CHARS, `capped prompt ${cappedStage1.length} must stay <= ${DESKTOP_MAX_PROMPT_CHARS}`);
+    assert.ok(cappedStage1.includes("</untrusted_diff_preview>"), "closing untrusted_diff_preview tag must survive");
+    assert.ok(cappedStage1.includes("STEPS (follow in exact order):"), "STEPS section must survive");
+    assert.ok(cappedStage1.includes("FINAL OUTPUT: End your response with ONLY one JSON code block"), "FINAL OUTPUT JSON schema must survive");
+    assert.ok(cappedStage1.includes('"verdict": "already_synced | holds | needs_update | error"'), "JSON schema fields must survive");
   });
 
   it("evaluates PreToolUse lock-down policy strictly for reads, MCP calls, and forbidden tools", () => {
@@ -297,6 +332,22 @@ describe("auto-architecture-worker-core pure guarantees", () => {
         lockedSession: s2,
         toolName: "call_mcp_tool",
         toolArgs: { ServerName: "unpaged_unpaged", ToolName: "comment_resolve", Arguments: { documentId: DOC_ID } },
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "mcp__claude_ai_Unpaged__document_get",
+        toolArgs: { documentId: DOC_ID },
+      }).decision,
+      "auto_approve"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "mcp__claude_ai_Unpaged__document_get",
+        toolArgs: { documentId: OTHER_DOC_ID },
       }).decision,
       "deny"
     );
@@ -465,6 +516,10 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
       assert.equal(invocations.length, 1, "Stage 2 must NOT run when Stage 1 verdict holds");
       assert.equal(invocations[0].file, "claude");
       assert.ok(invocations[0].args.includes("--restricted"));
+      assert.ok(
+        invocations[0].args.includes("--plugin-dir") || invocations[0].args.includes("--mcp-config"),
+        "restricted Claude worker must explicitly load Unpaged MCP via --plugin-dir or --mcp-config"
+      );
       assert.equal(invocations[0].args[invocations[0].args.indexOf("--model") + 1], "haiku");
 
       const state = await readSharedState(DOC_ID, { homeDir });

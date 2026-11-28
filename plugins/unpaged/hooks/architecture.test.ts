@@ -742,4 +742,134 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(w.calls.submits).toEqual([])
     expect(w.calls.toasts).toEqual([])
   })
+
+  test('UNPAGED_AUTO_ARCH_WORKER=1 skips all interactive mod registrations, probes, background checks, and auto-arming hooks', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03'),
+      env: { HOME: '/home/dev', UNPAGED_AUTO_ARCH_WORKER: '1' },
+    })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: null,
+      }),
+    )
+    on('tool.call', { tool: 'mcp__plugin_unpaged_unpaged__element_update' }, () => ({
+      result: [{ type: 'text', text: '{"ok":true}' }],
+      text: '{"ok":true}',
+    }) as never)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: false })
+    await w.clock.advance(500)
+    expect(w.calls.registeredTools).toEqual([])
+    expect(w.calls.mcp).toEqual([])
+    expect(w.calls.process).toEqual([])
+    expect(w.calls.architecture).toBeNull()
+    const editRes = await $.tool.call({
+      tool: 'mcp__plugin_unpaged_unpaged__element_update',
+      documentId: ARCH,
+      nodeId: 'root',
+      elementId: 'el-1',
+    } as never)
+    expect((editRes as { context?: unknown }).context).toBeUndefined()
+    expect(w.calls.mcp).toEqual([])
+  })
+
+  test('autoWatch (3s) and autoScheduler (5m) use local files only: document_get runs once at session start and zero record-verdict processes spawn while polling', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { HOME: '/home/dev' },
+    })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: null,
+      }),
+    )
+    w.files.set(
+      `/home/dev/.unpaged/architecture/locks/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        owner: 'claude',
+        pid: 99999,
+        token: 'a1b2c3d4e5f6a1b2',
+        repoRoot: '/repo',
+        targetCommit: 'def5678',
+        stage: 'stage1',
+        startedAt: new Date(NOW - 5000).toISOString(),
+        heartbeatAt: new Date(NOW - 1000).toISOString(),
+      }),
+    )
+    await start($, w, l => l?.state === 'comparing')
+    await until(() => w.calls.mcp.some(c => c.tool === 'document_get'))
+    expect(w.calls.mcp.filter(c => c.tool === 'document_get')).toHaveLength(1)
+    expect(w.calls.process.filter(p => p.argv.includes('record-verdict'))).toEqual([])
+
+    // Advance across 10 x 3s watch ticks while lock is held -> still ONLY 1 document_get and 0 record-verdict!
+    for (let i = 0; i < 10; i++) {
+      await w.clock.advance(3000)
+    }
+    expect(w.calls.mcp.filter(c => c.tool === 'document_get')).toHaveLength(1)
+    expect(w.calls.process.filter(p => p.argv.includes('record-verdict'))).toEqual([])
+
+    // Lock clears -> scheduler ticks after 5 minutes -> still ONLY 1 document_get and 0 record-verdict!
+    w.files.delete(`/home/dev/.unpaged/architecture/locks/${ARCH}.json`)
+    await w.clock.advance(3000)
+    await w.clock.advance(5 * 60_000)
+    expect(w.calls.mcp.filter(c => c.tool === 'document_get')).toHaveLength(1)
+    expect(w.calls.process.filter(p => p.argv.includes('record-verdict'))).toEqual([])
+
+    // A real manual architecture_report call DOES mirror to shared state with --clear-error.
+    await $.tool.call({ tool: REPORT, documentId: ARCH, state: 'current', checkedAt: '2026-11-10', commit: 'def5678' } as never)
+    expect(
+      w.calls.process.some(p => p.argv.includes('record-verdict') && p.argv.includes('--clear-error')),
+    ).toBe(true)
+  })
+
+  test('verdictFromDocument preserves (base <sha>) and enabling Auto-update forwards --merge-base', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { HOME: '/home/dev' },
+    })
+    repo(on, w)
+    await start($, w, l => l?.state === 'current')
+    expect(w.store.get(`architecture:${ARCH}`)).toEqual(expect.objectContaining({ commit: 'def5678', mergeBase: '0123abc' }))
+
+    await press($, 'arch-auto')
+    const pane = await $.ui.mount({
+      plugin: 'unpaged',
+      surface: 'terminal',
+      component: 'Pane',
+      props: paneProps('Auto-update Architecture'),
+      requestId: 'unpaged-auto-consent',
+    })
+    await pane.press({ key: 'confirm-auto' })
+    await until(() => w.calls.process.some(p => p.argv.includes('enable')))
+    await pane.unmount()
+
+    const enableCall = w.calls.process.find(p => p.argv.includes('enable'))
+    expect(enableCall?.argv).toEqual(expect.arrayContaining(['--commit', 'def5678', '--merge-base', '0123abc']))
+  })
 })

@@ -168,6 +168,7 @@ export async function recordManualVerdict(
     fullCommit = null,
     defaultBranch = null,
     title = null,
+    clearError = false,
     homeDir = homedir(),
     now = () => Date.now(),
     pid = process.pid,
@@ -190,7 +191,7 @@ export async function recordManualVerdict(
         defaultBranch: defaultBranch || current.defaultBranch,
         verdict: normalizedVerdict,
         lastCheckedAt: nowIso,
-        error: normalizedVerdict.state === "lost" ? current.error : null,
+        error: clearError && normalizedVerdict.state !== "lost" ? null : current.error,
       };
       if (cleanFull) {
         next.lastCheckedDefaultCommit = cleanFull;

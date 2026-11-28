@@ -823,6 +823,168 @@ test("CLI enable --commit seeds baseline so first check is zero AI cost and subs
   });
 });
 
+test("feature-branch Create/enable seed keeps true merge-base so squash-merge onto main runs incremental Stage 1 (not history_rewritten)", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+
+    // Engineer branches off main, creates the architecture canvas on a feature branch commit.
+    git(cloneDir, "checkout", "-b", "feat/arch-work");
+    await writeFile(join(cloneDir, "src", "branch-work.ts"), "export const branchWork = 1;\n", "utf8");
+    git(cloneDir, "add", ".");
+    git(cloneDir, "commit", "-m", "feat: work on feature branch");
+    const featCommit = git(cloneDir, "rev-parse", "HEAD");
+
+    const enableRes = spawnSync(
+      process.execPath,
+      [
+        SYNC_CLI_PATH,
+        "enable",
+        cloneDir,
+        "--by",
+        "create",
+        "--state",
+        "current",
+        "--commit",
+        featCommit.slice(0, 7),
+        "--checked-at",
+        "2026-11-29",
+      ],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(enableRes.status, 0, enableRes.stderr);
+    const savedAfterEnable = await readSharedState(DOC_1, { homeDir });
+    assert.equal(savedAfterEnable?.verdict?.commit, featCommit.slice(0, 7));
+    assert.equal(savedAfterEnable?.verdict?.mergeBase, baseCommit, "must record true merge-base with default branch");
+    assert.equal(savedAfterEnable?.lastCheckedDefaultCommit, null, "must NOT seed lastCheckedDefaultCommit with a feature-branch SHA");
+
+    // Simulate a GitHub squash-merge of the feature branch onto main (feature SHA is NOT an ancestor of main!).
+    git(cloneDir, "checkout", "main");
+    git(cloneDir, "branch", "-D", "feat/arch-work");
+    await writeFile(join(seedDir, "src", "branch-work.ts"), "export const branchWork = 1;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: squash-merged PR (#42)");
+    git(seedDir, "push", "--quiet", "origin", "main");
+
+    const checkRes = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+    const checkJson = JSON.parse(checkRes.stdout);
+    assert.equal(checkJson.outcome, "prepared");
+    assert.equal(checkJson.strategy, "stage1_diff", "squash-merge must fall back to mergeBase for incremental Stage 1, not stage2_full_fallback");
+    assert.equal(checkJson.diff.startCommit, baseCommit);
+
+    // Explicit --merge-base also works even when --commit is an unknown deleted remote feature SHA.
+    const homeDir2 = join(dir, "home-explicit-base");
+    const env2 = { ...process.env, HOME: homeDir2, USERPROFILE: homeDir2 };
+    const enableWithBase = spawnSync(
+      process.execPath,
+      [
+        SYNC_CLI_PATH,
+        "enable",
+        cloneDir,
+        "--by",
+        "user",
+        "--state",
+        "current",
+        "--commit",
+        "deadbee",
+        "--merge-base",
+        baseCommit.slice(0, 7),
+        "--checked-at",
+        "2026-11-29",
+      ],
+      { env: env2, encoding: "utf8" }
+    );
+    assert.equal(enableWithBase.status, 0, enableWithBase.stderr);
+    const checkRes2 = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"],
+      { env: env2, encoding: "utf8" }
+    );
+    assert.equal(checkRes2.status, 0, checkRes2.stderr);
+    assert.equal(JSON.parse(checkRes2.stdout).strategy, "stage1_diff");
+  });
+});
+
+test("CLI record-verdict preserves actionable and transient errors by default and clears only with --clear-error", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const now = () => Date.parse("2026-11-29T12:00:00Z");
+
+    await setAutoUpdatePreference(DOC_1, { enabled: true, title: "demo-app" }, { homeDir, now });
+    const { updateSharedState } = await import("./auto-architecture-store.mjs");
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: {
+          kind: "actionable",
+          code: "auth_expired",
+          message: "Sign in to Unpaged to resume auto-update.",
+          at: new Date(now()).toISOString(),
+          retryAfter: null,
+          consecutiveFailures: 1,
+        },
+      }),
+      { homeDir, now }
+    );
+
+    // Without --clear-error: actionable pause MUST be preserved!
+    const keepActionable = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "record-verdict", cloneDir, "--state", "current", "--commit", baseCommit.slice(0, 7), "--checked-at", "2026-11-29"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(keepActionable.status, 0, keepActionable.stderr);
+    const afterPlain = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterPlain?.error?.kind, "actionable");
+    assert.equal(afterPlain?.error?.code, "auth_expired");
+
+    // Transient retryAfter backoff MUST also be preserved without --clear-error!
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: {
+          kind: "transient",
+          code: "rate_limited",
+          message: "429 rate limit",
+          at: new Date(now()).toISOString(),
+          retryAfter: new Date(now() + 30 * 60_000).toISOString(),
+          consecutiveFailures: 3,
+        },
+      }),
+      { homeDir, now }
+    );
+    const keepTransient = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "record-verdict", cloneDir, "--state", "current", "--commit", baseCommit.slice(0, 7), "--checked-at", "2026-11-29"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(keepTransient.status, 0, keepTransient.stderr);
+    const afterTransient = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterTransient?.error?.kind, "transient");
+    assert.equal(afterTransient?.error?.consecutiveFailures, 3);
+
+    // With --clear-error (real manual Compare/Update report): error clears cleanly!
+    const cleared = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "record-verdict", cloneDir, "--state", "current", "--commit", baseCommit.slice(0, 7), "--checked-at", "2026-11-29", "--clear-error"],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(cleared.status, 0, cleared.stderr);
+    const afterClear = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterClear?.error, null);
+  });
+});
+
 test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [
