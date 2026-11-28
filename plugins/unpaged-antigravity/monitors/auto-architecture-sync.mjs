@@ -52,6 +52,7 @@ import {
   runGit,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
+import { createTwoStageWorker } from "./auto-architecture-worker.mjs";
 
 const MAX_POINTER_BYTES = 256 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -656,6 +657,8 @@ function parseCliFlags(argv) {
     else if (arg === "--skip-remote") flags.skipRemote = true;
     else if (arg === "--owner" || arg === "--by") {
       flags.owner = argv[++i] || "plugin";
+    } else if (arg === "--runner") {
+      flags.runner = argv[++i] || "auto";
     } else if (!arg.startsWith("-")) {
       positionals.push(arg);
     }
@@ -670,11 +673,15 @@ async function runCli() {
 
   switch (verb) {
     case "check": {
+      const runWorker = flags.prepareOnly
+        ? null
+        : createTwoStageWorker({ runtime: flags.runner || "auto" });
       const res = await runAutoArchitectureSync(target, {
         owner: flags.owner || "cli",
         immediate: Boolean(flags.immediate),
         retryActionable: Boolean(flags.retry),
         skipRemoteFetch: Boolean(flags.skipRemote),
+        runWorker,
       });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return res.ok ? 0 : 1;

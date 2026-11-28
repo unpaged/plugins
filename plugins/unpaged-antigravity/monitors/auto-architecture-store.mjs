@@ -395,19 +395,27 @@ export async function registerLockedSession(
   return record;
 }
 
-export async function readLockedSession(conversationId, { homeDir = homedir(), now = () => Date.now() } = {}) {
-  if (typeof conversationId !== "string" || !SAFE_CONV_ID.test(conversationId)) return null;
+export async function inspectLockedSession(conversationId, { homeDir = homedir(), now = () => Date.now() } = {}) {
+  if (typeof conversationId !== "string" || !SAFE_CONV_ID.test(conversationId)) {
+    return { status: "none", session: null };
+  }
   const { lockedSessionsDir } = sharedArchitecturePaths(homeDir);
   try {
     const raw = await readBoundedText(join(lockedSessionsDir, `${conversationId}.json`));
-    if (!raw) return null;
+    if (!raw) return { status: "corrupt", session: null };
     const record = normalizeLockedSession(raw, conversationId);
-    if (!record) return null;
-    if (now() >= Date.parse(record.expiresAt)) return null;
-    return record;
-  } catch {
-    return null;
+    if (!record) return { status: "corrupt", session: null };
+    if (now() >= Date.parse(record.expiresAt)) return { status: "expired", session: null };
+    return { status: "locked", session: record };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { status: "none", session: null };
+    return { status: "corrupt", session: null };
   }
+}
+
+export async function readLockedSession(conversationId, { homeDir = homedir(), now = () => Date.now() } = {}) {
+  const inspected = await inspectLockedSession(conversationId, { homeDir, now });
+  return inspected.status === "locked" ? inspected.session : null;
 }
 
 export async function unregisterLockedSession(conversationId, { homeDir = homedir() } = {}) {
