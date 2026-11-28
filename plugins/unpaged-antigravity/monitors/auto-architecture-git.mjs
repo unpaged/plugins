@@ -86,7 +86,29 @@ export function runGit(
   });
 }
 
-export async function resolveDefaultBranch(repoRoot, { gitRunner = runGit } = {}) {
+function parseRemoteHeadSymref(stdout) {
+  if (typeof stdout !== "string" || !stdout.trim()) return null;
+  let branchName = null;
+  let hasHeadCommit = false;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const symMatch = line.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD$/);
+    if (symMatch) {
+      branchName = validBranchName(symMatch[1]);
+      continue;
+    }
+    if (/^[0-9a-f]{40,64}\s+HEAD$/i.test(line)) {
+      hasHeadCommit = true;
+    }
+  }
+  return branchName && hasHeadCommit ? branchName : null;
+}
+
+export async function resolveDefaultBranch(
+  repoRoot,
+  { gitRunner = runGit, allowRemote = true, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}
+) {
   const hasOrigin = (await gitRunner(repoRoot, ["remote", "get-url", "origin"])).ok;
   const originHead = await gitRunner(repoRoot, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
   if (originHead.ok) {
@@ -134,19 +156,51 @@ export async function resolveDefaultBranch(repoRoot, { gitRunner = runGit } = {}
     }
   }
 
-  // Fallback for single-branch repositories with a non-standard default branch.
-  const current = await gitRunner(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  const currentBranch = current.ok ? validBranchName(current.stdout.trim()) : null;
-  if (currentBranch) {
-    return {
-      hasOrigin,
-      remoteName: hasOrigin ? "origin" : null,
-      branchName: currentBranch,
-      remoteRef: hasOrigin ? `refs/remotes/origin/${currentBranch}` : null,
-      localRef: `refs/heads/${currentBranch}`,
-      targetRef: `refs/heads/${currentBranch}`,
-    };
+  // With `origin` but no local `origin/HEAD` (e.g. locally initialized repos with
+  // a non-standard default branch such as `develop`), ask the remote directly
+  // using the non-interactive env + timeout rather than guessing HEAD.
+  if (hasOrigin && allowRemote) {
+    const lsRemote = await gitRunner(repoRoot, ["ls-remote", "--symref", "origin", "HEAD"], { timeoutMs });
+    const remoteBranch = lsRemote.ok ? parseRemoteHeadSymref(lsRemote.stdout) : null;
+    if (remoteBranch) {
+      const remoteRef = `refs/remotes/origin/${remoteBranch}`;
+      return {
+        hasOrigin: true,
+        remoteName: "origin",
+        branchName: remoteBranch,
+        remoteRef,
+        localRef: `refs/heads/${remoteBranch}`,
+        targetRef: remoteRef,
+      };
+    }
   }
+
+  // Without `origin`, only treat a non-standard branch as the default branch
+  // when it is the repository's sole local branch. Never fall back to whatever
+  // feature branch happens to be checked out.
+  if (!hasOrigin) {
+    const refsRes = await gitRunner(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+    if (refsRes.ok) {
+      const branches = refsRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (branches.length === 1) {
+        const soleBranch = validBranchName(branches[0]);
+        if (soleBranch) {
+          return {
+            hasOrigin: false,
+            remoteName: null,
+            branchName: soleBranch,
+            remoteRef: null,
+            localRef: `refs/heads/${soleBranch}`,
+            targetRef: `refs/heads/${soleBranch}`,
+          };
+        }
+      }
+    }
+  }
+
   return null;
 }
 
@@ -159,7 +213,11 @@ export async function quietRemoteFetch(
   repoRoot,
   { gitRunner = runGit, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, skipRemote = false } = {}
 ) {
-  let info = await resolveDefaultBranch(repoRoot, { gitRunner });
+  let info = await resolveDefaultBranch(repoRoot, {
+    gitRunner,
+    allowRemote: !skipRemote,
+    timeoutMs,
+  });
   let fetched = false;
   let offlineOrAuthSkipped = false;
 
@@ -173,7 +231,11 @@ export async function quietRemoteFetch(
     if (fetchRes.ok) {
       fetched = true;
       // Refresh resolution in case origin/HEAD or origin/<branch> just appeared.
-      const refreshed = await resolveDefaultBranch(repoRoot, { gitRunner });
+      const refreshed = await resolveDefaultBranch(repoRoot, {
+        gitRunner,
+        allowRemote: false,
+        timeoutMs,
+      });
       if (refreshed) info = refreshed;
     } else {
       offlineOrAuthSkipped = true;
@@ -267,7 +329,7 @@ export async function resolveFullCommit(repoRoot, commitish, { gitRunner = runGi
 export async function resolveMergeBaseWithDefault(repoRoot, commitish, { gitRunner = runGit } = {}) {
   const fullCommit = await resolveFullCommit(repoRoot, commitish, { gitRunner });
   if (!fullCommit) return null;
-  const branchInfo = await resolveDefaultBranch(repoRoot, { gitRunner });
+  const branchInfo = await resolveDefaultBranch(repoRoot, { gitRunner, allowRemote: true, timeoutMs: 5_000 });
   if (!branchInfo) {
     return { fullCommit, mergeBase: null, isOnDefaultBranch: false, defaultBranch: null };
   }

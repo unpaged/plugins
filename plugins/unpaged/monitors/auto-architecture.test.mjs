@@ -40,6 +40,7 @@ import {
   createCleanCheckout,
   nonInteractiveGitEnv,
   quietRemoteFetch,
+  resolveDefaultBranch,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
 import { runAutoArchitectureSync } from "./auto-architecture-sync.mjs";
@@ -982,6 +983,121 @@ test("CLI record-verdict preserves actionable and transient errors by default an
     assert.equal(cleared.status, 0, cleared.stderr);
     const afterClear = await readSharedState(DOC_1, { homeDir });
     assert.equal(afterClear?.error, null);
+  });
+});
+
+test("non-standard default branch (develop) with missing origin/HEAD never treats checked-out feature branch as default", async () => {
+  await withTempDir(async (dir) => {
+    // Case 1: origin's HEAD points to develop, local origin/HEAD is missing, checked out on feature/secret.
+    const home1 = join(dir, "home1");
+    const env1 = { ...process.env, HOME: home1, USERPROFILE: home1 };
+    const bare1 = join(dir, "origin-develop.git");
+    const repo1 = join(dir, "repo-develop");
+    await mkdir(bare1, { recursive: true });
+    await mkdir(join(repo1, ".unpaged"), { recursive: true });
+    await mkdir(join(repo1, "src"), { recursive: true });
+    git(bare1, "init", "--bare", "--initial-branch=develop");
+    git(repo1, "init", "--initial-branch=develop");
+    await writeFile(join(repo1, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "dev-app" }), "utf8");
+    await writeFile(join(repo1, "src", "index.ts"), "export const v = 1;\n", "utf8");
+    git(repo1, "add", ".");
+    git(repo1, "commit", "-m", "initial on develop");
+    git(repo1, "remote", "add", "origin", bare1);
+    git(repo1, "push", "-u", "origin", "develop");
+    const developHead = git(repo1, "rev-parse", "HEAD");
+
+    // Enable on develop, then switch to feature/secret with unmerged work.
+    assert.equal(
+      spawnSync(process.execPath, [SYNC_CLI_PATH, "enable", repo1, "--by", "consent", "--state", "current", "--commit", developHead.slice(0, 7)], {
+        env: env1,
+        encoding: "utf8",
+      }).status,
+      0
+    );
+    git(repo1, "checkout", "-b", "feature/secret");
+    await writeFile(join(repo1, "src", "unreleased.ts"), "export const secret = true;\n", "utf8");
+    git(repo1, "add", ".");
+    git(repo1, "commit", "-m", "wip: unmerged secret feature");
+    const featureHead = git(repo1, "rev-parse", "HEAD");
+
+    // check --prepare-only must target develop (already_up_to_date), NEVER feature/secret!
+    const check1 = spawnSync(process.execPath, [SYNC_CLI_PATH, "check", repo1, "--prepare-only", "--immediate"], {
+      env: env1,
+      encoding: "utf8",
+    });
+    assert.equal(check1.status, 0, check1.stderr);
+    const check1Json = JSON.parse(check1.stdout);
+    assert.equal(check1Json.outcome, "already_up_to_date");
+    assert.equal(check1Json.targetCommit, developHead);
+    const state1 = await readSharedState(DOC_1, { homeDir: home1 });
+    assert.equal(state1?.defaultBranch, "develop");
+
+    // record-verdict while checked out on feature/secret must record defaultBranch=develop and mergeBase=developHead.
+    assert.equal(
+      spawnSync(
+        process.execPath,
+        [SYNC_CLI_PATH, "record-verdict", repo1, "--state", "current", "--commit", featureHead.slice(0, 7)],
+        { env: env1, encoding: "utf8" }
+      ).status,
+      0
+    );
+    const state1After = await readSharedState(DOC_1, { homeDir: home1 });
+    assert.equal(state1After?.defaultBranch, "develop");
+    assert.equal(state1After?.verdict?.mergeBase, developHead);
+
+    // Case 2: origin has unborn HEAD (no develop symref) and no main/master/trunk -> must return no_default_branch!
+    const home2 = join(dir, "home2");
+    const env2 = { ...process.env, HOME: home2, USERPROFILE: home2 };
+    const bare2 = join(dir, "origin-unborn.git");
+    const repo2 = join(dir, "repo-unborn");
+    await mkdir(bare2, { recursive: true });
+    await mkdir(join(repo2, ".unpaged"), { recursive: true });
+    await mkdir(join(repo2, "src"), { recursive: true });
+    git(bare2, "init", "--bare", "--initial-branch=unborn-default");
+    git(repo2, "init", "--initial-branch=develop");
+    await writeFile(join(repo2, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "unborn-app" }), "utf8");
+    await writeFile(join(repo2, "src", "index.ts"), "export const v = 1;\n", "utf8");
+    git(repo2, "add", ".");
+    git(repo2, "commit", "-m", "initial on develop");
+    git(repo2, "remote", "add", "origin", bare2);
+    git(repo2, "push", "-u", "origin", "develop");
+    git(repo2, "checkout", "-b", "feature/secret");
+    await writeFile(join(repo2, "src", "unreleased.ts"), "export const secret = true;\n", "utf8");
+    git(repo2, "add", ".");
+    git(repo2, "commit", "-m", "wip: unmerged secret feature");
+    const feature2Head = git(repo2, "rev-parse", "HEAD");
+
+    assert.equal(
+      spawnSync(process.execPath, [SYNC_CLI_PATH, "enable", repo2, "--by", "consent", "--state", "current", "--commit", feature2Head.slice(0, 7)], {
+        env: env2,
+        encoding: "utf8",
+      }).status,
+      0
+    );
+    const check2 = spawnSync(process.execPath, [SYNC_CLI_PATH, "check", repo2, "--prepare-only", "--immediate"], {
+      env: env2,
+      encoding: "utf8",
+    });
+    assert.equal(check2.status, 0, check2.stderr);
+    const check2Json = JSON.parse(check2.stdout);
+    assert.equal(check2Json.outcome, "no_default_branch");
+    const state2 = await readSharedState(DOC_1, { homeDir: home2 });
+    assert.notEqual(state2?.defaultBranch, "feature/secret");
+
+    // Case 3: local-only repo (no origin) with single branch develop resolves develop,
+    // but once a second branch feature/secret exists, resolveDefaultBranch refuses to guess.
+    const localOnly = join(dir, "repo-local-only");
+    await mkdir(join(localOnly, "src"), { recursive: true });
+    git(localOnly, "init", "--initial-branch=develop");
+    await writeFile(join(localOnly, "src", "index.ts"), "export const v = 1;\n", "utf8");
+    git(localOnly, "add", ".");
+    git(localOnly, "commit", "-m", "initial");
+    const soleInfo = await resolveDefaultBranch(localOnly);
+    assert.equal(soleInfo?.branchName, "develop");
+
+    git(localOnly, "checkout", "-b", "feature/secret");
+    const ambiguousInfo = await resolveDefaultBranch(localOnly);
+    assert.equal(ambiguousInfo, null, "must not guess checked-out feature branch when multiple local branches exist");
   });
 });
 
