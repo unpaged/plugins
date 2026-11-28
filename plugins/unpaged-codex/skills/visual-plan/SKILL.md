@@ -174,9 +174,10 @@ Use the root node as the reviewer-first overview:
   crowds the title), place a quiet planned-by pill holding its own `text`
   element (`Inter` 13 `#4a3a2d`): `**Planned by:** Codex · <model>` when this
   task drafted the plan (the draft-first path or a plan it wrote earlier), using
-  the human-readable model name (e.g. `Codex · GPT-5.4` — never a raw snapshot
-  ID; if you cannot tell the exact model name, write only `**Planned by:**
-  Codex` and never guess). For an explicit user-supplied or pasted plan that
+  the human-readable name of the model that drafted the plan (e.g. `Codex ·
+  GPT-5.4` — never a raw snapshot ID; if the model was switched after drafting
+  and you cannot tell which model drafted it, or you cannot tell the exact model
+  name, write only `**Planned by:** Codex` and never guess). For an explicit user-supplied or pasted plan that
   this task did not draft, record the author only if the user explicitly states
   it; otherwise omit the planned-by pill so the header shows the status pill
   alone. Keep this pill separate from the status element and out of
