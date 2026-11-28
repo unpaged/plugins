@@ -1,32 +1,8 @@
-// The architecture line, its pure part: what the pointer file, the date note
-// and a verdict mean, how the line reads in each state, and the prompts the
-// plugin submits. Nothing here touches $: register.ts holds the hooks and the
-// module's state, since the engine follows $ inside one file only.
-//
-// The architecture light: one line above the prompt that says whether the
-// repository's architecture document on Unpaged still describes the code.
-//
-// A repository names its architecture canvas in a small pointer file,
-// .unpaged/architecture.json, which /unpaged:architecture writes when it
-// draws the canvas. From then on, when the person presses "compare" on the
-// line, the mod submits one prompt that has the session compare the canvas
-// with the code in a separate helper and mark the canvas; the line blinks
-// yellow meanwhile and settles when the command reports the verdict through
-// the mod's architecture_report tool. Nothing starts a comparison on its own:
-// opening a pull request does not. "update" does the same for the whole
-// canvas, rewriting what no longer holds.
-//
-// The light is green while the last comparison found the canvas up to date,
-// yellow when it is behind (with update), red when the canvas is gone or was
-// not compared for three months, and a grey invitation while a git repository
-// has no pointer file. Compare is on the line in every state but none, lost
-// and a comparison under way.
-// At session start the state comes from the canvas's own date note, where the
-// person's permission rules let the mod read the canvas on its own, else from
-// the verdict the mod stored on this machine, else it is unknown until the
-// next comparison. The mod edits nothing on the canvas and spawns no agent:
-// the command does both, in the agent's turn, under the person's own
-// permission rules, as the listener's comment replies do.
+// The architecture line, its pure part: what the pointer file, the date note,
+// a verdict and shared Auto-update state mean, how the line reads in each
+// state, and the prompts the plugin submits. Nothing here touches $:
+// register.ts holds the hooks and the module's state, since the engine follows
+// $ inside one file only.
 
 import { isDocumentId } from '../monitors/listen-core.mjs'
 import type { ArchitectureLight } from '../types'
@@ -50,6 +26,9 @@ export const SUBMIT_DELAY_MS = 50
 /** The verdict the mod stores on this machine, one entry per canvas. */
 export const STORED = 'architecture:'
 export const storedVerdictFor = (documentId: string) => `${STORED}${documentId}`
+/** Per-canvas Auto-update opt-in and consent state kept in the plugin store (mirrored to ~/.unpaged/architecture/). */
+export const STORED_AUTO = 'architecture-auto:'
+export const storedAutoFor = (documentId: string) => `${STORED_AUTO}${documentId}`
 
 export const STATES = ['current', 'behind', 'lost'] as const
 export type VerdictState = (typeof STATES)[number]
@@ -73,6 +52,30 @@ export type Verdict = {
   behindSince: string | null
   reportedAt: string
 }
+
+/** Local machine Auto-update preference & live shared lock snapshot for one canvas. */
+export type AutoSnapshot = {
+  autoUpdate: boolean
+  autoConsented: boolean
+  defaultBranch: string
+  running: boolean
+  owner: string | null
+  stage: string | null
+  attentionMessage: string | null
+}
+
+export const DEFAULT_AUTO: AutoSnapshot = {
+  autoUpdate: false,
+  autoConsented: false,
+  defaultBranch: 'main',
+  running: false,
+  owner: null,
+  stage: null,
+  attentionMessage: null,
+}
+
+/** GitHub MCP PR merge tools that advance the default branch on remote. */
+export const GITHUB_PR_MERGE_TOOL = /^mcp__[^_].*__(merge_pull_request|github_merge_pull_request)$/i
 
 /** What the agent reads after the compare press: the comparison is the command's Compare section, run in its own turn. */
 export const COMPARE_PROMPT =
@@ -154,36 +157,78 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
   return { documentId, state, title: text(doc.title) || null, checkedAt: commitDay ?? noteDay, commit, behindSince, reportedAt }
 }
 
-export function lightFrom(found: Pointer, known: Verdict | null): ArchitectureLight {
+export function lightFrom(found: Pointer, known: Verdict | null, auto: AutoSnapshot = DEFAULT_AUTO): ArchitectureLight {
+  const baseState = known ? known.state : 'unknown'
+  const state: ArchitectureLight['state'] = auto.running
+    ? 'comparing'
+    : auto.attentionMessage
+      ? 'attention'
+      : baseState
   return {
     documentId: found.documentId,
     title: known?.title || found.title || found.documentId,
     boardUrl: boardUrlFor(found.documentId),
-    state: known ? known.state : 'unknown',
+    state,
     checkedAt: dayMs(known?.checkedAt ?? null),
     commit: known?.commit ?? null,
     behindSince: dayMs(known?.behindSince ?? null),
-    source: null,
+    source: auto.running ? 'auto' : null,
     on: true,
+    autoUpdate: auto.autoUpdate,
+    autoConsented: auto.autoConsented,
+    defaultBranch: auto.defaultBranch || 'main',
+    autoOwner: auto.running ? auto.owner : null,
+    autoStage: auto.running ? auto.stage : null,
+    attentionMessage: auto.attentionMessage,
   }
 }
 
-export const NONE: ArchitectureLight = { documentId: null, title: null, boardUrl: null, state: 'none', checkedAt: null, commit: null, behindSince: null, source: null, on: true }
+export const NONE: ArchitectureLight = {
+  documentId: null,
+  title: null,
+  boardUrl: null,
+  state: 'none',
+  checkedAt: null,
+  commit: null,
+  behindSince: null,
+  source: null,
+  on: true,
+  autoUpdate: false,
+  autoConsented: false,
+  defaultBranch: 'main',
+  autoOwner: null,
+  autoStage: null,
+  attentionMessage: null,
+}
 
 export function describeLight(l: ArchitectureLight, now: number) {
   const shown = shownState(l, now)
   if (shown === 'none') return 'no architecture document yet'
-  if (shown === 'unknown') return 'not compared from this machine yet'
-  if (shown === 'comparing') return l.source === 'update' ? 'updating the canvas' : 'comparing with the code'
+  if (shown === 'comparing') {
+    if (l.source === 'auto') {
+      const branch = l.defaultBranch || 'main'
+      const verb = l.autoStage === 'stage2' ? 'updating' : 'checking'
+      return `${verb} ${branch} in background`
+    }
+    return l.source === 'update' ? 'updating the canvas' : 'comparing with the code'
+  }
+  if (shown === 'attention') {
+    return l.attentionMessage || 'sign in to Unpaged to resume auto-update'
+  }
   if (shown === 'lost') return 'canvas deleted or unreachable'
-  if (shown === 'stale') return `not compared since ${l.checkedAt === null ? 'an unknown day' : dayLabel(l.checkedAt, now)}`
-  if (shown === 'behind') return `behind since ${l.behindSince === null ? 'an unknown day' : dayLabel(l.behindSince, now)}`
-  // Nothing compares on its own any more, so green says when it was last found up to date, not that it still is.
-  return l.checkedAt === null ? 'up to date when last compared' : `checked ${dayLabel(l.checkedAt, now)}`
+  const autoTag = l.autoUpdate ? ' · auto on' : ' · auto off'
+  if (shown === 'unknown') return `not compared from this machine yet${autoTag}`
+  if (shown === 'stale') return `not compared since ${l.checkedAt === null ? 'an unknown day' : dayLabel(l.checkedAt, now)}${autoTag}`
+  if (shown === 'behind') return `behind since ${l.behindSince === null ? 'an unknown day' : dayLabel(l.behindSince, now)}${autoTag}`
+  const base = l.checkedAt === null ? 'up to date when last compared' : `checked ${dayLabel(l.checkedAt, now)}`
+  return `${base}${autoTag}`
 }
 
 /** The state the line draws: `stale` (red) for a canvas not compared for three months, else the state as it is. */
 export function shownState(l: ArchitectureLight, now: number) {
+  if (l.state === 'comparing' || l.state === 'attention' || l.state === 'lost' || l.state === 'none') {
+    return l.state
+  }
   const stale = (l.state === 'current' || l.state === 'behind') && l.checkedAt !== null && now - l.checkedAt > STALE_AFTER_MS
   return stale ? 'stale' : l.state
 }
@@ -191,6 +236,6 @@ export function shownState(l: ArchitectureLight, now: number) {
 export function lightColor(shown: ReturnType<typeof shownState>) {
   if (shown === 'current') return 'green'
   if (shown === 'behind' || shown === 'comparing') return 'yellow'
-  if (shown === 'lost' || shown === 'stale') return 'red'
+  if (shown === 'lost' || shown === 'stale' || shown === 'attention') return 'red'
   return 'gray'
 }

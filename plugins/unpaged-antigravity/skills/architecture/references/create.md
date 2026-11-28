@@ -36,11 +36,12 @@ Follow these steps in order when running the `architecture` skill with no argume
 
 7. **Write `.unpaged/architecture.json`** at `<top level>` with `documentId`, `title`, and a repo-tailored `skip` list (keeping out of `skip` any folder holding a record quoted by a card). Note in your reply that the pointer file should be committed with the code and the canvas shared with teammates who need to open it. (If replacing a folder-drawn canvas from step 1, post the `Redrawn by questions` comment on the old canvas's date note now.)
 
-8. **Report locally** via quoted stdin heredoc:
+8. **Report locally (and turn Auto-update on)** via quoted stdin heredoc:
    ```sh
-   node "<plugin-root>/monitors/architecture.mjs" report "<top level>" <<'EOF'
+   node "<plugin-root>/monitors/architecture.mjs" report --enable-auto "<top level>" <<'EOF'
    {"documentId":"<documentId>","state":"current","title":"<title>","checkedAt":"<YYYY-MM-DD>","commit":"<short HEAD>","behindSince":null}
    EOF
    ```
+   `--enable-auto` automatically turns **Auto-update on the default branch** on for this machine (stored locally in `~/.unpaged/architecture/repos/<documentId>.json`, shared with Claude Code); teammates opening the repo later stay opted out until they enable it themselves.
 
-9. **Reply** with `https://unpaged.io/document/<documentId>/edit` (call it a canvas, never a board), one line naming the questions answered, `.unpaged/architecture.json`, truthful `@agent` listener status (`keys.mjs check <documentId>` — offer listening via `listen` if unarmed), and `[Unpaged Architecture](sidecar://unpaged/architecture/)`.
+9. **Reply** with `https://unpaged.io/document/<documentId>/edit` (call it a canvas, never a board), one line naming the questions answered, `.unpaged/architecture.json`, a note that **Auto-update** is now on for the default branch (and can be turned off anytime in the side panel), truthful `@agent` listener status (`keys.mjs check <documentId>` — offer listening via `listen` if unarmed), and `[Unpaged Architecture](sidecar://unpaged/architecture/)`.

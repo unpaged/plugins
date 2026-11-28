@@ -6,7 +6,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { DOCUMENT, bandProps, until, world } from './test-world'
+import { DOCUMENT, bandProps, paneProps, until, world } from './test-world'
 import type { World } from './test-world'
 
 const ARCH = '55555555-5555-4555-8555-555555555555'
@@ -122,6 +122,7 @@ describe('architecture line', () => {
     const { ui, texts, buttons, link } = await line($)
     expect(texts.some(t => t.includes('not compared from this machine yet'))).toBe(true)
     expect(buttons).toEqual([
+      ['arch-auto', 'a'],
       ['arch-update', 'u'],
       ['arch-compare', 'p'],
       ['arch-link', 'l'],
@@ -145,6 +146,7 @@ describe('architecture line', () => {
     expect(texts.some(t => t.includes('checked 3 Nov'))).toBe(true)
     expect(texts.some(t => t.includes('up to date'))).toBe(false)
     expect(buttons).toEqual([
+      ['arch-auto', 'a'],
       ['arch-compare', 'p'],
       ['arch-link', 'l'],
     ])
@@ -161,6 +163,7 @@ describe('architecture line', () => {
     const { ui, texts, buttons } = await line($)
     expect(texts.some(t => t.includes('behind since 5 Nov'))).toBe(true)
     expect(buttons).toEqual([
+      ['arch-auto', 'a'],
       ['arch-update', 'u'],
       ['arch-compare', 'p'],
       ['arch-link', 'l'],
@@ -201,6 +204,7 @@ describe('architecture line', () => {
     const { ui, texts, buttons } = await line($)
     expect(texts.some(t => t.includes('not compared since 1 Aug'))).toBe(true)
     expect(buttons).toEqual([
+      ['arch-auto', 'a'],
       ['arch-update', 'u'],
       ['arch-compare', 'p'],
       ['arch-link', 'l'],
@@ -270,6 +274,7 @@ describe('the comparison, on the compare press', () => {
     // The line still offers compare.
     const { ui, buttons } = await line($)
     expect(buttons).toEqual([
+      ['arch-auto', 'a'],
       ['arch-compare', 'p'],
       ['arch-link', 'l'],
     ])
@@ -378,6 +383,7 @@ describe('the comparison, on the compare press', () => {
       expect(buttons).toEqual([
         ['link', '1'],
         ['stop', '2'],
+        ['arch-auto', 'a'],
         ['arch-update', 'u'],
         ['arch-compare', 'p'],
         ['arch-link', 'l'],
@@ -542,5 +548,162 @@ describe('what the review asked for', () => {
     repo(on, w)
     await start($, w, l => l?.state === 'current')
     expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', commit: 'def5678', checkedAt: Date.parse('2026-11-08T00:00:00Z') }))
+  })
+})
+
+describe('hands-off Auto-update controls, consent pane, and cross-tool status', () => {
+  test('a: auto on opens the one-time safety consent pane, confirming enables Auto-update and runs a quiet background check without touching active chat', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
+    repo(on, w)
+    w.store.set(`architecture:${ARCH}`, verdict())
+    await start($, w)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: false, autoConsented: false }))
+
+    // Pressing `a: auto on` opens the consent pane rather than enabling silently.
+    await press($, 'arch-auto')
+    expect(w.calls.panes.at(-1)).toEqual({ action: 'open', id: 'unpaged-auto-consent' })
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: false }))
+
+    // Mount the consent pane, verify the 4-point safety boundary, and confirm.
+    const pane = await $.ui.mount({
+      plugin: 'unpaged',
+      surface: 'terminal',
+      component: 'Pane',
+      props: paneProps('Auto-update Architecture'),
+      requestId: 'unpaged-auto-consent',
+    })
+    const paneTexts = (await pane.findAll({ type: 'Text' })).map(t => t.text ?? '').join('\n')
+    expect(paneTexts).toContain('clean snapshot of the default branch')
+    expect(paneTexts).toContain('Never runs terminal commands')
+    await pane.press({ key: 'confirm-auto' })
+    await until(() => w.calls.process.some(p => p.argv.includes('check')))
+    await pane.unmount()
+
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: true, autoConsented: true }))
+    // Zero prompts injected into the active coding chat!
+    expect(w.calls.submits).toEqual([])
+    expect(w.calls.toasts).toEqual([])
+    expect(w.calls.process.map(p => p.argv)).toEqual(
+      expect.arrayContaining([
+        expect.arrayContaining(['enable']),
+        expect.arrayContaining(['check', '--runner', 'claude']),
+      ]),
+    )
+
+    // Turning off via `a: auto off` disables directly with no dialog.
+    await press($, 'arch-auto')
+    await until(() => w.calls.architecture?.autoUpdate === false)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ autoUpdate: false, autoConsented: true }))
+
+    // Turning back on after prior consent skips the dialog.
+    const panesBefore = w.calls.panes.length
+    await press($, 'arch-auto')
+    await until(() => w.calls.architecture?.autoUpdate === true)
+    expect(w.calls.panes.length).toBe(panesBefore)
+  })
+
+  test('creating a new canvas automatically turns Auto-update on', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
+    repo(on, w, { pointer: false })
+    await start($, w)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'none' }))
+    w.files.set(POINTER, pointerFor())
+    await $.tool.call({ tool: REPORT, documentId: ARCH, state: 'current', checkedAt: '2026-11-10', commit: 'ddd4444', autoEnable: true } as never)
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: true, autoConsented: true }))
+    expect(w.calls.process.some(p => p.argv.includes('enable') && p.argv.includes('create'))).toBe(true)
+  })
+
+  test('mirrors an active shared lock from Antigravity as blinking yellow and surfaces only actionable errors in red', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        consentedBy: 'antigravity-panel',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: null,
+      }),
+    )
+    w.files.set(
+      `/home/dev/.unpaged/architecture/locks/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        owner: 'antigravity',
+        pid: 99999,
+        token: 'a1b2c3d4e5f6a1b2',
+        repoRoot: '/repo',
+        targetCommit: 'abc1234',
+        stage: 'stage2',
+        startedAt: new Date(NOW - 5000).toISOString(),
+        heartbeatAt: new Date(NOW - 1000).toISOString(),
+      }),
+    )
+    await start($, w, l => l?.state === 'comparing')
+    const { ui: busyUi, texts: busyTexts } = await line($)
+    expect(busyTexts.some(t => t.includes('updating main in background'))).toBe(true)
+    await busyUi.unmount()
+
+    // Now simulate an actionable error (sign-in expired) after lock clears.
+    w.files.delete(`/home/dev/.unpaged/architecture/locks/${ARCH}.json`)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: {
+          kind: 'actionable',
+          code: 'auth_expired',
+          message: 'Sign in to Unpaged to resume auto-update.',
+          at: new Date(NOW).toISOString(),
+          retryAfter: null,
+          consecutiveFailures: 1,
+        },
+      }),
+    )
+    await $.classic.SessionStart({ source: 'resume' } as never)
+    await until(() => w.calls.architecture?.state === 'attention')
+    const { ui: errUi, texts: errTexts, buttons: errButtons } = await line($)
+    expect(errTexts.some(t => t.includes('Sign in to Unpaged to resume auto-update'))).toBe(true)
+    expect(errButtons[0]).toEqual(['arch-retry', 'r'])
+    await errUi.unmount()
+  })
+
+  test('git/PR Bash commands trigger a quiet background check only when Auto-update is on and never submit prompts', async ($, on) => {
+    const w = world(on, { now: NOW, env: { HOME: '/home/dev' } })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: null,
+      }),
+    )
+    await start($, w)
+    await until(() => w.calls.process.some(p => p.argv.includes('check')))
+    const beforeCount = w.calls.process.filter(p => p.argv.includes('check')).length
+    expect(beforeCount).toBeGreaterThanOrEqual(1)
+    await $.tool.call({ tool: 'Bash', command: 'git pull origin main' } as never)
+    await until(() => w.calls.process.filter(p => p.argv.includes('check')).length > beforeCount)
+    expect(w.calls.process.filter(p => p.argv.includes('check')).length).toBeGreaterThan(beforeCount)
+    expect(w.calls.submits).toEqual([])
+    expect(w.calls.toasts).toEqual([])
   })
 })

@@ -41,6 +41,14 @@ import {
   saveVerdictFromDocumentForRepo,
 } from "./architecture.mjs";
 import { buildSessionStartOutput } from "./session-start.mjs";
+import { handlePostCommandHook } from "./post-command-check.mjs";
+import {
+  acquireCanvasLock,
+  readSharedState,
+  releaseCanvasLock,
+  setAutoUpdatePreference,
+  updateSharedState,
+} from "./auto-architecture-store.mjs";
 
 // Fixtures use fixed noon-UTC instants; pin the zone so local-date counts match on every machine.
 // The time-zone test below sets its own TZ in child processes.
@@ -735,5 +743,120 @@ test("sync runs time out after SYNC_TIMEOUT_MS, name unpaged_unpaged, and suppor
     });
     assert.equal(stdinCli.status, 0);
     assert.equal(stdinCli.stdout.trim(), `reported current ${DOC_1}`);
+  });
+});
+
+test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transient retries, and PostToolUse trigger", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "auto-repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "auto-repo" }), "utf8");
+
+    const t0 = Date.parse("2026-11-28T12:00:00Z");
+    // Normal report (Compare/Update) keeps autoUpdate OFF for existing team repos.
+    await saveVerdictForRepo(
+      repo,
+      { documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "1234567" },
+      { homeDir, now: () => t0 }
+    );
+    const beforeOptIn = await readRepositoryStatus(repo, { homeDir, now: () => t0 });
+    assert.equal(beforeOptIn.auto?.autoUpdate, false);
+    assert.equal(beforeOptIn.shown, "current");
+
+    // PostToolUse hook does NOTHING when autoUpdate is off.
+    let spawned = [];
+    const skippedHook = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "git pull origin main" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(skippedHook.triggered, false);
+    assert.equal(spawned.length, 0);
+
+    // Create report with --enable-auto turns Auto-update ON automatically.
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const createReport = spawnSync(process.execPath, [CLI_PATH, "report", "--enable-auto", repo], {
+      env,
+      input: JSON.stringify({ documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "abcdef1" }),
+      encoding: "utf8",
+    });
+    assert.equal(createReport.status, 0, createReport.stderr);
+    const sharedAfterCreate = await readSharedState(DOC_1, { homeDir });
+    assert.equal(sharedAfterCreate?.autoUpdate, true);
+    assert.equal(sharedAfterCreate?.consentedBy, "create");
+
+    // PostToolUse triggers on git/PR commands now, ignores non-git commands.
+    const nonGit = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "npm test" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(nonGit.triggered, false);
+    const gitPush = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "gh pr merge 42 --squash" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(gitPush.triggered, true);
+    assert.equal(spawned.length, 1);
+
+    // Shared lock held by Claude Code shows pulsing yellow in Antigravity!
+    const lock = await acquireCanvasLock(DOC_1, {
+      owner: "claude",
+      repoRoot: repo,
+      targetCommit: "abcdef1",
+      stage: "stage2",
+      homeDir,
+      now: () => t0,
+    });
+    assert.equal(lock.acquired, true);
+    const whileLocked = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 1000 });
+    assert.equal(whileLocked.shown, "comparing");
+    assert.equal(whileLocked.color, "yellow");
+    assert.equal(whileLocked.auto?.running, true);
+    assert.equal(whileLocked.auto?.owner, "claude");
+    assert.match(whileLocked.headline, /Updating main in background/);
+    await releaseCanvasLock(DOC_1, lock.lock.token, { homeDir });
+
+    // Transient errors stay completely silent (green, zero SessionStart banner).
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: { kind: "transient", code: "rate_limited", message: "429 rate limit", at: new Date(t0).toISOString(), retryAfter: null, consecutiveFailures: 1 },
+      }),
+      { homeDir, now: () => t0 }
+    );
+    const transientStatus = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 2000 });
+    assert.equal(transientStatus.shown, "current");
+    assert.equal(transientStatus.color, "green");
+    assert.equal(transientStatus.auto?.error, null);
+    const optedInSeen = [];
+    const silentStart = await buildSessionStartOutput(
+      { workspacePaths: [repo], cwd: repo },
+      { homeDir, now: () => t0 + 2000, onOptedInRepo: (r) => optedInSeen.push(r) }
+    );
+    assert.deepEqual(silentStart, {});
+    assert.equal(optedInSeen.length, 1);
+
+    // Actionable error (auth_expired) turns red and surfaces a zero-token SessionStart notice.
+    await setAutoUpdatePreference(DOC_1, { enabled: true }, { homeDir, now: () => t0 });
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: { kind: "actionable", code: "auth_expired", message: "Sign in to Unpaged to resume auto-update.", at: new Date(t0).toISOString(), retryAfter: null, consecutiveFailures: 1 },
+      }),
+      { homeDir, now: () => t0 }
+    );
+    const attentionStatus = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 3000 });
+    assert.equal(attentionStatus.shown, "attention");
+    assert.equal(attentionStatus.color, "red");
+    assert.equal(attentionStatus.needsAttention, true);
+    const noticeStart = await buildSessionStartOutput(
+      { workspacePaths: [repo], cwd: repo },
+      { homeDir, now: () => t0 + 3000 }
+    );
+    assert.equal(noticeStart.injectSteps.length, 1);
+    assert.match(noticeStart.injectSteps[0].systemMessage.metadata.user_markdown, /Auto-update needs attention/);
   });
 });

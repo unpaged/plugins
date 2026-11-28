@@ -21,5 +21,19 @@
         ]
       }
     ]
+  },
+  "unpaged-auto-architecture-trigger": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./monitors/post-command-check.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

@@ -27,19 +27,33 @@ export type ArchitectureLight = {
    * `none`: a git repository with no pointer file (the grey invitation);
    * `unknown`: a pointer, but no verdict known on this machine; `current`:
    * up to date; `behind`: some claims no longer hold; `comparing`: a
-   * comparison under way; `lost`: the canvas is deleted or unreachable.
+   * comparison or background auto-update under way; `lost`: the canvas is
+   * deleted or unreachable; `attention`: background auto-update hit an
+   * actionable auth or access failure.
    */
-  state: 'none' | 'unknown' | 'current' | 'behind' | 'comparing' | 'lost'
+  state: 'none' | 'unknown' | 'current' | 'behind' | 'comparing' | 'lost' | 'attention'
   /** The day of the last comparison, ms since the epoch, or null. */
   checkedAt: number | null
   /** The commit the canvas was last compared at, or null. */
   commit: string | null
   /** The day the canvas fell behind, ms since the epoch, or null. */
   behindSince: number | null
-  /** What started the comparison under way. */
-  source: 'compare' | 'update' | null
-  /** The blink phase while comparing: the dot is drawn full when true. */
+  /** What started the comparison under way (`auto` for quiet background lock). */
+  source: 'compare' | 'update' | 'auto' | null
+  /** The blink phase while comparing or auto-updating: the dot is drawn full when true. */
   on: boolean
+  /** Whether hands-off Auto-update on the default branch is enabled on this machine. */
+  autoUpdate: boolean
+  /** Whether this machine has already confirmed the one-time safety boundary for this repo. */
+  autoConsented: boolean
+  /** Default branch tracked by Auto-update (e.g. `main`). */
+  defaultBranch: string
+  /** Shared lock owner currently running in the background (`claude`, `antigravity`, etc.), or null. */
+  autoOwner: string | null
+  /** Shared lock stage (`preparing`, `stage1`, `stage2`), or null. */
+  autoStage: string | null
+  /** Actionable background error message (auth/access/deleted only; transient errors stay silent). */
+  attentionMessage: string | null
 }
 
 /** Visual plan created or armed during this session, so planning on `main` before creating a feature branch promotes onto that branch's PR. */

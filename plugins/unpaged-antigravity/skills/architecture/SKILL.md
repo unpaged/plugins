@@ -7,7 +7,7 @@ description: Draw this repository's architecture document on Unpaged and keep it
 
 The architecture document is one Unpaged canvas, with canvases beneath it, written for an engineer who is new to this repository and opens it to learn how the system works before touching the code. It is organised by the questions that engineer asks, never by folder: what the product does, what runs where and what talks to what, how the main things happen from end to end, what the code is about (its model), who may see and change what, which decisions and constraints shaped the code, and where to start reading.
 
-It is built from the code alone — not from any document in the repository, which a repository may well not have — and every card on it is a claim about the code that a later comparison can test. A comparison runs only when the person asks for one (in chat or by pressing **Compare** in the **Unpaged Architecture** side panel).
+It is built from the code alone — not from any document in the repository, which a repository may well not have — and every card on it is a claim about the code that a later comparison can test. Once **Auto-update** is turned on for a repository (enabled automatically when you create a new canvas, or turned on in one click with a one-time safety approval in the **Unpaged Architecture** side panel for existing team repos), the plugin tracks new commits on the default branch quietly in the background using a clean snapshot and a locked-down session (read-only files + this canvas only, zero terminal commands, zero local writes). Manual **Compare** and **Update** remain available anytime in chat or the side panel.
 
 ## Modes
 

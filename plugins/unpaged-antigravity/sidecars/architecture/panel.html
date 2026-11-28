@@ -19,6 +19,30 @@
         </div>
       </section>
     </main>
+
+    <dialog id="consent-dialog" class="consent-dialog" closedby="any" aria-labelledby="consent-title">
+      <div class="consent-body">
+        <p id="consent-eyebrow" class="eyebrow">ONE-TIME SETUP</p>
+        <h1 id="consent-title" class="consent-title">Turn on Auto-update for this repository?</h1>
+        <p class="consent-intro">
+          Whenever new commits land on the default branch while Antigravity or Claude Code is open, the plugin will keep this repository's Unpaged canvas current in a quiet background run.
+        </p>
+        <div class="consent-box">
+          <p class="consent-box-title">Strict background safety boundary:</p>
+          <ol class="consent-list">
+            <li>Reads only files from a clean snapshot of the default branch.</li>
+            <li>Edits only this repository's Unpaged architecture canvas and comments.</li>
+            <li>Never runs terminal commands and never edits local repository files.</li>
+            <li>Never interrupts your active coding chat and skips trivial commits at zero usage.</li>
+          </ol>
+        </div>
+        <form method="dialog" class="consent-actions">
+          <button type="submit" value="cancel" autofocus class="btn btn-secondary btn-inline">Cancel</button>
+          <button type="submit" value="enable" class="btn btn-primary btn-inline">Turn on Auto-update</button>
+        </form>
+      </div>
+    </dialog>
+
     <script src="/panel.js"></script>
   </body>
 </html>

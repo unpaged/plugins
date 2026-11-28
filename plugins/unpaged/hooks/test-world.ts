@@ -61,10 +61,12 @@ export function world(
     dropPrompt?: string
     /** The session's agents, as `$.agent.list()` answers: none unless the test says otherwise. */
     agents?: Array<{ id: string; status: string; type?: string; description?: string; teammateId?: string }>
+    /** Optional environment variables (e.g. HOME) exposed to `$.env`. */
+    env?: Record<string, string>
   } = {},
 ) {
   const clock = mock.clock(on, { now: settings.now ?? 1_000_000 })
-  mock.env(on, {})
+  mock.env(on, settings.env ?? {})
   const files = new Map<string, string>()
   // The plugin's own store, as the engine keeps it between sessions.
   const store = new Map<string, unknown>()
@@ -95,6 +97,8 @@ export function world(
     architecture: null as Record<string, unknown> | null,
     /** The paths the plugin asked the file system about, as the engine passed them. */
     fs: [] as string[],
+    /** Panes opened or closed through $.ui.open / $.ui.close. */
+    panes: [] as Array<{ action: 'open' | 'close'; id: string }>,
   }
   // The band's view of the armed set and of the architecture line, as the plugin writes them.
   on('state.set', (_$, e, next) => {
@@ -211,6 +215,14 @@ export function world(
   }
   on('ui.toast', (_$, e) => {
     calls.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.open', (_$, e) => {
+    calls.panes.push({ action: 'open', id: String((e as { id?: unknown }).id ?? '') })
+    return { value: undefined }
+  })
+  on('ui.close', (_$, e) => {
+    calls.panes.push({ action: 'close', id: String((e as { id?: unknown }).id ?? '') })
     return { value: undefined }
   })
   return { clock, calls, files, store, startTurn, releaseMint: () => releaseMint() }

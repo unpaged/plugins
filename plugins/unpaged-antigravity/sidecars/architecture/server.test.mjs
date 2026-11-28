@@ -371,15 +371,100 @@ test("/api/start-run distinguishes workspace repos sharing the same folder name 
   });
 });
 
-test("panel.html loads panel.js as a classic script, avoids inline code, and renders a loading fallback", async () => {
+test("panel.html loads panel.js as a classic script, avoids inline code, renders a loading fallback, and includes the safety consent dialog", async () => {
   const html = await readFile(PANEL_HTML, "utf8");
   assert.ok(html.includes('<script src="/panel.js"></script>'));
   assert.ok(!html.includes('type="module"'));
   assert.ok(/<main\b[^>]*id="app"[^>]*>[\s\S]*Loading architecture status/.test(html));
+  assert.ok(html.includes('id="consent-dialog"'));
+  assert.ok(html.includes("Reads only files from a clean snapshot of the default branch."));
+  assert.ok(html.includes("Never runs terminal commands and never edits local repository files."));
   const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.equal(scriptTags.length, 2);
   for (const [, attrs, inlineBody] of scriptTags) {
     assert.ok(/\bsrc=/.test(attrs));
     assert.equal(inlineBody.trim(), "");
   }
+});
+
+test("/api/auto-update and /api/retry-auto enforce token/workspace bounds, persist opt-in, and trigger background sync", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "repo");
+    const outside = join(dir, "outside");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await mkdir(join(outside, ".git"), { recursive: true });
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "demo-auto" }), "utf8");
+
+    const triggered = [];
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "secret-token",
+      preloadJs: "// preload\n",
+      homeDir,
+      enableScheduler: false,
+      triggerAutoSync: async (repoRoot, opts) => {
+        triggered.push({ repoRoot, opts });
+      },
+    });
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const workspaceUris = [pathToFileURL(repo).href];
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" };
+    try {
+      // Unauthenticated -> 401
+      const unauth = await fetch(`${base}/api/auto-update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoRoot: repo, enabled: true, workspaceUris }),
+      });
+      assert.equal(unauth.status, 401);
+
+      // Outside workspace -> 403
+      const forbidden = await fetch(`${base}/api/auto-update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: outside, enabled: true, workspaceUris }),
+      });
+      assert.equal(forbidden.status, 403);
+
+      // Enable Auto-update -> persists and triggers immediate background sync
+      const enableRes = await fetch(`${base}/api/auto-update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: repo, enabled: true, workspaceUris }),
+      });
+      assert.equal(enableRes.status, 200);
+      const enableData = await enableRes.json();
+      assert.equal(enableData.status.auto.autoUpdate, true);
+      assert.equal(enableData.status.auto.consented, true);
+      assert.equal(triggered.length, 1);
+      assert.equal(triggered[0].opts.immediate, true);
+
+      // Disable Auto-update -> persists without triggering another sync
+      const disableRes = await fetch(`${base}/api/auto-update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: repo, enabled: false, workspaceUris }),
+      });
+      assert.equal(disableRes.status, 200);
+      const disableData = await disableRes.json();
+      assert.equal(disableData.status.auto.autoUpdate, false);
+      assert.equal(disableData.status.auto.consented, true);
+      assert.equal(triggered.length, 1);
+
+      // Retry auto-update triggers immediate retry
+      const retryRes = await fetch(`${base}/api/retry-auto`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: repo, workspaceUris }),
+      });
+      assert.equal(retryRes.status, 200);
+      assert.equal(triggered.length, 2);
+      assert.equal(triggered[1].opts.retryActionable, true);
+    } finally {
+      await app.close();
+    }
+  });
 });
