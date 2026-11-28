@@ -311,9 +311,7 @@ export function describeStatus(status, nowMs = Date.now()) {
   if (shown === "attention") {
     return {
       headline: "Auto-update needs attention",
-      detail:
-        status?.auto?.error?.message ||
-        "Sign in to Unpaged or check canvas access to resume automatic background updates.",
+      detail: "Automatic background updates are paused until this is resolved.",
     };
   }
   if (shown === "unknown") {

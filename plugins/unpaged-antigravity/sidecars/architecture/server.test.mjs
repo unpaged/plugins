@@ -468,3 +468,15 @@ test("/api/auto-update and /api/retry-auto enforce token/workspace bounds, persi
     }
   });
 });
+
+test("panel.css supports both light and dark host themes for Auto-update switch, attention banner, and modal dialog", async () => {
+  const css = await readFile(new URL("./panel.css", import.meta.url), "utf8");
+  assert.ok(css.includes('[data-theme="light"]'));
+  assert.ok(css.includes('[data-theme="dark"]'));
+  assert.ok(css.includes('[data-follow-host][data-theme="dark"]'));
+  assert.ok(css.includes('input[type="checkbox"][switch].switch-fallback'));
+  assert.ok(css.includes("dialog.consent-dialog:modal"));
+  assert.ok(css.includes("dialog.consent-dialog::backdrop"));
+  assert.ok(css.includes(".attention-banner"));
+  assert.ok(css.includes("prefers-reduced-motion: reduce"));
+});

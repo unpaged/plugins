@@ -860,3 +860,17 @@ test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transi
     assert.match(noticeStart.injectSteps[0].systemMessage.metadata.user_markdown, /Auto-update needs attention/);
   });
 });
+
+test("every Antigravity architecture skill, reference, and rule stays strictly under the 24,000-byte loader limit", async () => {
+  const root = new URL("../", import.meta.url);
+  for (const rel of [
+    "skills/architecture/SKILL.md",
+    "skills/architecture/references/create.md",
+    "skills/architecture/references/compare-and-update.md",
+    "rules/AGENTS.md",
+  ]) {
+    const content = await readFile(new URL(rel, root), "utf8");
+    const bytes = Buffer.byteLength(content, "utf8");
+    assert.ok(bytes < 24_000, `${rel} is ${bytes} bytes (must be < 24,000)`);
+  }
+});
