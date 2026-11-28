@@ -14,13 +14,13 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 
 ### Changed
 
-- `skills/visual-plan`, `skills/as-built` and `rules/AGENTS.md` revert to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as in 1.21.0; `monitors/plans.mjs splice` requires `/join/<token>` again.
+- `skills/visual-plan`, `skills/as-built` and `rules/AGENTS.md` revert, as in 1.21.0, to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as 0.6.0 did; `monitors/plans.mjs splice` requires `/join/<token>` again.
 
 ## [unpaged-codex 0.13.0] - 2026-11-28
 
 ### Changed
 
-- `skills/visual-plan` and `skills/as-built` revert to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as in 1.21.0; `runtime/pr-preview.mjs splice` and the local `pr_splice` operation require `/join/<token>` again.
+- `skills/visual-plan` and `skills/as-built` revert, as in 1.21.0, to attaching a **Can view** team link (`document_join_link` with `role: "viewer"`) instead of making the plan public as 0.12.0 did; `runtime/pr-preview.mjs splice` and the local `pr_splice` operation require `/join/<token>` again.
 
 ## [1.20.0] - 2026-11-25
 
