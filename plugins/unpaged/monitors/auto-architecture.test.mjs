@@ -1216,6 +1216,125 @@ test("nonInteractiveGitEnv and remote git operations preserve user core.sshComma
   });
 });
 
+test("blobless partial clones retry transient git diff failures instead of skipping commits and apply core.sshCommand to diff/worktree", async () => {
+  await withTempDir(async (dir) => {
+    const bareDir = join(dir, "partial-origin.git");
+    const seedDir = join(dir, "seed");
+    await mkdir(bareDir, { recursive: true });
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "src"), { recursive: true });
+
+    git(bareDir, "init", "--bare", "--initial-branch=main");
+    git(bareDir, "config", "uploadpack.allowFilter", "true");
+    git(bareDir, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+    git(seedDir, "init", "--initial-branch=main");
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "partial-app" }), "utf8");
+    await writeFile(join(seedDir, "src", "index.ts"), "export const v = 1;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "initial commit");
+    git(seedDir, "remote", "add", "origin", bareDir);
+    git(seedDir, "push", "-u", "origin", "main");
+    const initialHead = git(seedDir, "rev-parse", "HEAD");
+
+    // 1. Offline blobless partial clone: failed `git diff --numstat` must NOT settle as `skipped_trivial`!
+    const home1 = join(dir, "home-offline");
+    const env1 = { ...process.env, HOME: home1, USERPROFILE: home1 };
+    const partialOffline = join(dir, "partial-offline");
+    const fileUrl = `file://${bareDir.replace(/\\/g, "/")}`;
+    git(dir, "clone", "--quiet", "--filter=blob:none", fileUrl, partialOffline);
+
+    assert.equal(
+      spawnSync(
+        process.execPath,
+        [SYNC_CLI_PATH, "enable", partialOffline, "--by", "consent", "--state", "current", "--commit", initialHead.slice(0, 7)],
+        { env: env1, encoding: "utf8" }
+      ).status,
+      0
+    );
+
+    // Teammate pushes src/payments.ts; background fetch brings commits/trees only; remote then goes unreachable.
+    await writeFile(join(seedDir, "src", "payments.ts"), "export function charge() { return 1; }\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add payments service");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const paymentsHead = git(seedDir, "rev-parse", "HEAD");
+
+    git(partialOffline, "fetch", "--quiet", "origin");
+    git(partialOffline, "remote", "set-url", "origin", `file://${join(dir, "unreachable.git").replace(/\\/g, "/")}`);
+
+    const offlineCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", partialOffline, "--prepare-only", "--immediate"],
+      { env: env1, encoding: "utf8" }
+    );
+    assert.equal(offlineCheck.status, 1, "failed diff must exit non-zero (transient_error), not settle silently");
+    const offlineJson = JSON.parse(offlineCheck.stdout);
+    assert.equal(offlineJson.outcome, "transient_error");
+    assert.equal(offlineJson.error?.kind, "transient");
+    const stateWhileOffline = await readSharedState(DOC_1, { homeDir: home1 });
+    assert.equal(stateWhileOffline?.lastCheckedDefaultCommit, initialHead, "must NOT mark teammate commit as checked");
+
+    // Reconnect remote -> next check succeeds cleanly with stage1_diff covering src/payments.ts!
+    git(partialOffline, "remote", "set-url", "origin", fileUrl);
+    const reconnectedCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", partialOffline, "--prepare-only", "--immediate"],
+      { env: env1, encoding: "utf8" }
+    );
+    assert.equal(reconnectedCheck.status, 0, reconnectedCheck.stderr);
+    const reconnectedJson = JSON.parse(reconnectedCheck.stdout);
+    assert.equal(reconnectedJson.outcome, "prepared");
+    assert.equal(reconnectedJson.strategy, "stage1_diff");
+    assert.equal(reconnectedJson.targetCommit, paymentsHead);
+    assert.deepEqual(reconnectedJson.diff.changedFiles, ["src/payments.ts"]);
+
+    // 2. Online blobless partial clone over custom `core.sshCommand`: diff AND worktree add both fetch blobs!
+    const home2 = join(dir, "home-ssh-partial");
+    const env2 = { ...process.env, HOME: home2, USERPROFILE: home2 };
+    delete env2.GIT_SSH_COMMAND;
+    delete env2.GIT_SSH;
+    const fakeSshScript = join(dir, "partial-ssh.mjs");
+    await writeFile(
+      fakeSshScript,
+      'import { execSync } from "node:child_process";\nconst cmd = process.argv[process.argv.length - 1];\nexecSync(cmd, { stdio: "inherit" });\n',
+      "utf8"
+    );
+    const sshCmd = `"${process.execPath.replace(/\\/g, "/")}" "${fakeSshScript.replace(/\\/g, "/")}"`;
+    const partialSsh = join(dir, "partial-ssh");
+    git(dir, "-c", `core.sshCommand=${sshCmd}`, "clone", "--quiet", "--filter=blob:none", `work-host:${bareDir.replace(/\\/g, "/")}`, partialSsh);
+    git(partialSsh, "config", "core.sshCommand", sshCmd);
+
+    assert.equal(
+      spawnSync(
+        process.execPath,
+        [SYNC_CLI_PATH, "enable", partialSsh, "--by", "consent", "--state", "current", "--commit", paymentsHead.slice(0, 7)],
+        { env: env2, encoding: "utf8" }
+      ).status,
+      0
+    );
+
+    await writeFile(join(seedDir, "src", "b.ts"), "export const b = 2;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add b module");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const bHead = git(seedDir, "rev-parse", "HEAD");
+
+    const sshPartialCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", partialSsh, "--prepare-only", "--immediate"],
+      { env: env2, encoding: "utf8" }
+    );
+    assert.equal(sshPartialCheck.status, 0, sshPartialCheck.stderr);
+    const sshPartialJson = JSON.parse(sshPartialCheck.stdout);
+    assert.equal(sshPartialJson.outcome, "prepared");
+    assert.equal(sshPartialJson.strategy, "stage1_diff");
+    assert.equal(sshPartialJson.usedTempWorktree, true);
+    assert.equal(sshPartialJson.targetCommit, bHead);
+    assert.deepEqual(sshPartialJson.diff.changedFiles, ["src/b.ts"]);
+  });
+});
+
 test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [

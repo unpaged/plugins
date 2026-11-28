@@ -29,6 +29,10 @@ import {
 const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const DEFAULT_SSH_NON_INTERACTIVE = "ssh -o BatchMode=yes -o ConnectTimeout=10";
+const CORE_SSH_CACHE_TTL_MS = 30_000;
+const CORE_SSH_CACHE_MAX = 64;
+const coreSshCommandCache = new Map();
+const coreSshInFlight = new Map();
 
 function isSshExecutable(command) {
   const trimmed = typeof command === "string" ? command.trim() : "";
@@ -114,6 +118,48 @@ function execGitRaw(
   });
 }
 
+async function readGitConfigMtimeMs(repoRoot) {
+  try {
+    const st = await stat(join(repoRoot, ".git", "config"));
+    return st.mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCoreSshCommand(repoRoot, { env = process.env, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const cleanRoot = resolve(String(repoRoot || ""));
+  const configMtimeMs = await readGitConfigMtimeMs(cleanRoot);
+  const cacheKey = `${cleanRoot}\0${env.HOME || ""}\0${env.GIT_CONFIG_GLOBAL || ""}\0${configMtimeMs ?? ""}`;
+  const nowMs = Date.now();
+  const cached = coreSshCommandCache.get(cacheKey);
+  if (cached && nowMs - cached.at < CORE_SSH_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const existingFlight = coreSshInFlight.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  const lookup = execGitRaw(repoRoot, ["config", "--get", "core.sshCommand"], {
+    env: nonInteractiveGitEnv(env),
+    timeoutMs: Math.min(timeoutMs, 5_000),
+    maxBuffer: 64 * 1024,
+  })
+    .then((cfg) => {
+      const value = cfg.ok && cfg.stdout.trim() ? cfg.stdout.trim() : null;
+      if (coreSshCommandCache.size >= CORE_SSH_CACHE_MAX) {
+        const oldestKey = coreSshCommandCache.keys().next().value;
+        if (oldestKey !== undefined) coreSshCommandCache.delete(oldestKey);
+      }
+      coreSshCommandCache.set(cacheKey, { value, at: Date.now() });
+      return value;
+    })
+    .finally(() => {
+      coreSshInFlight.delete(cacheKey);
+    });
+  coreSshInFlight.set(cacheKey, lookup);
+  return lookup;
+}
+
 export async function runGit(
   repoRoot,
   args,
@@ -123,20 +169,13 @@ export async function runGit(
     env = process.env,
   } = {}
 ) {
+  // Read `core.sshCommand` for every git command whenever `GIT_SSH_COMMAND` is
+  // unset: in blobless partial clones (`--filter=blob:none`), `git diff` and
+  // `git worktree add` also download missing blobs over the repository's SSH
+  // transport. Cached per repoRoot + config mtime so a check pays at most once.
   let coreSshCommand = null;
-  const needsRemoteSsh =
-    !(typeof env.GIT_SSH_COMMAND === "string" && env.GIT_SSH_COMMAND.trim()) &&
-    Array.isArray(args) &&
-    args.some((a) => a === "fetch" || a === "ls-remote");
-  if (needsRemoteSsh) {
-    const cfg = await execGitRaw(repoRoot, ["config", "--get", "core.sshCommand"], {
-      env: nonInteractiveGitEnv(env),
-      timeoutMs: Math.min(timeoutMs, 5_000),
-      maxBuffer: 64 * 1024,
-    });
-    if (cfg.ok && cfg.stdout.trim()) {
-      coreSshCommand = cfg.stdout.trim();
-    }
+  if (!(typeof env.GIT_SSH_COMMAND === "string" && env.GIT_SSH_COMMAND.trim())) {
+    coreSshCommand = await resolveCoreSshCommand(repoRoot, { env, timeoutMs });
   }
   return execGitRaw(repoRoot, args, {
     env: nonInteractiveGitEnv(env, { coreSshCommand }),
@@ -543,21 +582,26 @@ export async function computeDeterministicDiff(
         })
     : [];
 
+  if (!numstatRes.ok) {
+    const err = new Error(`git diff --numstat failed: ${numstatRes.stderr.trim() || numstatRes.code}`);
+    err.source = "git";
+    if (numstatRes.timedOut) err.code = "timeout";
+    throw err;
+  }
+
   const rawFiles = [];
   const lineCountsByFile = new Map();
-  if (numstatRes.ok) {
-    for (const record of numstatRes.stdout.split("\0")) {
-      if (!record) continue;
-      const parts = record.split("\t");
-      if (parts.length < 3) continue;
-      const added = Number.parseInt(parts[0], 10);
-      const removed = Number.parseInt(parts[1], 10);
-      const filePath = parts.slice(2).join("\t");
-      if (!filePath) continue;
-      rawFiles.push(filePath);
-      const lines = (Number.isFinite(added) ? added : 0) + (Number.isFinite(removed) ? removed : 0);
-      lineCountsByFile.set(filePath, lines);
-    }
+  for (const record of numstatRes.stdout.split("\0")) {
+    if (!record) continue;
+    const parts = record.split("\t");
+    if (parts.length < 3) continue;
+    const added = Number.parseInt(parts[0], 10);
+    const removed = Number.parseInt(parts[1], 10);
+    const filePath = parts.slice(2).join("\t");
+    if (!filePath) continue;
+    rawFiles.push(filePath);
+    const lines = (Number.isFinite(added) ? added : 0) + (Number.isFinite(removed) ? removed : 0);
+    lineCountsByFile.set(filePath, lines);
   }
   // Apply JS glob filter as well so root-level patterns like **/*.spec.* behave identically across git versions.
   const changedFiles = filterChangedFiles(rawFiles, checkedSkip);
