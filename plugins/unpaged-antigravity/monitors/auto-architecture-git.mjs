@@ -1,0 +1,606 @@
+// Deterministic, non-interactive git operations and isolated temporary worktree
+// lifecycle for hands-off automatic architecture sync.
+// Security invariants:
+// - Always executes git via execFile (never shell: true).
+// - Disables interactive credential and SSH prompts on every remote check.
+// - Validates commit SHAs, branch names, and skip patterns before argv use.
+// - Creates temporary checkouts strictly outside the user's repository in a
+//   mode-0700 directory with core.hooksPath pointed at an empty directory.
+
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  MAX_PATCH_PREVIEW_CHARS,
+  WORKTREE_MAX_AGE_MS,
+  filterChangedFiles,
+  filterSkipPatterns,
+  validBranchName,
+  validCommit,
+} from "./auto-architecture-core.mjs";
+import {
+  isProcessAlive,
+  sharedArchitecturePaths,
+  writeAtomicPrivateJson,
+} from "./auto-architecture-store.mjs";
+
+const DEFAULT_GIT_TIMEOUT_MS = 15_000;
+const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
+const DEFAULT_SSH_NON_INTERACTIVE = "ssh -o BatchMode=yes -o ConnectTimeout=10";
+
+export function nonInteractiveGitEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GCM_INTERACTIVE = "never";
+  env.GIT_ASKPASS = "";
+  env.SSH_ASKPASS = "";
+  if (!env.GIT_SSH_COMMAND || !env.GIT_SSH_COMMAND.trim()) {
+    env.GIT_SSH_COMMAND = DEFAULT_SSH_NON_INTERACTIVE;
+  } else if (!/\bBatchMode=yes\b/i.test(env.GIT_SSH_COMMAND) && /^ssh(?:\s|$)/.test(env.GIT_SSH_COMMAND.trim())) {
+    env.GIT_SSH_COMMAND = `${env.GIT_SSH_COMMAND.trim()} -o BatchMode=yes`;
+  }
+  return env;
+}
+
+export function runGit(
+  repoRoot,
+  args,
+  {
+    timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+    maxBuffer = DEFAULT_GIT_MAX_BUFFER,
+    env = process.env,
+  } = {}
+) {
+  return new Promise((resolvePromise) => {
+    execFile(
+      "git",
+      ["-C", repoRoot, ...args],
+      {
+        encoding: "utf8",
+        env: nonInteractiveGitEnv(env),
+        timeout: timeoutMs,
+        maxBuffer,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolvePromise({
+            ok: false,
+            code: typeof error.code === "number" ? error.code : 1,
+            timedOut: Boolean(error.killed),
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : error.message || "",
+          });
+          return;
+        }
+        resolvePromise({
+          ok: true,
+          code: 0,
+          timedOut: false,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+        });
+      }
+    );
+  });
+}
+
+export async function resolveDefaultBranch(repoRoot, { gitRunner = runGit } = {}) {
+  const hasOrigin = (await gitRunner(repoRoot, ["remote", "get-url", "origin"])).ok;
+  const originHead = await gitRunner(repoRoot, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  if (originHead.ok) {
+    const rawRef = originHead.stdout.trim();
+    const prefix = "refs/remotes/origin/";
+    if (rawRef.startsWith(prefix)) {
+      const branchName = validBranchName(rawRef.slice(prefix.length));
+      if (branchName) {
+        return {
+          hasOrigin,
+          remoteName: "origin",
+          branchName,
+          remoteRef: `refs/remotes/origin/${branchName}`,
+          localRef: `refs/heads/${branchName}`,
+          targetRef: `refs/remotes/origin/${branchName}`,
+        };
+      }
+    }
+  }
+
+  for (const candidate of ["main", "master", "trunk"]) {
+    if (hasOrigin) {
+      const remoteRef = `refs/remotes/origin/${candidate}`;
+      if ((await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", remoteRef])).ok) {
+        return {
+          hasOrigin: true,
+          remoteName: "origin",
+          branchName: candidate,
+          remoteRef,
+          localRef: `refs/heads/${candidate}`,
+          targetRef: remoteRef,
+        };
+      }
+    }
+    const localRef = `refs/heads/${candidate}`;
+    if ((await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", localRef])).ok) {
+      return {
+        hasOrigin,
+        remoteName: hasOrigin ? "origin" : null,
+        branchName: candidate,
+        remoteRef: hasOrigin ? `refs/remotes/origin/${candidate}` : null,
+        localRef,
+        targetRef: localRef,
+      };
+    }
+  }
+
+  // Fallback for single-branch repositories with a non-standard default branch.
+  const current = await gitRunner(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const currentBranch = current.ok ? validBranchName(current.stdout.trim()) : null;
+  if (currentBranch) {
+    return {
+      hasOrigin,
+      remoteName: hasOrigin ? "origin" : null,
+      branchName: currentBranch,
+      remoteRef: hasOrigin ? `refs/remotes/origin/${currentBranch}` : null,
+      localRef: `refs/heads/${currentBranch}`,
+      targetRef: `refs/heads/${currentBranch}`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Performs a quiet, non-interactive fetch of the default branch so merges on
+ * GitHub are seen even before the engineer pulls locally. Never prompts for
+ * credentials or SSH passphrases; skips silently when offline or unauthenticated.
+ */
+export async function quietRemoteFetch(
+  repoRoot,
+  { gitRunner = runGit, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, skipRemote = false } = {}
+) {
+  let info = await resolveDefaultBranch(repoRoot, { gitRunner });
+  let fetched = false;
+  let offlineOrAuthSkipped = false;
+
+  if (!skipRemote && info?.hasOrigin && info.branchName) {
+    const refspec = `+refs/heads/${info.branchName}:refs/remotes/origin/${info.branchName}`;
+    const fetchRes = await gitRunner(
+      repoRoot,
+      ["fetch", "--quiet", "--no-tags", "origin", refspec],
+      { timeoutMs }
+    );
+    if (fetchRes.ok) {
+      fetched = true;
+      // Refresh resolution in case origin/HEAD or origin/<branch> just appeared.
+      const refreshed = await resolveDefaultBranch(repoRoot, { gitRunner });
+      if (refreshed) info = refreshed;
+    } else {
+      offlineOrAuthSkipped = true;
+    }
+  }
+
+  if (!info) {
+    return {
+      ok: false,
+      fetched,
+      offlineOrAuthSkipped,
+      branchName: null,
+      targetRef: null,
+      targetCommit: null,
+      shortTargetCommit: null,
+    };
+  }
+
+  // Prefer the remote tracking ref if present and newer/valid, else local ref.
+  let chosenRef = info.targetRef;
+  let fullRev = await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", `${chosenRef}^{commit}`]);
+  if (!fullRev.ok && info.localRef && info.localRef !== chosenRef) {
+    chosenRef = info.localRef;
+    fullRev = await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", `${chosenRef}^{commit}`]);
+  }
+  // If local default branch has commits ahead of origin/<branch> (e.g. local-only repo or unpushed commit on main),
+  // prefer whichever is a descendant when both exist and remote was not ahead.
+  if (fullRev.ok && info.remoteRef && info.localRef && chosenRef === info.remoteRef) {
+    const localRev = await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", `${info.localRef}^{commit}`]);
+    if (localRev.ok) {
+      const remoteSha = validCommit(fullRev.stdout.trim());
+      const localSha = validCommit(localRev.stdout.trim());
+      if (remoteSha && localSha && remoteSha !== localSha && offlineOrAuthSkipped) {
+        const remoteIsAncestorOfLocal = await isCommitAncestor(repoRoot, remoteSha, localSha, { gitRunner });
+        if (remoteIsAncestorOfLocal) {
+          chosenRef = info.localRef;
+          fullRev = localRev;
+        }
+      }
+    }
+  }
+
+  const targetCommit = fullRev.ok ? validCommit(fullRev.stdout.trim()) : null;
+  if (!targetCommit) {
+    return {
+      ok: false,
+      fetched,
+      offlineOrAuthSkipped,
+      branchName: info.branchName,
+      targetRef: chosenRef,
+      targetCommit: null,
+      shortTargetCommit: null,
+    };
+  }
+  const shortRev = await gitRunner(repoRoot, ["rev-parse", "--short", targetCommit]);
+  const shortTargetCommit = shortRev.ok ? validCommit(shortRev.stdout.trim()) ?? targetCommit.slice(0, 7) : targetCommit.slice(0, 7);
+
+  return {
+    ok: true,
+    fetched,
+    offlineOrAuthSkipped,
+    branchName: info.branchName,
+    targetRef: chosenRef,
+    targetCommit,
+    shortTargetCommit,
+  };
+}
+
+export async function isCommitAncestor(repoRoot, ancestor, descendant, { gitRunner = runGit } = {}) {
+  const cleanA = validCommit(ancestor);
+  const cleanB = validCommit(descendant);
+  if (!cleanA || !cleanB) return false;
+  const res = await gitRunner(repoRoot, ["merge-base", "--is-ancestor", cleanA, cleanB]);
+  return res.ok;
+}
+
+export async function resolveFullCommit(repoRoot, commitish, { gitRunner = runGit } = {}) {
+  const clean = validCommit(commitish);
+  if (!clean) return null;
+  const res = await gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", `${clean}^{commit}`]);
+  return res.ok ? validCommit(res.stdout.trim()) : null;
+}
+
+export async function inspectWorkspaceState(repoRoot, targetCommit, { gitRunner = runGit } = {}) {
+  const cleanTarget = validCommit(targetCommit);
+  const [headRes, branchRes, statusRes] = await Promise.all([
+    gitRunner(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+    gitRunner(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    gitRunner(repoRoot, ["status", "--porcelain", "--untracked-files=normal"]),
+  ]);
+  const headCommit = headRes.ok ? validCommit(headRes.stdout.trim()) : null;
+  const currentBranch = branchRes.ok ? validBranchName(branchRes.stdout.trim()) : null;
+  const isDirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : true;
+  const isCleanAtTarget = Boolean(!isDirty && headCommit && cleanTarget && headCommit === cleanTarget);
+  return {
+    headCommit,
+    currentBranch,
+    isDirty,
+    isCleanAtTarget,
+  };
+}
+
+/**
+ * Deterministically computes commit log, non-skipped changed files, line counts,
+ * and bounded diff preview from the last checked commit to `targetCommit`.
+ */
+export async function computeDeterministicDiff(
+  repoRoot,
+  {
+    baseCommit = null,
+    baseMergeBase = null,
+    targetCommit,
+    skipPatterns = [],
+    maxPatchChars = MAX_PATCH_PREVIEW_CHARS,
+  } = {},
+  { gitRunner = runGit } = {}
+) {
+  const fullTarget = await resolveFullCommit(repoRoot, targetCommit, { gitRunner });
+  if (!fullTarget) {
+    throw new Error("invalid_target_commit");
+  }
+  const shortRes = await gitRunner(repoRoot, ["rev-parse", "--short", fullTarget]);
+  const shortTargetCommit = shortRes.ok ? validCommit(shortRes.stdout.trim()) ?? fullTarget.slice(0, 7) : fullTarget.slice(0, 7);
+
+  // Recent ancestors of targetCommit so downstream workers can check teammate ancestry without shell access.
+  const revListRes = await gitRunner(repoRoot, ["rev-list", "--max-count=64", fullTarget]);
+  const recentAncestors = revListRes.ok
+    ? revListRes.stdout
+        .split(/\r?\n/)
+        .map((line) => validCommit(line))
+        .filter(Boolean)
+    : [fullTarget];
+
+  // Determine the range start: noted commit first, else noted merge base — only if ancestor of targetCommit.
+  let startCommit = null;
+  let baseIsAncestorOfTarget = false;
+  for (const candidate of [baseCommit, baseMergeBase]) {
+    const clean = validCommit(candidate);
+    if (!clean) continue;
+    const fullCandidate = await resolveFullCommit(repoRoot, clean, { gitRunner });
+    if (!fullCandidate) continue;
+    if (await isCommitAncestor(repoRoot, fullCandidate, fullTarget, { gitRunner })) {
+      startCommit = fullCandidate;
+      baseIsAncestorOfTarget = true;
+      break;
+    }
+  }
+
+  const { accepted: checkedSkip, rejected: rejectedSkip } = filterSkipPatterns(skipPatterns);
+  if (startCommit === fullTarget) {
+    return {
+      targetCommit: fullTarget,
+      shortTargetCommit,
+      startCommit,
+      baseIsAncestorOfTarget: true,
+      sameCommit: true,
+      commits: [],
+      changedFiles: [],
+      totalChangedLines: 0,
+      diffStatText: "",
+      patchPreview: "",
+      patchTruncated: false,
+      checkedSkip,
+      rejectedSkip,
+      recentAncestors,
+    };
+  }
+
+  if (!startCommit) {
+    return {
+      targetCommit: fullTarget,
+      shortTargetCommit,
+      startCommit: null,
+      baseIsAncestorOfTarget: false,
+      sameCommit: false,
+      commits: [],
+      changedFiles: [],
+      totalChangedLines: 0,
+      diffStatText: "",
+      patchPreview: "",
+      patchTruncated: false,
+      checkedSkip,
+      rejectedSkip,
+      recentAncestors,
+    };
+  }
+
+  const range = `${startCommit}..${fullTarget}`;
+  const pathspecs = [":/", ...checkedSkip.map((p) => `:(top,exclude,glob)${p}`)];
+
+  const [logRes, numstatRes, statRes] = await Promise.all([
+    gitRunner(repoRoot, ["log", "--no-merges", "--format=%h\t%s", "-n", "100", range]),
+    gitRunner(repoRoot, ["diff", "--no-renames", "--numstat", "-z", range, "--", ...pathspecs]),
+    gitRunner(repoRoot, ["diff", "--no-renames", "--stat=120", range, "--", ...pathspecs]),
+  ]);
+
+  const commits = logRes.ok
+    ? logRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const tab = line.indexOf("\t");
+          if (tab < 0) return { sha: line.slice(0, 12), subject: "" };
+          return { sha: line.slice(0, tab), subject: line.slice(tab + 1).slice(0, 160) };
+        })
+    : [];
+
+  const rawFiles = [];
+  const lineCountsByFile = new Map();
+  if (numstatRes.ok) {
+    for (const record of numstatRes.stdout.split("\0")) {
+      if (!record) continue;
+      const parts = record.split("\t");
+      if (parts.length < 3) continue;
+      const added = Number.parseInt(parts[0], 10);
+      const removed = Number.parseInt(parts[1], 10);
+      const filePath = parts.slice(2).join("\t");
+      if (!filePath) continue;
+      rawFiles.push(filePath);
+      const lines = (Number.isFinite(added) ? added : 0) + (Number.isFinite(removed) ? removed : 0);
+      lineCountsByFile.set(filePath, lines);
+    }
+  }
+  // Apply JS glob filter as well so root-level patterns like **/*.spec.* behave identically across git versions.
+  const changedFiles = filterChangedFiles(rawFiles, checkedSkip);
+  let totalChangedLines = 0;
+  for (const f of changedFiles) {
+    totalChangedLines += lineCountsByFile.get(f) ?? 0;
+  }
+
+  let patchPreview = "";
+  let patchTruncated = false;
+  if (changedFiles.length > 0 && maxPatchChars > 0) {
+    const patchRes = await gitRunner(repoRoot, [
+      "diff",
+      "--unified=2",
+      "--no-color",
+      range,
+      "--",
+      ...pathspecs,
+    ]);
+    if (patchRes.ok && patchRes.stdout) {
+      if (patchRes.stdout.length > maxPatchChars) {
+        patchPreview = `${patchRes.stdout.slice(0, maxPatchChars)}\n... [diff truncated at ${maxPatchChars} chars]`;
+        patchTruncated = true;
+      } else {
+        patchPreview = patchRes.stdout;
+      }
+    }
+  }
+
+  return {
+    targetCommit: fullTarget,
+    shortTargetCommit,
+    startCommit,
+    baseIsAncestorOfTarget: true,
+    sameCommit: false,
+    commits,
+    changedFiles,
+    totalChangedLines,
+    diffStatText: statRes.ok ? statRes.stdout.trim() : "",
+    patchPreview,
+    patchTruncated,
+    checkedSkip,
+    rejectedSkip,
+    recentAncestors,
+  };
+}
+
+/**
+ * Prepares a clean snapshot at `targetCommit`. When the open workspace is on
+ * another branch or has uncommitted edits (or `forceTempWorktree` is true),
+ * creates a detached temporary worktree inside ~/.unpaged/architecture/worktrees/
+ * (mode 0700, outside the repository) with hooks disabled and returns a cleanup
+ * function guaranteed to remove it and prune git metadata.
+ */
+export async function createCleanCheckout(
+  repoRoot,
+  targetCommit,
+  {
+    documentId = "canvas",
+    homeDir = homedir(),
+    forceTempWorktree = false,
+    pid = process.pid,
+    now = () => Date.now(),
+    gitRunner = runGit,
+  } = {}
+) {
+  const fullTarget = await resolveFullCommit(repoRoot, targetCommit, { gitRunner });
+  if (!fullTarget) {
+    throw new Error("invalid_target_commit");
+  }
+  const workspaceState = await inspectWorkspaceState(repoRoot, fullTarget, { gitRunner });
+  if (!forceTempWorktree && workspaceState.isCleanAtTarget) {
+    return {
+      path: resolve(repoRoot),
+      isTemp: false,
+      metaPath: null,
+      workspaceState,
+      cleanup: async () => {},
+    };
+  }
+
+  const { worktreesDir, emptyHooksDir } = sharedArchitecturePaths(homeDir);
+  await mkdir(worktreesDir, { recursive: true, mode: 0o700 });
+  await mkdir(emptyHooksDir, { recursive: true, mode: 0o700 });
+
+  const safePrefix = String(documentId || "canvas").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12) || "canvas";
+  const worktreeName = `${safePrefix}-${pid}-${randomBytes(4).toString("hex")}`;
+  const worktreePath = join(worktreesDir, worktreeName);
+  const metaPath = join(worktreesDir, `${worktreeName}.meta.json`);
+
+  // Write metadata BEFORE creating the worktree so an abrupt kill mid-create is still swept.
+  await writeAtomicPrivateJson(
+    metaPath,
+    {
+      pid,
+      repoRoot: resolve(repoRoot),
+      worktreePath,
+      documentId,
+      targetCommit: fullTarget,
+      createdAt: new Date(now()).toISOString(),
+    },
+    { pid }
+  );
+
+  const addRes = await gitRunner(repoRoot, [
+    "-c",
+    `core.hooksPath=${emptyHooksDir}`,
+    "worktree",
+    "add",
+    "--detach",
+    "--quiet",
+    worktreePath,
+    fullTarget,
+  ]);
+  if (!addRes.ok) {
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+    await rm(metaPath, { force: true }).catch(() => {});
+    throw new Error(`git worktree add failed: ${addRes.stderr.trim() || addRes.code}`);
+  }
+
+  let cleaned = false;
+  async function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    await gitRunner(repoRoot, ["worktree", "remove", "--force", worktreePath]).catch(() => {});
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+    await gitRunner(repoRoot, ["worktree", "prune"]).catch(() => {});
+    await rm(metaPath, { force: true }).catch(() => {});
+  }
+
+  return {
+    path: worktreePath,
+    isTemp: true,
+    metaPath,
+    workspaceState,
+    cleanup,
+  };
+}
+
+/**
+ * Startup orphan sweep: removes temporary worktrees left behind by crashed or
+ * force-killed background runs and prunes git's worktree registry.
+ */
+export async function sweepOrphanWorktrees({
+  homeDir = homedir(),
+  now = () => Date.now(),
+  isPidAlive = isProcessAlive,
+  maxAgeMs = WORKTREE_MAX_AGE_MS,
+  gitRunner = runGit,
+} = {}) {
+  const { worktreesDir } = sharedArchitecturePaths(homeDir);
+  let entries;
+  try {
+    entries = await readdir(worktreesDir);
+  } catch {
+    return { swept: 0 };
+  }
+
+  const nowMs = now();
+  const knownDirs = new Set();
+  let swept = 0;
+
+  for (const name of entries) {
+    if (!name.endsWith(".meta.json")) continue;
+    const metaPath = join(worktreesDir, name);
+    const dirName = name.slice(0, -".meta.json".length);
+    knownDirs.add(dirName);
+    let meta = null;
+    try {
+      meta = JSON.parse(await readFile(metaPath, "utf8"));
+    } catch {
+      meta = null;
+    }
+    const createdMs = meta?.createdAt ? Date.parse(meta.createdAt) : Number.NaN;
+    const dead = !meta || !Number.isInteger(meta.pid) || !isPidAlive(meta.pid);
+    const expired = !Number.isFinite(createdMs) || nowMs - createdMs >= maxAgeMs;
+    if (!dead && !expired) continue;
+
+    const wtPath = join(worktreesDir, dirName);
+    if (typeof meta?.repoRoot === "string" && meta.repoRoot.trim()) {
+      await gitRunner(meta.repoRoot, ["worktree", "remove", "--force", wtPath]).catch(() => {});
+      await rm(wtPath, { recursive: true, force: true }).catch(() => {});
+      await gitRunner(meta.repoRoot, ["worktree", "prune"]).catch(() => {});
+    } else {
+      await rm(wtPath, { recursive: true, force: true }).catch(() => {});
+    }
+    await rm(metaPath, { force: true }).catch(() => {});
+    swept += 1;
+  }
+
+  // Sweep stray directories lacking metadata once older than maxAgeMs.
+  for (const name of entries) {
+    if (name.endsWith(".meta.json") || knownDirs.has(name)) continue;
+    const full = join(worktreesDir, name);
+    try {
+      const st = await stat(full);
+      if (st.isDirectory() && nowMs - st.mtimeMs >= maxAgeMs) {
+        await rm(full, { recursive: true, force: true }).catch(() => {});
+        swept += 1;
+      }
+    } catch {
+      // Ignore already-deleted entry.
+    }
+  }
+
+  return { swept };
+}
