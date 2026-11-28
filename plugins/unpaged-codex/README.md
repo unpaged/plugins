@@ -250,7 +250,10 @@ installation does not silently migrate it or treat it as a new receiver.
 
 Invoke the bundled **visual-plan** skill to render a supplied plan, the current
 task's plan, or a draft for the feature you name. It preserves phases, tasks and
-requirements, lays out the overview and useful phase detail, and a Decision log, then delegates
+requirements, lays out the overview (including a quiet `Planned by:` pill next
+to Status naming Codex and the model that made the plan, kept separate from the
+status element so lifecycle updates never overwrite it) and useful phase detail,
+and a Decision log, then delegates
 review lifecycle to **review-plan**. When the task already has mocks for the plan
 (picture files, links to pictures, HTML mock pages it screenshots first, or a
 mocks canvas on Unpaged, which gets a link), each goes on the canvas of the
