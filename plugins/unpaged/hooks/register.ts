@@ -1109,7 +1109,11 @@ async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> 
 
 async function resolveHomeDir($: Api): Promise<string | null> {
   try {
-    const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+    const osName = await $.env.get('OS')
+    const isWindows = typeof osName === 'string' && osName.trim().toLowerCase() === 'windows_nt'
+    const home = isWindows
+      ? (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+      : (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
     return typeof home === 'string' && home.trim() ? home.trim().replace(/[\\/]+$/, '') : null
   } catch {
     return null

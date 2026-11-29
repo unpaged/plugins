@@ -34,7 +34,11 @@ import {
 import { classifyBackgroundError } from "./auto-architecture-core.mjs";
 import {
   buildCliSpawnOptions,
+  buildCliSpawnPlan,
   createTwoStageWorker,
+  materializeBatchJsonArgs,
+  quoteForCmdExe,
+  resolveWindowsCommand,
   runAgyHeadless,
   runAntigravityDesktopConversation,
   runClaudeHeadless,
@@ -1428,5 +1432,119 @@ describe("auto-lock-guard PreToolUse hook (Claude Code, agy, and Antigravity Des
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("resolves npm claude.cmd shims on Windows via cmd.exe with materialized JSON files while keeping .exe direct", () => {
+    const npmDir = "C:\\Users\\ana\\AppData\\Roaming\\npm";
+    const nativeDir = "C:\\Users\\ana\\.local\\bin";
+    const claudeCmd = `${npmDir}\\claude.cmd`;
+    const claudeExe = `${nativeDir}\\claude.exe`;
+    const agyCmd = `${npmDir}\\agy.cmd`;
+
+    // 1. Only npm's claude.cmd on PATH -> resolves as batch shim.
+    const winEnvNpmOnly = {
+      Path: `${npmDir};C:\\Windows\\System32`,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    };
+    const resolvedCmd = resolveWindowsCommand("claude", winEnvNpmOnly, {
+      platform: "win32",
+      isFileFn: (p) => p.toLowerCase() === claudeCmd.toLowerCase(),
+    });
+    assert.deepEqual(resolvedCmd, { file: claudeCmd, isBatch: true });
+
+    // 2. Native claude.exe ahead of or alongside claude.cmd -> prefers .exe and spawns directly (no cmd.exe).
+    const winEnvNative = {
+      PATH: `${nativeDir};${npmDir}`,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    };
+    const nativePlan = buildCliSpawnPlan("claude", ["--print", "--restricted"], {
+      cwd: "C:\\repo",
+      env: winEnvNative,
+      platform: "win32",
+      isFileFn: (p) =>
+        p.toLowerCase() === claudeExe.toLowerCase() || p.toLowerCase() === claudeCmd.toLowerCase(),
+      materializeJsonArgs: materializeBatchJsonArgs,
+    });
+    assert.equal(nativePlan.isBatch, false);
+    assert.equal(nativePlan.command, claudeExe);
+    assert.deepEqual(nativePlan.args, ["--print", "--restricted"]);
+    assert.equal(nativePlan.options.windowsVerbatimArguments, undefined);
+    assert.equal(nativePlan.options.windowsHide, true);
+    assert.equal(nativePlan.options.detached, false);
+
+    // 3. Full Claude Stage 2 args with claude.cmd -> launches via cmd.exe /d /s /c with materialized --settings file.
+    const settings = buildClaudeLockedSettings({
+      nodeBin: "C:\\Program Files\\nodejs\\node.exe",
+      guardScriptPath: "C:\\Users\\ana\\plugins\\auto-lock-guard.mjs",
+    });
+    const claudeArgs = buildClaudeWorkerArgs({
+      stage: "stage2",
+      settings,
+      pluginDir: "C:\\Program Files (x86)\\unpaged",
+    });
+    const batchPlan = buildCliSpawnPlan("claude", claudeArgs, {
+      cwd: "C:\\repo",
+      env: winEnvNpmOnly,
+      platform: "win32",
+      isFileFn: (p) => p.toLowerCase() === claudeCmd.toLowerCase(),
+      materializeJsonArgs: materializeBatchJsonArgs,
+    });
+    try {
+      assert.equal(batchPlan.isBatch, true);
+      assert.equal(batchPlan.command, "C:\\Windows\\System32\\cmd.exe");
+      assert.deepEqual(batchPlan.args.slice(0, 3), ["/d", "/s", "/c"]);
+      assert.equal(batchPlan.options.windowsVerbatimArguments, true);
+      assert.equal(batchPlan.options.windowsHide, true);
+      assert.equal(batchPlan.options.detached, false);
+      const cmdString = batchPlan.args[3];
+      assert.ok(cmdString.startsWith('"') && cmdString.endsWith('"'));
+      assert.ok(cmdString.includes(`"${claudeCmd}"`));
+      assert.ok(cmdString.includes('"C:\\Program Files (x86)\\unpaged"'));
+      assert.equal(cmdString.includes('{"hooks":'), false, "inline JSON settings must be moved to a temp file");
+
+      // Extract the materialized temp settings file path and confirm it holds the exact JSON.
+      const match = cmdString.match(/"--settings" "([^"]+\.json)"/);
+      assert.ok(match, "expected materialized --settings file path in cmd line");
+      const materializedSettings = JSON.parse(readFileSync(match[1], "utf8"));
+      assert.deepEqual(materializedSettings, settings);
+
+      batchPlan.cleanup();
+      assert.throws(() => readFileSync(match[1], "utf8"), "cleanup must delete temp settings file");
+    } finally {
+      batchPlan.cleanup();
+    }
+
+    // 4. agy.cmd shim also materializes --settings JSON cleanly.
+    const agyArgs = buildAgyWorkerArgs({ stage: "stage1", worktreePath: "C:\\Users\\ana\\wt" });
+    const agyBatchPlan = buildCliSpawnPlan("agy", agyArgs, {
+      cwd: "C:\\Users\\ana\\wt",
+      env: winEnvNpmOnly,
+      platform: "win32",
+      isFileFn: (p) => p.toLowerCase() === agyCmd.toLowerCase(),
+      materializeJsonArgs: materializeBatchJsonArgs,
+    });
+    try {
+      assert.equal(agyBatchPlan.isBatch, true);
+      assert.equal(agyBatchPlan.args[3].includes("allowNonWorkspaceAccess"), false);
+    } finally {
+      agyBatchPlan.cleanup();
+    }
+
+    // 5. cmd.exe quoting breaks % and ! expansion (including after backslashes) and rejects CR/LF.
+    assert.equal(quoteForCmdExe("C:\\Users\\100%dev!\\repo"), '"C:\\Users\\100"^%"dev"^!"\\repo"');
+    assert.equal(quoteForCmdExe("C:\\Users\\%tmp%"), '"C:\\Users\\\\"^%"tmp"^%""');
+    assert.throws(() => quoteForCmdExe("bad\narg"), /CR, LF, or NUL/);
+
+    // 6. POSIX platforms never wrap in cmd.exe.
+    const posixPlan = buildCliSpawnPlan("claude", ["--print"], {
+      cwd: "/tmp/repo",
+      env: { PATH: "/usr/local/bin" },
+      platform: "linux",
+    });
+    assert.equal(posixPlan.isBatch, false);
+    assert.equal(posixPlan.command, "claude");
+    assert.equal(posixPlan.options.detached, true);
   });
 });

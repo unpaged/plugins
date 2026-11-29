@@ -964,4 +964,79 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
 
     expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: false }))
   })
+
+  test('reads shared Auto-update state from USERPROFILE on Windows (matching os.homedir) and HOME on POSIX/WSL', async ($, on) => {
+    const sharedAttention = JSON.stringify({
+      version: 1,
+      documentId: ARCH,
+      title: 'shop-api',
+      autoUpdate: true,
+      consentedAt: '2026-11-01T00:00:00Z',
+      defaultBranch: 'main',
+      verdict: verdict(),
+      error: {
+        kind: 'actionable',
+        code: 'auth_expired',
+        message: 'Sign in to Unpaged to resume auto-update.',
+        at: '2026-11-09T00:00:00Z',
+        retryAfter: null,
+        consecutiveFailures: 1,
+      },
+    })
+
+    // Windows with both HOME and USERPROFILE set: must read USERPROFILE (where os.homedir() writes).
+    const wWin = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { OS: 'Windows_NT', HOME: '/h', USERPROFILE: '/u' },
+    })
+    repo(on, wWin)
+    wWin.files.set(`/u/.unpaged/architecture/repos/${ARCH}.json`, sharedAttention)
+    await start($, wWin, l => l?.state === 'attention')
+    expect(wWin.calls.architecture).toEqual(
+      expect.objectContaining({
+        state: 'attention',
+        autoUpdate: true,
+        attentionMessage: 'Sign in to Unpaged to resume auto-update.',
+      }),
+    )
+  })
+
+  test('prefers HOME over USERPROFILE on POSIX/WSL when OS is not Windows_NT', async ($, on) => {
+    const sharedAttention = JSON.stringify({
+      version: 1,
+      documentId: ARCH,
+      title: 'shop-api',
+      autoUpdate: true,
+      consentedAt: '2026-11-01T00:00:00Z',
+      defaultBranch: 'main',
+      verdict: verdict(),
+      error: {
+        kind: 'actionable',
+        code: 'auth_expired',
+        message: 'Sign in to Unpaged to resume auto-update.',
+        at: '2026-11-09T00:00:00Z',
+        retryAfter: null,
+        consecutiveFailures: 1,
+      },
+    })
+
+    const wWsl = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { HOME: '/home/dev', USERPROFILE: '/mnt/c/Users/dev' },
+    })
+    repo(on, wWsl)
+    wWsl.files.set(`/home/dev/.unpaged/architecture/repos/${ARCH}.json`, sharedAttention)
+    await start($, wWsl, l => l?.state === 'attention')
+    expect(wWsl.calls.architecture).toEqual(
+      expect.objectContaining({
+        state: 'attention',
+        autoUpdate: true,
+        attentionMessage: 'Sign in to Unpaged to resume auto-update.',
+      }),
+    )
+  })
 })
