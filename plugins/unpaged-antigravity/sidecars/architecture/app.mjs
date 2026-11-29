@@ -38,6 +38,11 @@ import {
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
 import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
+import {
+  createPanelListenerManager,
+  removeSidecarRuntime,
+  writeSidecarRuntime,
+} from "../../monitors/panel-listener.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = "127.0.0.1";
@@ -309,6 +314,11 @@ export function createArchitectureSidecarServer({
   enableScheduler = true,
   schedulerIntervalMs = PERIODIC_CHECK_MS,
   triggerAutoSync = null,
+  panelListeners = null,
+  enableListenerWatcher = true,
+  listenerWatchIntervalMs = 1000,
+  writeRuntimeFile = true,
+  listenerOptions = {},
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
@@ -316,6 +326,15 @@ export function createArchitectureSidecarServer({
 
   const activeBackgroundRuns = new Set();
   const knownWorkspaceRoots = new Set();
+  const listeners =
+    panelListeners ||
+    createPanelListenerManager({
+      homeDir,
+      agentApi,
+      now,
+      ...listenerOptions,
+    });
+  let listenerWatchTimer = null;
 
   function launchBackgroundSync(repoRoot, { immediate = false, retryActionable = false } = {}) {
     const key = canonicalPath(repoRoot);
@@ -577,20 +596,46 @@ export function createArchitectureSidecarServer({
 
   return {
     server,
+    listeners,
     listen() {
       return new Promise((resolvePromise, rejectPromise) => {
         server.once("error", rejectPromise);
-        server.listen(port, BIND_HOST, () => {
+        server.listen(port, BIND_HOST, async () => {
           server.removeListener("error", rejectPromise);
           const addr = server.address();
-          resolvePromise(addr && typeof addr === "object" ? addr.port : port);
+          const boundPort = addr && typeof addr === "object" ? addr.port : port;
+          if (writeRuntimeFile) {
+            await writeSidecarRuntime({
+              homeDir,
+              pid: process.pid,
+              port: boundPort,
+              startedAtMs: now(),
+            }).catch(() => {});
+          }
+          if (enableListenerWatcher && listenerWatchIntervalMs > 0) {
+            listenerWatchTimer = setInterval(() => {
+              void listeners.syncRequestedBindings().catch(() => {});
+            }, listenerWatchIntervalMs);
+            if (typeof listenerWatchTimer.unref === "function") {
+              listenerWatchTimer.unref();
+            }
+          }
+          resolvePromise(boundPort);
         });
       });
     },
-    close() {
+    async close() {
       if (schedulerTimer) {
         clearInterval(schedulerTimer);
         schedulerTimer = null;
+      }
+      if (listenerWatchTimer) {
+        clearInterval(listenerWatchTimer);
+        listenerWatchTimer = null;
+      }
+      await listeners.stopAll().catch(() => {});
+      if (writeRuntimeFile) {
+        await removeSidecarRuntime({ homeDir, pid: process.pid }).catch(() => {});
       }
       return new Promise((resolvePromise) => {
         server.close(() => resolvePromise());

@@ -30,6 +30,7 @@ import { join } from "node:path";
 import {
   KEY_DIR_RELATIVE,
   LEGACY_KEY_FILE_RELATIVE,
+  SIDECAR_RUNTIME_FILE_RELATIVE,
   STATUS_DIR_RELATIVE,
   boardRow,
   extractMint,
@@ -49,6 +50,7 @@ const home = homedir();
 const keyDir = join(home, KEY_DIR_RELATIVE);
 const statusDir = join(home, STATUS_DIR_RELATIVE);
 const legacyKeyFile = join(home, LEGACY_KEY_FILE_RELATIVE);
+const sidecarRuntimeFile = join(home, SIDECAR_RUNTIME_FILE_RELATIVE);
 
 function say(line) {
   process.stdout.write(`${line}\n`);
@@ -265,10 +267,11 @@ async function alive(documentId) {
       return;
     }
     const owner = await probeMonitorOwnership({ home, documentId });
+    const validTransport = status.transport === "poll-v1" || status.transport === "panel-v1";
     // A saved PID can belong to another process after restart. Only the live
     // capability owner can substantiate this polling monitor's status file.
     if (!owner || typeof owner.ownerId !== "string" || owner.pid !== status.pid || owner.ownerId !== status.ownerId ||
-      status.documentId !== documentId || status.transport !== "poll-v1") {
+      status.documentId !== documentId || !validTransport) {
       say(owner || isAlive(status.pid) ? "monitor:unverified" : "monitor:dead");
       return;
     }
@@ -366,6 +369,70 @@ async function status(documentId) {
   say("written");
 }
 
+async function readLiveSidecarPid() {
+  try {
+    const parsed = JSON.parse(await readFile(sidecarRuntimeFile, "utf8"));
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      Number.isSafeInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      isAlive(parsed.pid)
+    ) {
+      return parsed.pid;
+    }
+  } catch {
+    // Sidecar not running.
+  }
+  return null;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolveWait) => setTimeout(resolveWait, ms));
+}
+
+async function desktopHost(documentId) {
+  const pid = await readLiveSidecarPid();
+  if (!pid) {
+    say("desktop-host:absent");
+    return 0;
+  }
+  if (!isDocumentId(documentId)) {
+    say(`desktop-host:running ${pid}`);
+    return 0;
+  }
+  const deadline = Date.now() + 4000;
+  let lastState = null;
+  while (Date.now() <= deadline) {
+    try {
+      const status = JSON.parse(await readFile(join(statusDir, `${documentId}.json`), "utf8"));
+      if (
+        status &&
+        status.documentId === documentId &&
+        status.transport === "panel-v1" &&
+        status.pid === pid
+      ) {
+        const owner = await probeMonitorOwnership({ home, documentId });
+        if (owner && owner.pid === pid && owner.ownerId === status.ownerId) {
+          if (status.state === "connected") {
+            say("desktop-host:connected");
+            return 0;
+          }
+          if (status.state === "connecting" || status.state === "reconnecting") {
+            lastState = status.state;
+          }
+        }
+      }
+    } catch {
+      // Wait for sidecar watcher to pick up the new binding.
+    }
+    if (Date.now() >= deadline) break;
+    await sleepMs(200);
+  }
+  say(lastState ? `desktop-host:${lastState}` : "desktop-host:timeout");
+  return 0;
+}
+
 async function main() {
   const [verb, first, second] = process.argv.slice(2);
   switch (verb) {
@@ -380,6 +447,15 @@ async function main() {
       return 0;
     case "alive":
       await alive(first);
+      return 0;
+    case "desktop-host":
+      return desktopHost(first);
+    case "arm-desktop":
+      if (!isDocumentId(first)) {
+        say("error not a document id");
+        return 1;
+      }
+      say(`arm-requested ${first}`);
       return 0;
     case "retire":
       if (!isDocumentId(first)) {
@@ -403,7 +479,7 @@ async function main() {
       await forget(first);
       return 0;
     default:
-      say("usage: keys.mjs check <documentId> | hook | store <documentId> | list | alive <documentId> | forget <documentId>|all");
+      say("usage: keys.mjs check <documentId> | hook | store <documentId> | arm-desktop <documentId> | list | alive <documentId> | desktop-host [documentId] | forget <documentId>|all");
       return 1;
   }
 }

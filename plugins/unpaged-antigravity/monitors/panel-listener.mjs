@@ -1,0 +1,806 @@
+// Panel-hosted continuous @agent comment listener manager for the Unpaged
+// Antigravity desktop sidecar. Reuses monitors/listen-loop.mjs, poll.mjs, and
+// ownership.mjs so polling cadence, dedupe, 3-of-5 loopback ownership handoff,
+// HTTP 401 key retirement, and HTTP 409 supersession share one tested engine.
+//
+// Security boundaries:
+// - Contacts ONLY https://*.unpaged.io/events/poll (validated via isUnpagedListenerUrl)
+//   using per-canvas receive-only listener keys on disk.
+// - Never exposes key material or poll URLs in snapshots, logs, or prompts.
+// - Never auto-resumes canvases armed before this sidecar process started.
+// - Never routes comments to an unrelated chat if the owning conversation is gone.
+
+import { createHash, randomBytes } from "node:crypto";
+import { link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  KEY_DIR_RELATIVE,
+  PANEL_PROTOCOL_PREAMBLE,
+  PROTOCOL_PREAMBLE,
+  SIDECAR_RUNTIME_FILE_RELATIVE,
+  STATUS_DIR_RELATIVE,
+  isDocumentId,
+  isUnpagedListenerUrl,
+  keyFileFor,
+  monitorStatus,
+  parseListenerConfig,
+  retireKeyFile,
+} from "./listen-core.mjs";
+import { LOCAL_SUPERSEDED, runListener } from "./listen-loop.mjs";
+import { acquireMonitorOwnership } from "./ownership.mjs";
+import {
+  isConversationId,
+  planBoardUrl,
+  sanitizeText,
+} from "./plan-state-core.mjs";
+import {
+  clearListenerBindingRequest,
+  listListenerBindings,
+  readListenerBinding,
+  resolveGitRepoContext,
+  writeListenerBinding,
+} from "./plan-state.mjs";
+import { validCursor } from "./poll-core.mjs";
+import { pollInbox } from "./poll.mjs";
+
+const scriptPath = fileURLToPath(import.meta.url);
+const STARTUP_JITTER_MS = 5_000;
+const BATCH_FLUSH_DELAY_MS = 50;
+const DEFAULT_REPLYING_HOLD_MS = 20_000;
+const STOP_TEARDOWN_TIMEOUT_MS = 3_000;
+const CHAT_UNAVAILABLE_PATTERN =
+  /\b(not found|unknown conversation|invalid conversation|deleted|archived|does not exist|unavailable|enoent)\b/i;
+
+function hashConfig(config) {
+  return createHash("sha256").update(`${config.pollUrl}\n${config.key}`).digest("hex");
+}
+
+function wait(ms, signal) {
+  return new Promise((resolveWait) => {
+    if (signal?.aborted) {
+      resolveWait();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolveWait();
+    };
+    const timer = setTimeout(done, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function writeAtomicJson(filePath, value) {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  await rename(tmp, filePath);
+}
+
+export async function writeSidecarRuntime({
+  homeDir = homedir(),
+  pid = process.pid,
+  port = 0,
+  startedAtMs = Date.now(),
+} = {}) {
+  const filePath = join(homeDir, SIDECAR_RUNTIME_FILE_RELATIVE);
+  const payload = {
+    pid,
+    port,
+    transport: "panel-v1",
+    startedAt: new Date(startedAtMs).toISOString(),
+  };
+  await writeAtomicJson(filePath, payload);
+  return payload;
+}
+
+export async function readSidecarRuntime({ homeDir = homedir() } = {}) {
+  const filePath = join(homeDir, SIDECAR_RUNTIME_FILE_RELATIVE);
+  try {
+    const parsed = JSON.parse(await readFile(filePath, "utf8"));
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !Number.isSafeInteger(parsed.pid) ||
+      parsed.pid <= 0
+    ) {
+      return null;
+    }
+    return {
+      pid: parsed.pid,
+      port: Number.isSafeInteger(parsed.port) ? parsed.port : 0,
+      transport: parsed.transport === "panel-v1" ? "panel-v1" : "unknown",
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function removeSidecarRuntime({ homeDir = homedir(), pid = process.pid } = {}) {
+  const filePath = join(homeDir, SIDECAR_RUNTIME_FILE_RELATIVE);
+  try {
+    const current = await readSidecarRuntime({ homeDir });
+    if (current && current.pid !== pid) return false;
+    await rm(filePath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function listenArmPrompt(documentId, { title = "" } = {}) {
+  if (!isDocumentId(documentId)) {
+    throw new Error("listenArmPrompt requires a valid documentId");
+  }
+  const cleanTitle = sanitizeText(title, 120).replace(/["`]+/g, "");
+  const namePart = cleanTitle ? ` ("${cleanTitle}")` : "";
+  return `The user clicked Listen in the Unpaged side panel for canvas ${documentId}${namePart}. Run the \`listen\` skill's \`arm ${documentId}\` workflow now so a receive-only listener key is minted and stored, letting the Unpaged side panel take over listening automatically.`;
+}
+
+export function listenRevokePrompt(documentId, { title = "" } = {}) {
+  if (!isDocumentId(documentId)) {
+    throw new Error("listenRevokePrompt requires a valid documentId");
+  }
+  const cleanTitle = sanitizeText(title, 120).replace(/["`]+/g, "");
+  const namePart = cleanTitle ? ` ("${cleanTitle}")` : "";
+  return `The user clicked Revoke key in the Unpaged side panel for canvas ${documentId}${namePart}. Run the \`listen\` skill's \`revoke ${documentId}\` workflow now to revoke this machine's listener key on Unpaged and remove the retired local key file.`;
+}
+
+function isAttentionStopReason(reason) {
+  return (
+    reason === "http-401" ||
+    reason === "http-409" ||
+    reason === "chat-unavailable" ||
+    reason === "ownership-unavailable"
+  );
+}
+
+export function createPanelListenerManager({
+  homeDir = homedir(),
+  agentApi = null,
+  poll = null,
+  fetchFn = undefined,
+  acquireOwnership = acquireMonitorOwnership,
+  now = () => Date.now(),
+  startedAtMs = null,
+  pollIntervalMs = undefined,
+  idlePollIntervalMs = undefined,
+  idleAfterMs = undefined,
+  retryBaseMs = undefined,
+  maxRetryMs = undefined,
+  replyingHoldMs = DEFAULT_REPLYING_HOLD_MS,
+  batchFlushDelayMs = BATCH_FLUSH_DELAY_MS,
+  onStateChange = null,
+} = {}) {
+  const bootMs = Number.isFinite(startedAtMs) ? startedAtMs : now();
+  const active = new Map();
+  const recentStopped = new Map();
+  const starting = new Map();
+  const cwdRepoCache = new Map();
+  let syncInFlight = null;
+
+  const keyDir = join(homeDir, KEY_DIR_RELATIVE);
+  const statusDir = join(homeDir, STATUS_DIR_RELATIVE);
+
+  const pollFn =
+    typeof poll === "function"
+      ? poll
+      : (binding, settings) =>
+          pollInbox(binding, {
+            ...settings,
+            ...(typeof fetchFn === "function" ? { fetch: fetchFn } : {}),
+          });
+
+  function notifyChange() {
+    if (typeof onStateChange === "function") {
+      try {
+        onStateChange();
+      } catch {
+        // Best-effort listener notification.
+      }
+    }
+  }
+
+  async function resolveRepoIdForCwd(cwd) {
+    if (typeof cwd !== "string" || !cwd.trim()) return null;
+    if (cwdRepoCache.has(cwd)) return cwdRepoCache.get(cwd);
+    const ctx = await resolveGitRepoContext(cwd).catch(() => null);
+    const repoId = ctx?.commonRepoId ?? null;
+    if (cwdRepoCache.size > 200) cwdRepoCache.clear();
+    cwdRepoCache.set(cwd, repoId);
+    return repoId;
+  }
+
+  async function loadStoredConfig(documentId) {
+    const keyFile = keyFileFor(keyDir, documentId);
+    if (!keyFile) return null;
+    try {
+      const config = parseListenerConfig(await readFile(keyFile, "utf8"));
+      if (!config || config.documentId !== documentId || !isUnpagedListenerUrl(config.pollUrl)) {
+        return null;
+      }
+      return { config, keyFile };
+    } catch {
+      return null;
+    }
+  }
+
+  function publicSummary(entry, { commonRepoId = null, currentConversationId = null } = {}) {
+    return {
+      documentId: entry.documentId,
+      title: entry.title || entry.documentId,
+      boardUrl: planBoardUrl(entry.documentId),
+      state: entry.state,
+      reason: entry.reason ?? null,
+      unread: entry.unread ?? 0,
+      replying: Boolean(entry.replying),
+      armedAt: entry.armedAt ?? null,
+      lastSuccessfulPollAt: entry.lastSuccessfulPollAt ?? null,
+      lastEventAt: entry.lastEventAt ?? null,
+      conversationId: entry.conversationId ?? null,
+      matchesCurrentChat: Boolean(
+        currentConversationId &&
+          entry.conversationId &&
+          entry.conversationId === currentConversationId
+      ),
+      inCurrentRepo: Boolean(
+        commonRepoId && entry.commonRepoId && entry.commonRepoId === commonRepoId
+      ),
+      externalCli: Boolean(entry.externalCli),
+    };
+  }
+
+  async function stopEntry(documentId, { keepAttention = false } = {}) {
+    const entry = active.get(documentId);
+    if (!entry) {
+      if (!keepAttention) recentStopped.delete(documentId);
+      await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
+      return false;
+    }
+    entry.manualStop = !keepAttention;
+    if (entry.flushTimer) {
+      clearTimeout(entry.flushTimer);
+      entry.flushTimer = null;
+    }
+    if (entry.replyingTimer) {
+      clearTimeout(entry.replyingTimer);
+      entry.replyingTimer = null;
+    }
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort("manual-stop");
+    }
+    await Promise.race([
+      entry.done.catch(() => {}),
+      wait(STOP_TEARDOWN_TIMEOUT_MS),
+    ]);
+    if (active.get(documentId) === entry) {
+      active.delete(documentId);
+    }
+    if (!keepAttention) {
+      recentStopped.delete(documentId);
+    }
+    await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
+    notifyChange();
+    return true;
+  }
+
+  async function startInternal(
+    documentId,
+    { conversationId = null, title = "", cwd = null, commonRepoId = null } = {}
+  ) {
+    if (!isDocumentId(documentId)) {
+      return { ok: false, error: "Invalid documentId" };
+    }
+    const cleanConv = isConversationId(conversationId) ? conversationId.trim() : null;
+    if (!cleanConv) {
+      return { ok: false, error: "Open a chat in Antigravity before starting listening." };
+    }
+
+    const loaded = await loadStoredConfig(documentId);
+    if (!loaded) {
+      return {
+        ok: false,
+        needsMint: true,
+        prompt: listenArmPrompt(documentId, { title }),
+      };
+    }
+    const { config, keyFile } = loaded;
+    const configHash = hashConfig(config);
+    const existing = active.get(documentId);
+    if (
+      existing &&
+      existing.configHash === configHash &&
+      existing.conversationId === cleanConv &&
+      !existing.controller.signal.aborted
+    ) {
+      await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
+      return { ok: true, already: true, canvas: publicSummary(existing) };
+    }
+    if (existing) {
+      await stopEntry(documentId);
+    }
+
+    recentStopped.delete(documentId);
+    const existingBinding = await readListenerBinding(documentId, { homeDir }).catch(() => null);
+    const resolvedCwd = cwd || config.cwd || existingBinding?.cwd || null;
+    const resolvedRepoId =
+      commonRepoId || existingBinding?.commonRepoId || (await resolveRepoIdForCwd(resolvedCwd));
+    const resolvedTitle = sanitizeText(title || config.title || existingBinding?.title || "", 180);
+    const armedAtIso = new Date(now()).toISOString();
+
+    await writeListenerBinding(
+      {
+        documentId,
+        conversationId: cleanConv,
+        cwd: resolvedCwd,
+        commonRepoId: resolvedRepoId,
+        title: resolvedTitle,
+        armedAt: armedAtIso,
+        requested: false,
+        sidecarPid: process.pid,
+      },
+      { homeDir, now }
+    ).catch(() => {});
+
+    const statusFile = join(statusDir, `${documentId}.json`);
+    let initialCursor = undefined;
+    let initialSeen = undefined;
+    let initialLastEventAt = undefined;
+    try {
+      const prev = JSON.parse(await readFile(statusFile, "utf8"));
+      if (prev && prev.documentId === documentId && prev.configHash === configHash) {
+        if (validCursor(prev.cursor ?? null)) initialCursor = prev.cursor ?? null;
+        if (Array.isArray(prev.seen)) initialSeen = prev.seen;
+        if (typeof prev.lastEventAt === "string" && Number.isFinite(Date.parse(prev.lastEventAt))) {
+          initialLastEventAt = Date.parse(prev.lastEventAt);
+        }
+      }
+    } catch {
+      // Fresh monitor state.
+    }
+
+    const controller = new AbortController();
+    const entry = {
+      documentId,
+      title: resolvedTitle || documentId,
+      conversationId: cleanConv,
+      cwd: resolvedCwd,
+      commonRepoId: resolvedRepoId,
+      configHash,
+      controller,
+      state: "connecting",
+      reason: null,
+      unread: 0,
+      replying: false,
+      armedAt: armedAtIso,
+      lastSuccessfulPollAt: null,
+      lastEventAt: initialLastEventAt ? new Date(initialLastEventAt).toISOString() : null,
+      pendingEventLines: [],
+      flushTimer: null,
+      flushChain: Promise.resolve(),
+      replyingTimer: null,
+      consecutiveDeliveryFailures: 0,
+      manualStop: false,
+      ownership: null,
+      done: null,
+    };
+
+    const writeStatusFile = async (state, reason, metadata = {}) => {
+      try {
+        await writeAtomicJson(statusFile, {
+          ...monitorStatus(state, reason, scriptPath, documentId, process.pid),
+          transport: "panel-v1",
+          ownerId: entry.ownership?.ownerId ?? null,
+          configHash,
+          conversationId: entry.conversationId,
+          unread: entry.unread,
+          replying: entry.replying,
+          ...metadata,
+        });
+      } catch {
+        // Advisory status file never interrupts polling.
+      }
+    };
+
+    const scheduleReplyingClear = () => {
+      if (entry.replyingTimer) clearTimeout(entry.replyingTimer);
+      if (replyingHoldMs <= 0) {
+        entry.replying = false;
+        entry.unread = 0;
+        notifyChange();
+        return;
+      }
+      entry.replyingTimer = setTimeout(() => {
+        entry.replyingTimer = null;
+        if (entry.replying || entry.unread > 0) {
+          entry.replying = false;
+          entry.unread = 0;
+          notifyChange();
+        }
+      }, replyingHoldMs);
+      if (typeof entry.replyingTimer.unref === "function") entry.replyingTimer.unref();
+    };
+
+    const runFlushStep = async () => {
+      if (entry.flushTimer) {
+        clearTimeout(entry.flushTimer);
+        entry.flushTimer = null;
+      }
+      if (entry.pendingEventLines.length === 0 || controller.signal.aborted) return;
+      const lines = entry.pendingEventLines.splice(0, entry.pendingEventLines.length);
+      const message = [PANEL_PROTOCOL_PREAMBLE, ...lines].join("\n");
+      if (!agentApi || typeof agentApi.sendMessage !== "function") {
+        entry.consecutiveDeliveryFailures += 1;
+        entry.reason = "chat-unavailable";
+        controller.abort("chat-unavailable");
+        return;
+      }
+      try {
+        const res = await agentApi.sendMessage(entry.conversationId, message);
+        if (res && typeof res === "object" && res.error) {
+          const detail = `${String(res.error)} ${String(res.stderr || "")}`;
+          entry.consecutiveDeliveryFailures += 1;
+          if (CHAT_UNAVAILABLE_PATTERN.test(detail) || entry.consecutiveDeliveryFailures >= 2) {
+            entry.reason = "chat-unavailable";
+            controller.abort("chat-unavailable");
+            return;
+          }
+        } else {
+          entry.consecutiveDeliveryFailures = 0;
+          scheduleReplyingClear();
+        }
+      } catch (err) {
+        const detail = err?.message ? String(err.message) : "";
+        entry.consecutiveDeliveryFailures += 1;
+        if (CHAT_UNAVAILABLE_PATTERN.test(detail) || entry.consecutiveDeliveryFailures >= 2) {
+          entry.reason = "chat-unavailable";
+          controller.abort("chat-unavailable");
+        }
+      }
+    };
+
+    const flushBatch = () => {
+      entry.flushChain = entry.flushChain.then(runFlushStep, runFlushStep);
+      return entry.flushChain;
+    };
+
+    const say = async (line) => {
+      if (controller.signal.aborted) return;
+      if (line === PROTOCOL_PREAMBLE || line === PANEL_PROTOCOL_PREAMBLE) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || parsed.type !== "agent-inbox-event") {
+        return;
+      }
+      entry.unread += 1;
+      entry.replying = true;
+      entry.lastEventAt = new Date(now()).toISOString();
+      entry.pendingEventLines.push(line);
+      notifyChange();
+      if (!entry.flushTimer) {
+        entry.flushTimer = setTimeout(() => {
+          void flushBatch();
+        }, batchFlushDelayMs);
+        if (typeof entry.flushTimer.unref === "function") entry.flushTimer.unref();
+      }
+    };
+
+    const onTakeover = () => {
+      controller.abort(LOCAL_SUPERSEDED);
+    };
+
+    active.set(documentId, entry);
+    notifyChange();
+
+    entry.done = (async () => {
+      let ownership = null;
+      let finalReason = "shutdown";
+      try {
+        ownership = await acquireOwnership({
+          home: homeDir,
+          documentId,
+          signal: controller.signal,
+          onTakeover,
+        });
+        if (!ownership) {
+          finalReason = "ownership-unavailable";
+          entry.state = "stopped";
+          entry.reason = finalReason;
+          await writeStatusFile("stopped", finalReason);
+          return { reason: finalReason };
+        }
+        entry.ownership = ownership;
+
+        const latest = await loadStoredConfig(documentId);
+        if (!latest) {
+          finalReason = "not-armed";
+          entry.state = "stopped";
+          entry.reason = finalReason;
+          await writeStatusFile("stopped", finalReason);
+          return { reason: finalReason };
+        }
+
+        const result = await runListener(latest.config, {
+          poll: pollFn,
+          sleep: wait,
+          say,
+          now,
+          once: false,
+          signal: controller.signal,
+          initialCursor,
+          initialSeen,
+          initialLastEventAt,
+          ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
+          ...(idlePollIntervalMs !== undefined ? { idlePollIntervalMs } : {}),
+          ...(idleAfterMs !== undefined ? { idleAfterMs } : {}),
+          ...(retryBaseMs !== undefined ? { retryBaseMs } : {}),
+          ...(maxRetryMs !== undefined ? { maxRetryMs } : {}),
+          reportStatus: async (state, reason, metadata) => {
+            entry.state = state;
+            entry.reason = reason ?? null;
+            if (metadata?.lastSuccessfulPollAt) {
+              entry.lastSuccessfulPollAt = metadata.lastSuccessfulPollAt;
+            }
+            if (metadata?.lastEventAt) {
+              entry.lastEventAt = metadata.lastEventAt;
+            }
+            await writeStatusFile(state, reason, metadata);
+            notifyChange();
+          },
+          retireKey: () =>
+            retireKeyFile({ rename, readFile, rm, link }, latest.keyFile, latest.config, process.pid),
+        });
+        await flushBatch();
+        finalReason =
+          controller.signal.aborted && controller.signal.reason === "chat-unavailable"
+            ? "chat-unavailable"
+            : result?.reason || "shutdown";
+        if (finalReason === "chat-unavailable") {
+          entry.state = "stopped";
+          entry.reason = "chat-unavailable";
+          await writeStatusFile("stopped", "chat-unavailable");
+        }
+        return { reason: finalReason };
+      } catch {
+        finalReason =
+          controller.signal.aborted && controller.signal.reason === "chat-unavailable"
+            ? "chat-unavailable"
+            : "poll-failed";
+        entry.state = "stopped";
+        entry.reason = finalReason;
+        await writeStatusFile("stopped", finalReason);
+        return { reason: finalReason };
+      } finally {
+        if (entry.flushTimer) {
+          clearTimeout(entry.flushTimer);
+          entry.flushTimer = null;
+        }
+        if (entry.replyingTimer) {
+          clearTimeout(entry.replyingTimer);
+          entry.replyingTimer = null;
+        }
+        entry.replying = false;
+        if (ownership) {
+          await ownership.release().catch(() => {});
+        }
+        if (active.get(documentId) === entry) {
+          active.delete(documentId);
+        }
+        if (!entry.manualStop && isAttentionStopReason(finalReason)) {
+          recentStopped.set(documentId, {
+            ...entry,
+            state: "stopped",
+            reason: finalReason,
+            replying: false,
+          });
+        }
+        notifyChange();
+      }
+    })();
+
+    return { ok: true, already: false, canvas: publicSummary(entry) };
+  }
+
+  async function start(documentId, opts = {}) {
+    if (!isDocumentId(documentId)) {
+      return { ok: false, error: "Invalid documentId" };
+    }
+    const pending = starting.get(documentId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
+    const run = startInternal(documentId, opts);
+    starting.set(documentId, run);
+    try {
+      return await run;
+    } finally {
+      if (starting.get(documentId) === run) {
+        starting.delete(documentId);
+      }
+    }
+  }
+
+  async function stop(documentId) {
+    if (!isDocumentId(documentId)) return false;
+    return stopEntry(documentId);
+  }
+
+  async function stopAll() {
+    const ids = [...new Set([...active.keys(), ...recentStopped.keys()])];
+    await Promise.all(ids.map((id) => stopEntry(id)));
+    return ids.length;
+  }
+
+  /**
+   * Claims newly requested desktop listener bindings written AFTER this
+   * sidecar booted. Ignores bindings from earlier Antigravity launches so
+   * closing and reopening Antigravity never resumes old listeners unasked.
+   */
+  async function syncRequestedBindings() {
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = (async () => {
+      const bindings = await listListenerBindings({ homeDir });
+      const started = [];
+      for (const binding of bindings) {
+        if (!binding.requested || !binding.conversationId) continue;
+        const reqMs = Date.parse(binding.requestedAt || binding.armedAt);
+        if (!Number.isFinite(reqMs) || reqMs < bootMs - STARTUP_JITTER_MS) {
+          // Stale request from an earlier Antigravity launch — leave idle and clear request flag.
+          await clearListenerBindingRequest(binding.documentId, { homeDir, now }).catch(() => {});
+          continue;
+        }
+        const loaded = await loadStoredConfig(binding.documentId);
+        if (!loaded) continue;
+        await clearListenerBindingRequest(binding.documentId, { homeDir, now }).catch(() => {});
+        const res = await start(binding.documentId, {
+          conversationId: binding.conversationId,
+          title: binding.title || loaded.config.title,
+          cwd: binding.cwd || loaded.config.cwd,
+          commonRepoId: binding.commonRepoId,
+        });
+        if (res.ok) started.push(binding.documentId);
+      }
+      return started;
+    })();
+    try {
+      return await syncInFlight;
+    } finally {
+      syncInFlight = null;
+    }
+  }
+
+  async function readExternalCliMonitor(documentId) {
+    try {
+      const parsed = JSON.parse(await readFile(join(statusDir, `${documentId}.json`), "utf8"));
+      if (
+        !parsed ||
+        parsed.documentId !== documentId ||
+        parsed.transport !== "poll-v1" ||
+        parsed.state === "stopped" ||
+        !isProcessAlive(parsed.pid)
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async function getSnapshot({ commonRepoId = null, currentConversationId = null } = {}) {
+    const activeList = [];
+    const shownIds = new Set();
+
+    for (const entry of active.values()) {
+      shownIds.add(entry.documentId);
+      activeList.push(publicSummary(entry, { commonRepoId, currentConversationId }));
+    }
+    for (const entry of recentStopped.values()) {
+      if (shownIds.has(entry.documentId)) continue;
+      shownIds.add(entry.documentId);
+      activeList.push(publicSummary(entry, { commonRepoId, currentConversationId }));
+    }
+
+    const inactiveForRepo = [];
+    let keyFiles = [];
+    try {
+      keyFiles = await readdir(keyDir);
+    } catch {
+      keyFiles = [];
+    }
+
+    for (const name of keyFiles.sort()) {
+      if (!name.endsWith(".json")) continue;
+      const docId = name.slice(0, -".json".length);
+      if (!isDocumentId(docId) || shownIds.has(docId)) continue;
+      const loaded = await loadStoredConfig(docId);
+      if (!loaded) continue;
+      const { config } = loaded;
+      const binding = await readListenerBinding(docId, { homeDir }).catch(() => null);
+      const repoId = binding?.commonRepoId || (await resolveRepoIdForCwd(binding?.cwd || config.cwd));
+      const inCurrentRepo = Boolean(commonRepoId && repoId && repoId === commonRepoId);
+
+      // Surface any live external CLI monitor (`listen.mjs --once`) too.
+      const ext = await readExternalCliMonitor(docId);
+      if (ext) {
+        shownIds.add(docId);
+        activeList.push({
+          documentId: docId,
+          title: sanitizeText(config.title || binding?.title || "", 180) || docId,
+          boardUrl: planBoardUrl(docId),
+          state: ext.state || "connected",
+          reason: ext.reason ?? null,
+          unread: 0,
+          replying: false,
+          armedAt: config.createdAt || binding?.armedAt || null,
+          lastSuccessfulPollAt: ext.lastSuccessfulPollAt ?? null,
+          lastEventAt: ext.lastEventAt ?? null,
+          conversationId: null,
+          matchesCurrentChat: false,
+          inCurrentRepo,
+          externalCli: true,
+        });
+        continue;
+      }
+
+      if (inCurrentRepo) {
+        inactiveForRepo.push({
+          documentId: docId,
+          title: sanitizeText(config.title || binding?.title || "", 180) || docId,
+          boardUrl: planBoardUrl(docId),
+          armedAt: binding?.armedAt || config.createdAt || null,
+          keyId: config.keyId || null,
+          hasStoredKey: true,
+        });
+      }
+    }
+
+    activeList.sort((a, b) => {
+      if (a.inCurrentRepo !== b.inCurrentRepo) return a.inCurrentRepo ? -1 : 1;
+      return Date.parse(b.armedAt || 0) - Date.parse(a.armedAt || 0);
+    });
+    inactiveForRepo.sort(
+      (a, b) => Date.parse(b.armedAt || 0) - Date.parse(a.armedAt || 0)
+    );
+
+    const otherActiveCount = activeList.filter(
+      (item) => item.state !== "stopped" && !item.inCurrentRepo
+    ).length;
+
+    return {
+      active: activeList,
+      inactiveForRepo,
+      otherActiveCount,
+    };
+  }
+
+  return {
+    start,
+    stop,
+    stopAll,
+    syncRequestedBindings,
+    getSnapshot,
+    activeCount: () => active.size,
+  };
+}

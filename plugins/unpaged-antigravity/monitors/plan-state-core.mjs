@@ -351,12 +351,14 @@ export function normalizeListenerBinding(raw) {
 }
 
 /**
- * Extracts `documentId` from a `keys.mjs store <documentId>` command string.
- * Returns null for any other command.
+ * Extracts `documentId` from a `keys.mjs store <documentId>` or
+ * `keys.mjs arm-desktop <documentId>` command string. Returns null otherwise.
  */
 export function extractKeysStoreDocumentId(commandLine) {
   if (typeof commandLine !== "string" || !commandLine) return null;
-  const match = commandLine.match(/\bkeys\.mjs["']?\s+store\s+["']?([A-Za-z0-9_-]{8,128})["']?(?:\s|$)/);
+  const match = commandLine.match(
+    /\bkeys\.mjs["']?\s+(?:store|arm-desktop)\s+["']?([A-Za-z0-9_-]{8,128})["']?(?:\s|$)/
+  );
   if (!match) return null;
   return isDocumentId(match[1]) ? match[1] : null;
 }
