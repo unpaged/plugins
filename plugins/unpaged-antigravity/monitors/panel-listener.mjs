@@ -244,6 +244,7 @@ export function createPanelListenerManager({
   deliveryRetryBaseMs = DEFAULT_DELIVERY_RETRY_BASE_MS,
   deliveryRetryMaxMs = DEFAULT_DELIVERY_RETRY_MAX_MS,
   maxDeliveryFailures = DEFAULT_MAX_DELIVERY_FAILURES,
+  stopTeardownTimeoutMs = STOP_TEARDOWN_TIMEOUT_MS,
   onStateChange = null,
 } = {}) {
   const bootMs = Number.isFinite(startedAtMs) ? startedAtMs : now();
@@ -345,7 +346,7 @@ export function createPanelListenerManager({
     }
     await Promise.race([
       entry.done.catch(() => {}),
-      wait(STOP_TEARDOWN_TIMEOUT_MS),
+      wait(stopTeardownTimeoutMs),
     ]);
     if (active.get(documentId) === entry) {
       active.delete(documentId);
@@ -417,22 +418,6 @@ export function createPanelListenerManager({
     ).catch(() => {});
 
     const statusFile = join(statusDir, `${documentId}.json`);
-    let initialCursor = undefined;
-    let initialSeen = undefined;
-    let initialLastEventAt = undefined;
-    try {
-      const prev = JSON.parse(await readFile(statusFile, "utf8"));
-      if (prev && prev.documentId === documentId && prev.configHash === configHash) {
-        if (validCursor(prev.cursor ?? null)) initialCursor = prev.cursor ?? null;
-        if (Array.isArray(prev.seen)) initialSeen = prev.seen;
-        if (typeof prev.lastEventAt === "string" && Number.isFinite(Date.parse(prev.lastEventAt))) {
-          initialLastEventAt = Date.parse(prev.lastEventAt);
-        }
-      }
-    } catch {
-      // Fresh monitor state.
-    }
-
     const controller = new AbortController();
     const entry = {
       documentId,
@@ -448,7 +433,7 @@ export function createPanelListenerManager({
       replying: false,
       armedAt: armedAtIso,
       lastSuccessfulPollAt: null,
-      lastEventAt: initialLastEventAt ? new Date(initialLastEventAt).toISOString() : null,
+      lastEventAt: null,
       pendingEvents: [],
       inFlightEvents: [],
       flushTimer: null,
@@ -456,17 +441,18 @@ export function createPanelListenerManager({
       replyingTimer: null,
       consecutiveDeliveryFailures: 0,
       manualStop: false,
+      supersededByServer: false,
       ownership: null,
       done: null,
     };
 
     let lastStatusMetadata = {
       lastSuccessfulPollAt: null,
-      cursor: initialCursor ?? null,
-      seen: Array.isArray(initialSeen) ? [...initialSeen] : [],
-      lastEventAt: entry.lastEventAt,
+      cursor: null,
+      seen: [],
+      lastEventAt: null,
     };
-    let lastCleanCursor = initialCursor ?? null;
+    let lastCleanCursor = null;
 
     const persistedStatusMetadata = (incoming = null) => {
       if (incoming && typeof incoming === "object") {
@@ -493,14 +479,14 @@ export function createPanelListenerManager({
     };
 
     const writeStatusFile = async (state, reason, metadata = null) => {
-      if (!entry.ownership) return;
+      if (!entry.ownership || entry.supersededByServer) return;
       try {
         const persisted = persistedStatusMetadata(metadata);
         await writeAtomicJson(statusFile, {
           ...monitorStatus(state, reason, scriptPath, documentId, process.pid),
           transport: "panel-v1",
           ownerId: entry.ownership.ownerId ?? null,
-          configHash,
+          configHash: entry.configHash,
           conversationId: entry.conversationId,
           unread: entry.unread,
           replying: entry.replying,
@@ -591,11 +577,12 @@ export function createPanelListenerManager({
               scheduleReplyingClear();
             }
           }
+          // Safe while entry.ownership holds the 3-of-5 quorum (including during LOCAL_SUPERSEDED
+          // drain before ownership is released in finally), so the replacement reads our delivered state.
           const safeToPersist =
-            entry.state === "connected" ||
-            (entry.state === "stopped" &&
-              entry.reason !== "http-409" &&
-              entry.reason !== LOCAL_SUPERSEDED);
+            !entry.supersededByServer &&
+            (entry.state === "connected" ||
+              (entry.state === "stopped" && entry.reason !== "http-409"));
           if (safeToPersist && (entry.pendingEvents.length === 0 || controller.signal.aborted)) {
             await writeStatusFile(entry.state, entry.reason);
           }
@@ -686,6 +673,33 @@ export function createPanelListenerManager({
           await writeStatusFile("stopped", finalReason);
           return { reason: finalReason };
         }
+        entry.configHash = configHashFor(latest.config);
+
+        // Read prior cursor/seen AFTER acquiring ownership so any previous owner has finished
+        // draining in-flight deliveries and writing its final status file.
+        let initialCursor = undefined;
+        let initialSeen = undefined;
+        let initialLastEventAt = undefined;
+        try {
+          const prev = JSON.parse(await readFile(statusFile, "utf8"));
+          if (prev && prev.documentId === documentId && prev.configHash === entry.configHash) {
+            if (validCursor(prev.cursor ?? null)) initialCursor = prev.cursor ?? null;
+            if (Array.isArray(prev.seen)) initialSeen = prev.seen;
+            if (typeof prev.lastEventAt === "string" && Number.isFinite(Date.parse(prev.lastEventAt))) {
+              initialLastEventAt = Date.parse(prev.lastEventAt);
+              entry.lastEventAt = new Date(initialLastEventAt).toISOString();
+            }
+          }
+        } catch {
+          // Fresh monitor state.
+        }
+        lastStatusMetadata = {
+          lastSuccessfulPollAt: null,
+          cursor: initialCursor ?? null,
+          seen: Array.isArray(initialSeen) ? [...initialSeen] : [],
+          lastEventAt: entry.lastEventAt,
+        };
+        lastCleanCursor = initialCursor ?? null;
 
         const result = await runListener(latest.config, {
           poll: pollFn,
@@ -717,6 +731,9 @@ export function createPanelListenerManager({
           retireKey: () =>
             retireKeyFile({ rename, readFile, rm, link }, latest.keyFile, latest.config, process.pid),
         });
+        if (result?.reason === "http-409") {
+          entry.supersededByServer = true;
+        }
         await flushBatch();
         finalReason =
           controller.signal.aborted && controller.signal.reason === "chat-unavailable"

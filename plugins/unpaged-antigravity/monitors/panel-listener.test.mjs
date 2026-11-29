@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
 import { KEY_DIR_RELATIVE, PANEL_PROTOCOL_PREAMBLE, STATUS_DIR_RELATIVE } from "./listen-core.mjs";
+import { runMonitor } from "./listen.mjs";
 import { acquireMonitorOwnership } from "./ownership.mjs";
 import {
   createPanelListenerManager,
@@ -758,6 +759,155 @@ test("panel-listener preserves pre-event cursor when a slow send overlaps a poll
       );
     } finally {
       await manager.stopAll();
+    }
+  });
+});
+
+test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeoutMs and across listen.mjs takeover during a slow send", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    await seedStoredKey(home, DOC_1, { title: "Handoff Plan" });
+
+    // Case 1: Re-Listen for another chat while chat A's send exceeds stopTeardownTimeoutMs.
+    const deliveredReListen = [];
+    const pollForReListen = async (_cfg, { cursor }) => {
+      if (cursor === null) {
+        return {
+          events: [
+            {
+              type: "agent-inbox-event",
+              id: "e-handoff-1",
+              reason: "mention",
+              documentId: DOC_1,
+              threadId: "t-h1",
+              resolved: false,
+              authorName: "Ilie",
+              authorRole: "owner",
+              textPreview: "@agent handoff one",
+            },
+          ],
+          nextCursor: "c-h1",
+        };
+      }
+      return { events: [], nextCursor: "c-h1" };
+    };
+
+    const manager1 = createPanelListenerManager({
+      homeDir: home,
+      agentApi: {
+        async sendMessage(conversationId, message) {
+          if (conversationId === "conv-handoff-a") {
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          deliveredReListen.push({ conversationId, message });
+          return { success: true };
+        },
+      },
+      poll: pollForReListen,
+      pollIntervalMs: 50,
+      batchFlushDelayMs: 10,
+      stopTeardownTimeoutMs: 50,
+    });
+
+    try {
+      await manager1.start(DOC_1, { conversationId: "conv-handoff-a" });
+      await new Promise((r) => setTimeout(r, 40));
+      // Replace chat A with chat B while chat A's 200 ms send is still in flight (> 50 ms stopTeardownTimeoutMs).
+      await manager1.start(DOC_1, { conversationId: "conv-handoff-b" });
+      assert.equal(
+        await waitFor(() =>
+          deliveredReListen.some((d) => d.conversationId === "conv-handoff-a" && d.message.includes("e-handoff-1"))
+        ),
+        true
+      );
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(
+        deliveredReListen.filter((d) => d.message.includes("e-handoff-1")).length,
+        1,
+        "e-handoff-1 must be delivered exactly once across slow re-Listen"
+      );
+    } finally {
+      await manager1.stopAll();
+    }
+
+    // Case 2: listen.mjs runMonitor (once: true) takes over while panel has a slow successful send in flight.
+    await seedStoredKey(home, DOC_2, { key: KEY_2, keyId: "key-2", title: "Takeover Plan" });
+    const panelDelivered = [];
+    const cliLines = [];
+    const pollForTakeover = async (_cfg, { cursor }) => {
+      if (cursor === null) {
+        return {
+          events: [
+            {
+              type: "agent-inbox-event",
+              id: "e-takeover-1",
+              reason: "mention",
+              documentId: DOC_2,
+              threadId: "t-tk1",
+              resolved: false,
+              authorName: "Ilie",
+              authorRole: "owner",
+              textPreview: "@agent takeover one",
+            },
+          ],
+          nextCursor: "c-tk1",
+        };
+      }
+      return { events: [], nextCursor: "c-tk1" };
+    };
+
+    const manager2 = createPanelListenerManager({
+      homeDir: home,
+      agentApi: {
+        async sendMessage(conversationId, message) {
+          await new Promise((r) => setTimeout(r, 220));
+          panelDelivered.push({ conversationId, message });
+          return { success: true };
+        },
+      },
+      poll: pollForTakeover,
+      pollIntervalMs: 50,
+      batchFlushDelayMs: 10,
+    });
+
+    const cliController = new AbortController();
+    let cliPollCount = 0;
+    try {
+      await manager2.start(DOC_2, { conversationId: "conv-tk-panel" });
+      await new Promise((r) => setTimeout(r, 50));
+
+      const monitorPromise = runMonitor(DOC_2, {
+        home,
+        once: true,
+        signal: cliController.signal,
+        pollIntervalMs: 50,
+        poll: async (cfg, opts) => {
+          cliPollCount += 1;
+          const res = await pollForTakeover(cfg, opts);
+          if (cliPollCount >= 2) {
+            cliController.abort("done-checking");
+          }
+          return res;
+        },
+        say: async (line) => {
+          cliLines.push(line);
+        },
+      });
+
+      await monitorPromise;
+      assert.equal(
+        panelDelivered.filter((d) => d.message.includes("e-takeover-1")).length,
+        1,
+        "panel should complete delivering e-takeover-1 once"
+      );
+      assert.equal(
+        cliLines.some((line) => line.includes("e-takeover-1")),
+        false,
+        "listen.mjs takeover must not replay e-takeover-1 already delivered by panel"
+      );
+    } finally {
+      cliController.abort("cleanup");
+      await manager2.stopAll();
     }
   });
 });
