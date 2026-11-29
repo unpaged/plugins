@@ -44,4 +44,4 @@ When this session creates a GitHub pull request (`gh pr create` without `--dry-r
 ## 4. Architecture canvases and the side panel
 
 - `@agent` comments on an architecture canvas follow the same Unpaged-only and `viewer` guard in §2 above. Never modify the root `**Checked:**` / `**Behind since:**` date note or `compared at` commit note outside the `architecture` skill's Compare and Update workflows.
-- When completing an `architecture` create, compare, or update turn in the desktop app, include `[Unpaged Architecture](sidecar://unpaged/architecture/)` in your reply so the user can open or check the status panel in one click (omit if already open or dismissed).
+- When completing an `architecture`, `visual-plan`, `as-built`, or `listen` turn in the desktop app, you may include `[Unpaged](sidecar://unpaged/architecture/)` in your reply so the user can open or check the unified Unpaged side panel in one click (omit if already open or dismissed).

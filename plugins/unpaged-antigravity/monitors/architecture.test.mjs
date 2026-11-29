@@ -225,7 +225,7 @@ test("formatAttentionMarkdown stays silent for healthy states and escapes untrus
   );
   assert.ok(banner.includes(`(https://unpaged.io/document/${DOC_1}/edit)`));
   assert.ok(!banner.includes("(https://evil.example)"));
-  assert.ok(banner.includes("[Unpaged Architecture](sidecar://unpaged/architecture/)"));
+  assert.ok(banner.includes("[Unpaged](sidecar://unpaged/architecture/)"));
 });
 
 test("architecture.mjs handles worktree .git files, atomic mode-0600 verdicts, run lifecycle, and mismatches", async () => {
@@ -378,7 +378,7 @@ test("session-start.mjs stays silent when current/unknown/none and emits zero-to
     assert.ok(md.includes("behind-repo"));
     assert.ok(md.includes("7 days behind (since 18 Nov)"));
     assert.ok(!md.includes("ok-repo"));
-    assert.ok(md.includes("[Unpaged Architecture](sidecar://unpaged/architecture/)"));
+    assert.ok(md.includes("[Unpaged](sidecar://unpaged/architecture/)"));
 
     // Real hook invocation fails open cleanly on malformed stdin.
     const badHook = spawnSync(process.execPath, [HOOK_PATH], {

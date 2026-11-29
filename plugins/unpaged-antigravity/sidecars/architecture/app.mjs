@@ -1,9 +1,11 @@
-// HTTP server for the Unpaged Architecture auxiliary side-pane panel.
+// HTTP server for the unified Unpaged auxiliary side-pane panel.
 // Binds strictly to 127.0.0.1, requires X-Sidecar-Token (or ?token=) on all
-// POST requests (fails closed when no token is configured), serves panel assets plus Antigravity's
-// /preload.js bridge, implements /_sidecar/* via execFile (never shell: true),
-// and delegates repo status/run bookkeeping to monitors/architecture.mjs.
-// Never writes external network requests and never handles Unpaged OAuth tokens.
+// POST requests (fails closed when no token is configured), serves panel assets
+// plus Antigravity's /preload.js bridge, implements /_sidecar/* via execFile
+// (never shell: true), delegates architecture status/runs to monitors/architecture.mjs,
+// reads persistent visual-plan state from monitors/plan-state.mjs, and hosts
+// continuous receive-only @agent canvas polling via monitors/panel-listener.mjs.
+// Holds zero Unpaged OAuth tokens.
 
 import { execFile } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
@@ -38,11 +40,21 @@ import {
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
 import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
+import { isDocumentId } from "../../monitors/listen-core.mjs";
 import {
   createPanelListenerManager,
+  listenRevokePrompt,
   removeSidecarRuntime,
   writeSidecarRuntime,
 } from "../../monitors/panel-listener.mjs";
+import {
+  isConversationId,
+  planActionPrompt,
+} from "../../monitors/plan-state-core.mjs";
+import {
+  readRepoPlanStatus,
+  resolveGitRepoContext,
+} from "../../monitors/plan-state.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = "127.0.0.1";
@@ -486,12 +498,164 @@ export function createArchitectureSidecarServer({
           return;
         }
         case "/api/status": {
+          await listeners.syncRequestedBindings().catch(() => {});
+          const currentConversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           for (const root of roots) knownWorkspaceRoots.add(root);
           const repos = await Promise.all(
-            roots.map((repoRoot) => readRepositoryStatus(repoRoot, { homeDir, now }))
+            roots.map(async (repoRoot) => {
+              const [arch, plan] = await Promise.all([
+                readRepositoryStatus(repoRoot, { homeDir, now }),
+                readRepoPlanStatus(repoRoot, { homeDir, now }),
+              ]);
+              const listening = await listeners.getSnapshot({
+                commonRepoId: plan?.commonRepoId ?? null,
+                currentConversationId,
+              });
+              return {
+                ...arch,
+                plan,
+                listening,
+              };
+            })
           );
-          sendJson(res, 200, { repos, now: now() });
+          const listening =
+            repos.length > 0
+              ? repos[0].listening
+              : await listeners.getSnapshot({ commonRepoId: null, currentConversationId });
+          sendJson(res, 200, { repos, listening, now: now() });
+          return;
+        }
+        case "/api/plan/action": {
+          const action = typeof body.action === "string" ? body.action.trim() : "";
+          if (!["create", "as-built", "sync"].includes(action)) {
+            sendJson(res, 400, { error: `Invalid plan action: ${String(body.action || "")}` });
+            return;
+          }
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
+          if (!authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const planStatus = await readRepoPlanStatus(authorizedRoot, { homeDir, now });
+          const docId =
+            isDocumentId(body.documentId)
+              ? body.documentId
+              : planStatus?.current?.documentId ?? null;
+          if (action === "sync" && !docId) {
+            sendJson(res, 400, { error: "No visual plan found to sync." });
+            return;
+          }
+          const prompt = planActionPrompt(action, {
+            repoName: basename(authorizedRoot),
+            repoRoot: authorizedRoot,
+            branch: planStatus?.branch ?? null,
+            documentId: docId,
+          });
+          sendJson(res, 200, { ok: true, prompt });
+          return;
+        }
+        case "/api/listen/start": {
+          const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+          if (!isDocumentId(documentId)) {
+            sendJson(res, 400, { error: "Invalid documentId" });
+            return;
+          }
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          if (!conversationId) {
+            sendJson(res, 400, { error: "Open a chat in Antigravity before starting listening." });
+            return;
+          }
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          const result = await listeners.start(documentId, {
+            conversationId,
+            cwd: authorizedRoot,
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            title: typeof body.title === "string" ? body.title : "",
+          });
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ...result, listening });
+          return;
+        }
+        case "/api/listen/stop": {
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          if (body.all === true) {
+            await listeners.stopAll();
+          } else {
+            const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+            if (!isDocumentId(documentId)) {
+              sendJson(res, 400, { error: "Invalid documentId" });
+              return;
+            }
+            await listeners.stop(documentId);
+          }
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ok: true, listening });
+          return;
+        }
+        case "/api/listen/revoke": {
+          const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+          if (!isDocumentId(documentId)) {
+            sendJson(res, 400, { error: "Invalid documentId" });
+            return;
+          }
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          await listeners.stop(documentId);
+          const prompt = listenRevokePrompt(documentId, {
+            title: typeof body.title === "string" ? body.title : "",
+          });
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ok: true, prompt, listening });
           return;
         }
         case "/api/auto-update": {

@@ -470,5 +470,5 @@ export function formatAttentionMarkdown(statuses, nowMs = Date.now()) {
     const titlePart = url ? `[${title}](${url})` : title;
     return `**Unpaged Architecture** (${titlePart}): ${headline}${suffix}.`;
   });
-  return `${parts.join(" ")} [Unpaged Architecture](${SIDECAR_PILL_URL})`;
+  return `${parts.join(" ")} [Unpaged](${SIDECAR_PILL_URL})`;
 }
