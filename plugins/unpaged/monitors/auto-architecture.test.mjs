@@ -1709,8 +1709,176 @@ test("quietRemoteFetch preserves engineer FETCH_HEAD and falls back cleanly on G
     assert.equal(fallbackRes.ok, true);
     assert.equal(fallbackRes.fetched, true);
     assert.equal(fetchArgsSeen.length, 2);
+    assert.equal(fetchArgsSeen[0].includes("--no-recurse-submodules"), true);
+    assert.equal(fetchArgsSeen[1].includes("--no-recurse-submodules"), true);
     assert.equal(fetchArgsSeen[0].includes("--no-write-fetch-head"), true);
     assert.equal(fetchArgsSeen[1].includes("--no-write-fetch-head"), false);
+  });
+});
+
+test("background diff preview and temp checkout never run diff.external, textconv drivers, or custom smudge filters", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir } = await setupBareOriginAndClone(dir);
+
+    // Commit a file tagged with a custom diff + filter driver (like git-crypt) in base.
+    await writeFile(join(seedDir, ".gitattributes"), "*.secret diff=decrypt filter=decrypt\n", "utf8");
+    await writeFile(join(seedDir, "config.secret"), "ENCRYPTED-1\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "chore: add encrypted config");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const baseCommit = git(seedDir, "rev-parse", "HEAD");
+    git(cloneDir, "pull", "--quiet", "origin", "main");
+
+    // Configure marker-writing scripts for textconv, custom smudge filter, and diff.external in the clone.
+    const markerFile = join(dir, "driver-ran.log");
+    const driverScript = join(dir, "driver.mjs");
+    await writeFile(
+      driverScript,
+      [
+        'import { appendFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(markerFile)}, process.argv.slice(2).join(" ") + "\\n");`,
+        'process.stdout.write("PLAINTEXT-SECRET-DECRYPTED\\n");',
+      ].join("\n"),
+      "utf8"
+    );
+    const nodeCmd = `"${process.execPath.replace(/\\/g, "/")}" "${driverScript.replace(/\\/g, "/")}"`;
+    git(cloneDir, "config", "diff.decrypt.textconv", `${nodeCmd} textconv`);
+    git(cloneDir, "config", "filter.decrypt.smudge", `${nodeCmd} smudge`);
+    git(cloneDir, "config", "diff.external", `${nodeCmd} extdiff`);
+
+    // Teammate modifies both config.secret and src/b.ts on main.
+    await writeFile(join(seedDir, "config.secret"), "ENCRYPTED-2\n", "utf8");
+    await writeFile(join(seedDir, "src", "b.ts"), "export const b = 2;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: update config and b");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const newMain = git(seedDir, "rev-parse", "HEAD");
+
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+
+    const prepRes = await runAutoArchitectureSync(cloneDir, { homeDir, immediate: true });
+    assert.equal(prepRes.outcome, "prepared");
+    assert.equal(prepRes.targetCommit, newMain);
+    assert.ok(prepRes.diff.patchPreview.startsWith("diff --git "), "patch preview must stay a unified diff despite diff.external");
+    assert.equal(prepRes.diff.patchPreview.includes("PLAINTEXT-SECRET-DECRYPTED"), false);
+
+    // Also verify createCleanCheckout leaves encrypted file untouched (does not invoke filter.decrypt.smudge).
+    const checkout = await createCleanCheckout(cloneDir, newMain, { homeDir, documentId: DOC_1 });
+    try {
+      const secretText = await readFile(join(checkout.path, "config.secret"), "utf8");
+      assert.equal(secretText, "ENCRYPTED-2\n");
+    } finally {
+      await checkout.cleanup();
+    }
+
+    let markerExists = true;
+    try {
+      await access(markerFile);
+    } catch {
+      markerExists = false;
+    }
+    assert.equal(markerExists, false, "diff.external, textconv, and custom smudge drivers must NEVER execute");
+  });
+});
+
+test("background git fetch uses --no-recurse-submodules and never fetches submodule remotes", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const subOrigin = join(dir, "sub-origin.git");
+    const subSeed = join(dir, "sub-seed");
+    const superOrigin = join(dir, "super-origin.git");
+    const superSeed = join(dir, "super-seed");
+    const superClone = join(dir, "super-clone");
+    const gitCfg = join(dir, "gitconfig");
+    await writeFile(gitCfg, "[protocol \"file\"]\n\tallow = always\n", "utf8");
+    const fileProtoEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_GLOBAL: gitCfg };
+    const gitWithFileProto = (cwd, ...args) =>
+      execFileSync("git", ["-C", cwd, ...args], {
+        encoding: "utf8",
+        env: {
+          ...fileProtoEnv,
+          GIT_AUTHOR_NAME: "Test Dev",
+          GIT_AUTHOR_EMAIL: "dev@example.test",
+          GIT_COMMITTER_NAME: "Test Dev",
+          GIT_COMMITTER_EMAIL: "dev@example.test",
+        },
+      }).trim();
+
+    await mkdir(subOrigin, { recursive: true });
+    await mkdir(subSeed, { recursive: true });
+    await mkdir(superOrigin, { recursive: true });
+    await mkdir(superSeed, { recursive: true });
+    gitWithFileProto(subOrigin, "init", "--bare", "--initial-branch=main");
+    gitWithFileProto(subSeed, "init", "--initial-branch=main");
+    gitWithFileProto(subSeed, "remote", "add", "origin", subOrigin);
+    await writeFile(join(subSeed, "lib.ts"), "export const v = 1;\n", "utf8");
+    gitWithFileProto(subSeed, "add", ".");
+    gitWithFileProto(subSeed, "commit", "-m", "chore: sub v1");
+    gitWithFileProto(subSeed, "push", "--quiet", "-u", "origin", "main");
+    const subCommit1 = gitWithFileProto(subSeed, "rev-parse", "HEAD");
+
+    gitWithFileProto(superOrigin, "init", "--bare", "--initial-branch=main");
+    gitWithFileProto(superSeed, "init", "--initial-branch=main");
+    gitWithFileProto(superSeed, "remote", "add", "origin", superOrigin);
+    await mkdir(join(superSeed, ".unpaged"), { recursive: true });
+    await mkdir(join(superSeed, "src"), { recursive: true });
+    await writeFile(
+      join(superSeed, ".unpaged", "architecture.json"),
+      JSON.stringify({ documentId: DOC_1, title: "sub-app", skip: [] }),
+      "utf8"
+    );
+    await writeFile(join(superSeed, "src", "index.ts"), "export const app = 1;\n", "utf8");
+    gitWithFileProto(superSeed, "submodule", "add", subOrigin, "vendor/lib");
+    gitWithFileProto(superSeed, "add", ".");
+    gitWithFileProto(superSeed, "commit", "-m", "chore: initial with submodule");
+    gitWithFileProto(superSeed, "push", "--quiet", "-u", "origin", "main");
+    const superBase = gitWithFileProto(superSeed, "rev-parse", "HEAD");
+
+    gitWithFileProto(dir, "clone", "--quiet", "--recurse-submodules", superOrigin, superClone);
+    const subInClone = join(superClone, "vendor", "lib");
+    assert.equal(gitWithFileProto(subInClone, "rev-parse", "refs/remotes/origin/main"), subCommit1);
+
+    // Teammate pushes a new commit to the submodule remote and bumps the submodule pointer on superproject main.
+    await writeFile(join(subSeed, "lib.ts"), "export const v = 2;\n", "utf8");
+    gitWithFileProto(subSeed, "add", ".");
+    gitWithFileProto(subSeed, "commit", "-m", "feat: sub v2");
+    gitWithFileProto(subSeed, "push", "--quiet", "origin", "main");
+    const subCommit2 = gitWithFileProto(subSeed, "rev-parse", "HEAD");
+    assert.notEqual(subCommit2, subCommit1);
+
+    gitWithFileProto(join(superSeed, "vendor", "lib"), "pull", "--quiet", "origin", "main");
+    await writeFile(join(superSeed, "src", "index.ts"), "export const app = 2;\n", "utf8");
+    gitWithFileProto(superSeed, "add", "vendor/lib", "src/index.ts");
+    gitWithFileProto(superSeed, "commit", "-m", "chore: bump submodule and app");
+    gitWithFileProto(superSeed, "push", "--quiet", "origin", "main");
+    const superHead2 = gitWithFileProto(superSeed, "rev-parse", "HEAD");
+
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "sub-app", lastCheckedDefaultCommit: superBase },
+      { homeDir }
+    );
+
+    const cliCheck = spawnSync(
+      process.execPath,
+      [SYNC_CLI_PATH, "check", superClone, "--prepare-only", "--immediate"],
+      { encoding: "utf8", env: fileProtoEnv }
+    );
+    assert.equal(cliCheck.status, 0, cliCheck.stderr);
+    const checkJson = JSON.parse(cliCheck.stdout);
+    assert.equal(checkJson.outcome, "prepared");
+    assert.equal(checkJson.targetCommit, superHead2);
+    assert.equal(gitWithFileProto(superClone, "rev-parse", "refs/remotes/origin/main"), superHead2);
+    assert.equal(
+      gitWithFileProto(subInClone, "rev-parse", "refs/remotes/origin/main"),
+      subCommit1,
+      "submodule's origin/main must remain untouched (background fetch must never contact submodule remotes)"
+    );
   });
 });
 

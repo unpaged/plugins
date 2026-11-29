@@ -322,12 +322,13 @@ export async function quietRemoteFetch(
 
   if (!skipRemote && info?.hasOrigin && info.branchName) {
     const refspec = `+refs/heads/${info.branchName}:refs/remotes/origin/${info.branchName}`;
-    // Use --no-write-fetch-head (Git 2.29+) so background checks never overwrite
-    // the engineer's .git/FETCH_HEAD (e.g. between `git fetch origin pull/N/head`
-    // and `git checkout FETCH_HEAD`). Fall back once on Git < 2.29 (exit 129).
+    // Use --no-recurse-submodules so background checks contact only `origin`
+    // (never submodule remotes) and --no-write-fetch-head (Git 2.29+) so they
+    // never overwrite the engineer's .git/FETCH_HEAD. Fall back once without
+    // --no-write-fetch-head on Git < 2.29 (exit 129).
     let fetchRes = await gitRunner(
       repoRoot,
-      ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", refspec],
+      ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", refspec],
       { timeoutMs }
     );
     if (
@@ -336,7 +337,7 @@ export async function quietRemoteFetch(
     ) {
       fetchRes = await gitRunner(
         repoRoot,
-        ["fetch", "--quiet", "--no-tags", "origin", refspec],
+        ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", refspec],
         { timeoutMs }
       );
     }
@@ -580,8 +581,30 @@ export async function computeDeterministicDiff(
 
   const [logRes, numstatRes, statRes] = await Promise.all([
     gitRunner(repoRoot, ["log", "--no-merges", "--format=%h\t%s", "-n", "100", range]),
-    gitRunner(repoRoot, ["diff", "--no-renames", "--numstat", "-z", range, "--", ...pathspecs]),
-    gitRunner(repoRoot, ["diff", "--no-renames", "--stat=120", range, "--", ...pathspecs]),
+    gitRunner(repoRoot, [
+      "diff",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--submodule=short",
+      "--numstat",
+      "-z",
+      range,
+      "--",
+      ...pathspecs,
+    ]),
+    gitRunner(repoRoot, [
+      "diff",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--submodule=short",
+      "--stat=120",
+      range,
+      "--",
+      ...pathspecs,
+    ]),
   ]);
 
   const commits = logRes.ok
@@ -631,6 +654,9 @@ export async function computeDeterministicDiff(
       "diff",
       "--unified=2",
       "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--submodule=short",
       range,
       "--",
       ...pathspecs,
@@ -741,14 +767,36 @@ async function removeOwnedWorktreeAdminEntry(
   return removedAny;
 }
 
+async function listConfiguredFilterDrivers(repoRoot, { gitRunner = runGit } = {}) {
+  const drivers = new Set(["lfs"]);
+  const cfgRes = await gitRunner(repoRoot, [
+    "config",
+    "--name-only",
+    "--get-regexp",
+    "^filter\\..+\\.(smudge|process)$",
+  ]).catch(() => ({ ok: false, stdout: "" }));
+  if (cfgRes?.ok && typeof cfgRes.stdout === "string") {
+    for (const rawLine of cfgRes.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const match = line.match(/^filter\.(.+)\.(?:smudge|process)$/i);
+      const name = match?.[1];
+      if (name && /^[A-Za-z0-9._-]+$/.test(name)) {
+        drivers.add(name);
+      }
+    }
+  }
+  return [...drivers];
+}
+
 /**
  * Prepares a clean snapshot at `targetCommit`. Always creates a detached
  * temporary worktree inside ~/.unpaged/architecture/worktrees/ (mode 0700,
- * outside the repository) with hooks and LFS/submodule filters disabled, so
- * gitignored files such as `.env` and concurrent edits in the user's live
- * checkout are never exposed to the background worker. Returns a cleanup
- * function guaranteed to remove only this temporary worktree's files and
- * git admin entry without pruning any of the engineer's own linked worktrees.
+ * outside the repository) with hooks and checkout/submodule filters disabled,
+ * so gitignored files such as `.env`, decrypted filter outputs, multi-GB LFS
+ * blobs, and concurrent edits in the user's live checkout are never exposed
+ * to the background worker. Returns a cleanup function guaranteed to remove
+ * only this temporary worktree's files and git admin entry without pruning any
+ * of the engineer's own linked worktrees.
  */
 export async function createCleanCheckout(
   repoRoot,
@@ -791,15 +839,23 @@ export async function createCleanCheckout(
     { pid }
   );
 
+  const filterDrivers = await listConfiguredFilterDrivers(repoRoot, { gitRunner });
+  const filterDisableArgs = [];
+  for (const driver of filterDrivers) {
+    filterDisableArgs.push(
+      "-c",
+      `filter.${driver}.smudge=`,
+      "-c",
+      `filter.${driver}.process=`,
+      "-c",
+      `filter.${driver}.required=false`
+    );
+  }
+
   const addRes = await gitRunner(repoRoot, [
     "-c",
     `core.hooksPath=${emptyHooksDir}`,
-    "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.process=",
-    "-c",
-    "filter.lfs.required=false",
+    ...filterDisableArgs,
     "-c",
     "submodule.recurse=false",
     "worktree",
