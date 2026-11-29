@@ -75,6 +75,51 @@ const MAX_POINTER_BYTES = 256 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_FOLLOW_UPS = 3;
 
+export const MIN_NODE_MAJOR = 22;
+
+export function parseNodeMajorVersion(version = process.versions.node) {
+  const match = String(version || "").trim().match(/^v?(\d+)/);
+  return match ? Number(match[1]) : 0;
+}
+
+export function checkNodeRuntimeSupport({
+  nodeVersion = process.versions.node,
+  hasAbortSignalAny = typeof AbortSignal?.any === "function",
+} = {}) {
+  const major = parseNodeMajorVersion(nodeVersion);
+  if (major >= MIN_NODE_MAJOR && hasAbortSignalAny) {
+    return { ok: true, major, nodeVersion: String(nodeVersion || "") };
+  }
+  const cleanVersion = String(nodeVersion || "unknown").replace(/^v/, "");
+  return {
+    ok: false,
+    major,
+    nodeVersion: cleanVersion,
+    message: `Auto-update needs Node.js ${MIN_NODE_MAJOR} or newer on PATH (found v${cleanVersion}).`,
+  };
+}
+
+function combineAbortSignals(externalSignal, controller) {
+  if (!externalSignal) {
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  if (typeof AbortSignal?.any === "function") {
+    return { signal: AbortSignal.any([externalSignal, controller.signal]), cleanup: () => {} };
+  }
+  if (externalSignal.aborted) {
+    if (!controller.signal.aborted) controller.abort(externalSignal.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) controller.abort(externalSignal.reason);
+  };
+  externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => externalSignal.removeEventListener("abort", onExternalAbort),
+  };
+}
+
 export async function findGitRoot(startDir) {
   if (typeof startDir !== "string" || !startDir.trim()) return null;
   let folder = resolve(startDir);
@@ -408,8 +453,8 @@ export async function runAutoArchitectureSync(
   const lockToken = lockAttempt.lock.token;
   let heartbeatTimer = null;
   let optOutTimer = null;
-  const runAbortController = new AbortController();
-  const workerSignal = signal ? AbortSignal.any([signal, runAbortController.signal]) : runAbortController.signal;
+  let runAbortController = null;
+  let cleanupCombinedSignal = () => {};
   let stoppedByOptOut = false;
   let result;
 
@@ -418,7 +463,7 @@ export async function runAutoArchitectureSync(
     const latest = await readSharedState(documentId, { homeDir }).catch(() => null);
     if (latest && latest.autoUpdate === false) {
       stoppedByOptOut = true;
-      if (!runAbortController.signal.aborted) {
+      if (runAbortController && !runAbortController.signal.aborted) {
         runAbortController.abort(new Error("Auto-update turned off"));
       }
       return false;
@@ -449,6 +494,11 @@ export async function runAutoArchitectureSync(
   }
 
   try {
+    runAbortController = new AbortController();
+    const combinedSignal = combineAbortSignals(signal, runAbortController);
+    const workerSignal = combinedSignal.signal;
+    cleanupCombinedSignal = combinedSignal.cleanup;
+
     heartbeatTimer = setInterval(() => {
       void (async () => {
         if (!(await checkStillOptedIn())) return;
@@ -890,6 +940,7 @@ export async function runAutoArchitectureSync(
   } finally {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (optOutTimer) clearInterval(optOutTimer);
+    cleanupCombinedSignal();
     await releaseCanvasLock(documentId, lockToken, { homeDir }).catch(() => {});
   }
 
@@ -1008,6 +1059,13 @@ export function buildDetachedCheckSpawnOptions(target, { env = process.env } = {
 
 async function runCli() {
   const [verb, ...rest] = process.argv.slice(2);
+  if (verb === "enable" || verb === "check" || verb === "check-detached") {
+    const runtime = checkNodeRuntimeSupport();
+    if (!runtime.ok) {
+      process.stderr.write(`${runtime.message}\n`);
+      return 1;
+    }
+  }
   const { positionals, flags } = parseCliFlags(rest);
   const target = resolve(positionals[0] || process.cwd());
 

@@ -1389,6 +1389,7 @@ async function triggerQuietBackgroundCheck(
   startBlinking($)
   let spawnedOk = false
   let exitCode: number | null = null
+  let spawnStderr = ''
   try {
     const ran =
       immediate && retryActionable
@@ -1433,6 +1434,7 @@ async function triggerQuietBackgroundCheck(
               )
               .catch(() => null)
     exitCode = ran?.exitCode ?? null
+    spawnStderr = text(ran?.stderr).replace(/[\r\n]+/g, ' ').trim()
     spawnedOk = exitCode === 0
   } finally {
     backgroundChecking = false
@@ -1441,7 +1443,7 @@ async function triggerQuietBackgroundCheck(
         const message =
           exitCode === 127
             ? 'Auto-update needs Node.js 22 or newer on PATH.'
-            : 'Could not launch the background Auto-update check.'
+            : spawnStderr || 'Could not launch the background Auto-update check.'
         currentAuto = { ...currentAuto, running: false, attentionMessage: message }
         stopBlinking()
         stopAutoWatch()

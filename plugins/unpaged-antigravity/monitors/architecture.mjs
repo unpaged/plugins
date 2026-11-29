@@ -481,7 +481,14 @@ async function runCli() {
         process.stderr.write(`architecture.mjs report: ${result.error}\n`);
         return 1;
       }
-      say(`reported ${result.verdict.state} ${result.verdict.documentId}`);
+      if (enableAuto) {
+        const autoSuffix = result.autoEnabled
+          ? " · auto on"
+          : " · auto off (Auto-update needs a full clone; blobless sparse clones are not supported)";
+        say(`reported ${result.verdict.state} ${result.verdict.documentId}${autoSuffix}`);
+      } else {
+        say(`reported ${result.verdict.state} ${result.verdict.documentId}`);
+      }
       return 0;
     }
     case "report-document": {

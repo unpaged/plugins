@@ -782,6 +782,7 @@ test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transi
       encoding: "utf8",
     });
     assert.equal(createReport.status, 0, createReport.stderr);
+    assert.equal(createReport.stdout.trim(), `reported current ${DOC_1} · auto on`);
     const sharedAfterCreate = await readSharedState(DOC_1, { homeDir });
     assert.equal(sharedAfterCreate?.autoUpdate, true);
     assert.equal(sharedAfterCreate?.consentedBy, "create");
@@ -903,6 +904,66 @@ test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transi
     assert.equal(okSpawn, true);
     assert.equal(capturedSpawnOpts?.detached, true);
     assert.equal(capturedSpawnOpts?.windowsHide, true);
+  });
+});
+
+test("report --enable-auto keeps Auto-update off and prints auto off notice in a blobless sparse clone", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    const sparseRepo = join(dir, "blobless-sparse");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedDir, { recursive: true });
+
+    const runGit = (cwd, ...args) => {
+      const res = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+      }
+      return res.stdout.trim();
+    };
+
+    runGit(originDir, "init", "--bare", "--initial-branch=main");
+    runGit(dir, "--git-dir", originDir, "config", "uploadpack.allowFilter", "true");
+    runGit(seedDir, "init", "--initial-branch=main");
+    runGit(seedDir, "remote", "add", "origin", originDir);
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "services", "api"), { recursive: true });
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "mono" }), "utf8");
+    await writeFile(join(seedDir, "services", "api", "index.ts"), "export const api = 1;\n", "utf8");
+    runGit(seedDir, "add", ".");
+    runGit(seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "chore: init");
+    runGit(seedDir, "push", "--quiet", "-u", "origin", "main");
+    const headShort = runGit(seedDir, "rev-parse", "--short", "HEAD");
+
+    const fileUrl = `file://${originDir.replace(/\\/g, "/")}`;
+    runGit(dir, "clone", "--quiet", "--filter=blob:none", "--sparse", fileUrl, sparseRepo);
+    runGit(sparseRepo, "sparse-checkout", "set", "services/api", ".unpaged");
+
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const reportRes = spawnSync(process.execPath, [CLI_PATH, "report", "--enable-auto", sparseRepo], {
+      env,
+      input: JSON.stringify({ documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: headShort }),
+      encoding: "utf8",
+    });
+    assert.equal(reportRes.status, 0, reportRes.stderr);
+    assert.equal(
+      reportRes.stdout.trim(),
+      `reported current ${DOC_1} · auto off (Auto-update needs a full clone; blobless sparse clones are not supported)`
+    );
+    const shared = await readSharedState(DOC_1, { homeDir });
+    assert.equal(shared?.autoUpdate, false);
   });
 });
 

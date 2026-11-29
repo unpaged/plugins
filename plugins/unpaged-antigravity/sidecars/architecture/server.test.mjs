@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { POINTER_RELATIVE } from "../../monitors/architecture-core.mjs";
 import { canonicalPath, saveVerdictForRepo } from "../../monitors/architecture.mjs";
+import { readSharedState } from "../../monitors/auto-architecture-store.mjs";
 import {
   createArchitectureSidecarServer,
   createDefaultAgentApi,
@@ -463,6 +465,82 @@ test("/api/auto-update and /api/retry-auto enforce token/workspace bounds, persi
       assert.equal(retryRes.status, 200);
       assert.equal(triggered.length, 2);
       assert.equal(triggered[1].opts.retryActionable, true);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+test("sidecar /api/auto-update refuses enabling Auto-update in a blobless sparse clone with HTTP 400", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    const sparseRepo = join(dir, "blobless-sparse");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedDir, { recursive: true });
+
+    const runGit = (cwd, ...args) => {
+      const res = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+      }
+      return res.stdout.trim();
+    };
+
+    runGit(originDir, "init", "--bare", "--initial-branch=main");
+    runGit(dir, "--git-dir", originDir, "config", "uploadpack.allowFilter", "true");
+    runGit(seedDir, "init", "--initial-branch=main");
+    runGit(seedDir, "remote", "add", "origin", originDir);
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "services", "api"), { recursive: true });
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "mono" }), "utf8");
+    await writeFile(join(seedDir, "services", "api", "index.ts"), "export const api = 1;\n", "utf8");
+    runGit(seedDir, "add", ".");
+    runGit(seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "chore: init");
+    runGit(seedDir, "push", "--quiet", "-u", "origin", "main");
+
+    const fileUrl = `file://${originDir.replace(/\\/g, "/")}`;
+    runGit(dir, "clone", "--quiet", "--filter=blob:none", "--sparse", fileUrl, sparseRepo);
+    runGit(sparseRepo, "sparse-checkout", "set", "services/api", ".unpaged");
+
+    const triggered = [];
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "secret-token",
+      preloadJs: "// preload\n",
+      homeDir,
+      enableScheduler: false,
+      triggerAutoSync: async (repoRoot, opts) => {
+        triggered.push({ repoRoot, opts });
+      },
+    });
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const workspaceUris = [pathToFileURL(sparseRepo).href];
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" };
+    try {
+      const res = await fetch(`${base}/api/auto-update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: sparseRepo, enabled: true, workspaceUris }),
+      });
+      assert.equal(res.status, 400);
+      const data = await res.json();
+      assert.match(String(data.error || ""), /Auto-update needs a full clone/i);
+      assert.equal(triggered.length, 0);
+      const shared = await readSharedState(DOC_1, { homeDir });
+      assert.equal(shared?.autoUpdate ?? false, false);
     } finally {
       await app.close();
     }

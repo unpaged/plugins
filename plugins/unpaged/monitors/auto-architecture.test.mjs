@@ -47,7 +47,12 @@ import {
   resolveDefaultBranch,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
-import { buildDetachedCheckSpawnOptions, runAutoArchitectureSync } from "./auto-architecture-sync.mjs";
+import {
+  buildDetachedCheckSpawnOptions,
+  checkNodeRuntimeSupport,
+  parseNodeMajorVersion,
+  runAutoArchitectureSync,
+} from "./auto-architecture-sync.mjs";
 
 const DOC_1 = "21655eba-fa32-4a7d-8249-4ee28c8f1157";
 const CORE_PATH = fileURLToPath(new URL("./auto-architecture-core.mjs", import.meta.url));
@@ -2272,6 +2277,105 @@ test("createCleanCheckout creates a full temp worktree from a sparse-checkout cl
       cloneHasBillingAfter = false;
     }
     assert.equal(cloneHasBillingAfter, false, "user's sparse checkout must remain untouched");
+  });
+});
+
+test("Node < 22 or missing AbortSignal.any refuses CLI enable/check without leaking a lock, while disable and programmatic fallback stay safe", async () => {
+  assert.equal(parseNodeMajorVersion("22.14.0"), 22);
+  assert.equal(parseNodeMajorVersion("v18.19.1"), 18);
+  assert.equal(checkNodeRuntimeSupport({ nodeVersion: "22.0.0", hasAbortSignalAny: true }).ok, true);
+  assert.equal(checkNodeRuntimeSupport({ nodeVersion: "18.19.1", hasAbortSignalAny: false }).ok, false);
+  assert.match(
+    checkNodeRuntimeSupport({ nodeVersion: "18.19.1", hasAbortSignalAny: false }).message,
+    /Node\.js 22 or newer/i
+  );
+
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    await writeFile(join(seedDir, "src", "feature.ts"), "export const feature = 1;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add feature");
+    git(seedDir, "push", "--quiet", "origin", "main");
+
+    // Preload script simulating Node 18 (where AbortSignal.any does not exist).
+    const preloadPath = join(dir, "fake-node18.cjs");
+    await writeFile(
+      preloadPath,
+      [
+        'Object.defineProperty(process.versions, "node", { value: "18.19.1", configurable: true });',
+        'Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });',
+      ].join("\n"),
+      "utf8"
+    );
+    const oldNodeEnv = {
+      ...process.env,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      NODE_OPTIONS: `--require ${preloadPath}`,
+    };
+
+    // 1. CLI `enable` refuses cleanly and keeps autoUpdate off.
+    const enableRes = spawnSync(process.execPath, [SYNC_CLI_PATH, "enable", cloneDir, "--by", "consent"], {
+      encoding: "utf8",
+      env: oldNodeEnv,
+    });
+    assert.equal(enableRes.status, 1);
+    assert.match(enableRes.stderr, /Auto-update needs Node\.js 22 or newer on PATH \(found v18\.19\.1\)/);
+    assert.equal((await readSharedState(DOC_1, { homeDir }))?.autoUpdate ?? false, false);
+
+    // 2. Even if autoUpdate was already enabled in shared state (e.g. synced or after a Node downgrade),
+    //    `check-detached` and `check` fail fast without creating or leaking any canvas lock file.
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+    const detachedRes = spawnSync(process.execPath, [SYNC_CLI_PATH, "check-detached", cloneDir, "--immediate"], {
+      encoding: "utf8",
+      env: oldNodeEnv,
+    });
+    assert.equal(detachedRes.status, 1);
+    assert.match(detachedRes.stderr, /Auto-update needs Node\.js 22 or newer on PATH/);
+
+    const checkRes = spawnSync(process.execPath, [SYNC_CLI_PATH, "check", cloneDir, "--immediate", "--prepare-only"], {
+      encoding: "utf8",
+      env: oldNodeEnv,
+    });
+    assert.equal(checkRes.status, 1);
+    assert.match(checkRes.stderr, /Auto-update needs Node\.js 22 or newer on PATH/);
+    assert.equal((await readCanvasLock(DOC_1, { homeDir })).locked, false, "failed Node check must never leave a canvas lock");
+
+    // 3. `disable` still succeeds on older Node so the user can turn Auto-update off cleanly.
+    const disableRes = spawnSync(process.execPath, [SYNC_CLI_PATH, "disable", cloneDir], {
+      encoding: "utf8",
+      env: oldNodeEnv,
+    });
+    assert.equal(disableRes.status, 0, disableRes.stderr);
+    assert.equal((await readSharedState(DOC_1, { homeDir }))?.autoUpdate, false);
+
+    // 4. Programmatic runAutoArchitectureSync with external AbortSignal still works cleanly
+    //    and releases its lock even if AbortSignal.any is unavailable.
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });
+    try {
+      const controller = new AbortController();
+      const prep = await runAutoArchitectureSync(cloneDir, {
+        homeDir,
+        immediate: true,
+        signal: controller.signal,
+      });
+      assert.equal(prep.ok, true);
+      assert.equal(prep.outcome, "prepared");
+      assert.equal((await readCanvasLock(DOC_1, { homeDir })).locked, false, "canvas lock must be released");
+    } finally {
+      Object.defineProperty(AbortSignal, "any", { value: originalAny, configurable: true, writable: true });
+    }
   });
 });
 
