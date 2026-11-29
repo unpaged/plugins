@@ -430,7 +430,7 @@ export function actionPrompt(action, { repoName = "", repoRoot = "", documentId 
     return `The user clicked Compare in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`compare\` mode now: run a clean-slate check in a separate helper, mark the canvas without rewriting cards, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
   }
   if (action === "update") {
-    return `The user clicked Update in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`update\` mode now: re-check the whole canvas in a separate helper, rewrite outdated cards and redraw changed flows with open comments, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
+    return `The user clicked Update in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`update\` mode now: re-check the whole canvas in a separate helper, rewrite outdated cards, redraw changed flows, and add missing pieces with open comments, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
   }
   if (action === "create") {
     const existing = isDocumentId(documentId)

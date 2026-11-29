@@ -2,6 +2,18 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
 
+## [1.23.1] - 2026-11-29
+
+### Changed
+
+- **Manual `/unpaged:architecture update` now adds missing cards, table rows, and nested canvases (`plugins/unpaged`):** Aligns manual `update` with background **Auto-update** so missing pieces identified by the whole-canvas helper (`MISSING`) are verified directly in code and drawn in place (table rows, cards, notes, connectors, or nested canvases within the 9-link-box cap, preserving human layout and notes, pinning an open `Added` comment, reusing open update threads on the same element instead of stacking duplicate pins, and checking visuals with `node_picture`). Completing the additions resets the root date note to `**Checked:** <today>` and turns the status line green; the canvas stays `behind` only if an item cannot be placed.
+
+## [unpaged-antigravity 0.9.1] - 2026-11-29
+
+### Changed
+
+- **Manual `architecture update` adds missing pieces (`plugins/unpaged-antigravity`):** Aligns the Antigravity `architecture` skill (`SKILL.md`, `references/compare-and-update.md`) and side-panel **Update canvas** prompt (`monitors/architecture-core.mjs`) with `1.23.1` and background **Auto-update**, drawing missing cards, table rows, and nested canvases with open `Added` comments, checking visuals with `node_picture`, and resetting the canvas and side panel to current (`**Checked:** <today>`) once placed.
+
 ## [1.23.0] - 2026-11-29
 
 ### Added

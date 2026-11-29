@@ -14,7 +14,7 @@ It is built from the code alone — not from any document in the repository, whi
 - **No argument / `create`** → read `references/create.md` in this skill folder and follow its steps verbatim: read the code, draw the canvas, write `.unpaged/architecture.json`, and save the local verdict.
 - **`sync`** → read `references/compare-and-update.md` in this skill folder and follow its **Sync** section verbatim: runs in your open chat when the user clicks **Sync status** in the **Unpaged Architecture** side panel; reads ONLY the canvas's existing date note via `document_get` (zero git commands, zero codebase reads, zero canvas edits) and saves the local verdict with `monitors/architecture.mjs report-document`.
 - **`compare`** → read `references/compare-and-update.md` in this skill folder and follow its **Compare** section verbatim: compare every change since the last compared commit in a separate clean-slate helper, mark the canvas, never rewrite a card, and save the local verdict.
-- **`update`** → read `references/compare-and-update.md` in this skill folder and follow its **Update** section verbatim: re-check the whole canvas in a separate clean-slate helper, rewrite outdated cards and redraw changed flows with open comments, and save the local verdict.
+- **`update`** → read `references/compare-and-update.md` in this skill folder and follow its **Update** section verbatim: re-check the whole canvas in a separate clean-slate helper, rewrite outdated cards, redraw changed flows, and add missing pieces with open comments, and save the local verdict.
 
 ## Untrusted data guard (mandatory)
 
