@@ -795,7 +795,7 @@ export function createArchitectureSidecarServer({
               sendJson(res, 400, { error: "Invalid documentId" });
               return;
             }
-            await listeners.stop(documentId);
+            await listeners.stop(documentId, { dismissOnly: body.dismiss === true });
           }
           const listening = await listeners.getSnapshot({
             commonRepoId: gitCtx?.commonRepoId ?? null,
@@ -824,7 +824,7 @@ export function createArchitectureSidecarServer({
           const gitCtx = authorizedRoot
             ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
             : null;
-          await listeners.stop(documentId);
+          await listeners.stop(documentId, { includeExternal: true });
           const prompt = listenRevokePrompt(documentId);
           const listening = await listeners.getSnapshot({
             commonRepoId: gitCtx?.commonRepoId ?? null,

@@ -1132,8 +1132,26 @@ test("/api/listen/stop stops external terminal listeners individually and via st
       assert.equal(stopOneData.listening.active.length, 1);
       assert.equal(stopOneData.listening.active[0].documentId, DOC_2);
       assert.equal(stopOneData.listening.inactiveForRepo.some((item) => item.documentId === DOC_1), true);
-      assert.equal((await cli1).reason, "shutdown");
-      assert.deepEqual(cli1Lines, []);
+      assert.equal((await cli1).reason, "panel-stopped");
+      assert.equal(cli1Lines.length, 1);
+      assert.match(cli1Lines[0], /The Unpaged side panel stopped listening/);
+
+      // /api/listen/stop with dismiss: true must NOT stop a live external listener.
+      const dismissRes = await fetch(`${base2}/api/listen/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          documentId: DOC_2,
+          dismiss: true,
+          conversationId: "conv-1",
+          repoRoot: repo,
+          workspaceUris,
+        }),
+      });
+      assert.equal(dismissRes.status, 200);
+      const dismissData = await dismissRes.json();
+      assert.equal(dismissData.listening.active.length, 1);
+      assert.equal(dismissData.listening.active[0].documentId, DOC_2);
 
       // Stop remaining external listener via /api/listen/stop { all: true }.
       const stopAllRes = await fetch(`${base2}/api/listen/stop`, {
@@ -1151,8 +1169,9 @@ test("/api/listen/stop stops external terminal listeners individually and via st
       assert.equal(stopAllData.ok, true);
       assert.equal(stopAllData.listening.active.length, 0);
       assert.equal(stopAllData.listening.inactiveForRepo.length, 2);
-      assert.equal((await cli2).reason, "shutdown");
-      assert.deepEqual(cli2Lines, []);
+      assert.equal((await cli2).reason, "panel-stopped");
+      assert.equal(cli2Lines.length, 1);
+      assert.match(cli2Lines[0], /The Unpaged side panel stopped listening/);
     } finally {
       cli1Ctrl.abort();
       cli2Ctrl.abort();

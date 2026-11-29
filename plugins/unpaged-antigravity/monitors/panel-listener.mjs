@@ -838,13 +838,24 @@ export function createPanelListenerManager({
     }
   }
 
-  async function stop(documentId) {
+  async function stop(documentId, { includeExternal, dismissOnly = false } = {}) {
     if (!isDocumentId(documentId)) return false;
+    if (dismissOnly) {
+      const hadAttention = recentStopped.delete(documentId);
+      if (hadAttention) {
+        await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
+        notifyChange();
+      }
+      return hadAttention;
+    }
     const pending = starting.get(documentId);
     if (pending) {
       await pending.catch(() => {});
     }
-    return stopEntry(documentId, { includeExternal: true });
+    // Dismissing a stopped attention row must not stop a live terminal listener hidden behind it.
+    const stopExternal =
+      typeof includeExternal === "boolean" ? includeExternal : !recentStopped.has(documentId);
+    return stopEntry(documentId, { includeExternal: stopExternal });
   }
 
   async function listExternalDocumentIds() {

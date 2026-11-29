@@ -475,7 +475,7 @@ function buildListeningSection(repo, listening) {
         dismissBtn.type = "button";
         dismissBtn.disabled = pendingAction !== null || pendingAutoToggle;
         dismissBtn.addEventListener("click", () =>
-          handleListenStop(repo, item.documentId, false)
+          handleListenStop(repo, item.documentId, false, { dismiss: true })
         );
         actions.appendChild(dismissBtn);
       } else if (item.externalCli) {
@@ -906,28 +906,30 @@ async function handleListenStart(repo, documentId, title = "") {
   }
 }
 
-async function handleListenStop(repo, documentId, stopAll = false) {
+async function handleListenStop(repo, documentId, stopAll = false, { dismiss = false } = {}) {
   if (pendingAction) return;
   pendingAction = stopAll ? "listen:stop-all" : `stop:${documentId}`;
   lastError = null;
   renderPanel(true);
   try {
     const res = await sidecarFetch("/api/listen/stop", {
-      ...(stopAll ? { all: true } : { documentId }),
+      ...(stopAll ? { all: true } : { documentId, ...(dismiss ? { dismiss: true } : {}) }),
       conversationId: window.sidecar?.conversationId || "",
       repoRoot: repo?.repoRoot || "",
       workspaceUris,
     });
     if (res?.listening) {
       applyListeningUpdate(repo, res.listening);
-      const activeAfter = Array.isArray(res.listening.active) ? res.listening.active : [];
-      const stillRunning = stopAll
-        ? activeAfter.some((item) => item.state !== "stopped")
-        : activeAfter.some((item) => item.documentId === documentId && item.state !== "stopped");
-      if (stillRunning) {
-        lastError = stopAll
-          ? "One or more listeners could not be stopped — try again or stop them from their terminal."
-          : "Could not stop this listener — try again or stop it from its terminal.";
+      if (!dismiss) {
+        const activeAfter = Array.isArray(res.listening.active) ? res.listening.active : [];
+        const stillRunning = stopAll
+          ? activeAfter.some((item) => item.state !== "stopped")
+          : activeAfter.some((item) => item.documentId === documentId && item.state !== "stopped");
+        if (stillRunning) {
+          lastError = stopAll
+            ? "One or more listeners could not be stopped — try again or stop them from their terminal."
+            : "Could not stop this listener — try again or stop it from its terminal.";
+        }
       }
     }
     scheduleNextPoll();
