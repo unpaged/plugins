@@ -402,6 +402,7 @@ test("actionPrompt strips control characters, quotes, and backticks from repoNam
 
   const fallbackPrompt = actionPrompt("update", { repoName: '"\n\t`', documentId: DOC_1 });
   assert.ok(fallbackPrompt.includes("for this repository."));
+  assert.match(fallbackPrompt, /add missing pieces/);
 
   const longRoot = `/tmp/${"nested-dir/".repeat(12)}demo`;
   assert.equal(sanitizeRepoPath(`${longRoot}\n\`bad`), `${longRoot}bad`);
