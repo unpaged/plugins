@@ -2,6 +2,15 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
 
+## [unpaged-antigravity 0.9.3] - 2026-11-29
+
+### Fixed
+
+- **Share manual architecture run state across sessions and worktrees and check live chat liveness (`plugins/unpaged-antigravity`):**
+  - Keys in-flight manual `Update`, `Compare`, and `Sync status` runs by canvas `documentId` (`doc-<documentId>.json`, falling back to checkout path only before a pointer exists) and records the starting `conversationId`, so other open sessions and git worktrees pointing at the same canvas immediately show the pulsing busy state with disabled buttons and note that the run is in another chat.
+  - Serializes `/api/start-run` per canvas key and returns HTTP `409` if a run is already active, guards `/api/clear-run` rollbacks by `conversationId`, and checks live parent and child subagent `runState` via Antigravity's `ConversationService` (`GetConversation` + `ListConversations`) with startup and handoff grace windows so long updates stay active past 15 minutes while cancelled or stopped chats unlock automatically within seconds (keeping the 15-minute fallback only when `ConversationService` is unavailable).
+  - Clears stale `lastOutcome` and `lastSummary` error text when saving a manual verdict and suppresses error summaries under a green `current` status.
+
 ## [1.23.2] - 2026-11-29
 
 ### Fixed

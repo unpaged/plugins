@@ -12,13 +12,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RUN_ACTIONS } from "../../monitors/architecture-core.mjs";
+import {
+  RUN_ACTIONS,
+  RUN_IDLE_SETTLE_MS,
+  RUN_START_GRACE_MS,
+  validConversationId,
+} from "../../monitors/architecture-core.mjs";
 import {
   canonicalPath,
   clearRunState,
   findRepositoryRoot,
   readRepositoryStatus,
   recordRunStart,
+  runKeyForCanvas,
+  runKeyForRepo,
 } from "../../monitors/architecture.mjs";
 import { PERIODIC_CHECK_MS } from "../../monitors/auto-architecture-core.mjs";
 import {
@@ -297,6 +304,140 @@ function applyCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token");
 }
 
+function normalizeLsAddress(lsAddress) {
+  const raw = String(lsAddress || "").trim();
+  if (!raw) return "";
+  return /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : `http://${raw.replace(/\/+$/, "")}`;
+}
+
+export function createConversationLivenessChecker({
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "",
+  csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || "",
+  fetchFn = fetch,
+  now = () => Date.now(),
+  cacheMs = 4000,
+  timeoutMs = 8000,
+} = {}) {
+  const baseUrl = normalizeLsAddress(lsAddress);
+  const cleanCsrf = typeof csrfToken === "string" ? csrfToken.trim() : "";
+  if (!baseUrl || !cleanCsrf || typeof fetchFn !== "function") {
+    return null;
+  }
+
+  const cache = new Map();
+  const inflight = new Map();
+
+  async function callConversationMethod(method, body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(`${baseUrl}/product.v1.ConversationService/${method}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": cleanCsrf,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return { ok: false, status: res.status, data: null };
+      }
+      const data = await res.json().catch(() => null);
+      return { ok: true, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, data: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function setCache(key, value) {
+    if (cache.size > 64) cache.clear();
+    cache.set(key, { value, at: now() });
+    return value;
+  }
+
+  async function probe(runRecord, convId, cacheKey) {
+    const nowMs = now();
+    const got = await callConversationMethod("GetConversation", { conversationId: convId });
+    if (got.status === 404) {
+      return setCache(cacheKey, "ended");
+    }
+    if (!got.ok || !got.data || typeof got.data !== "object") {
+      return null;
+    }
+
+    const conv = got.data.conversation || got.data;
+    const runState = conv?.state?.runState || "";
+    if (runState === "RUN_STATE_RUNNING" || runState === "RUN_STATE_CANCELLING") {
+      return setCache(cacheKey, "running");
+    }
+    if (runState !== "RUN_STATE_IDLE") {
+      return null;
+    }
+
+    const startedMs = Date.parse(runRecord?.startedAt || "");
+    if (Number.isFinite(startedMs) && nowMs - startedMs < RUN_START_GRACE_MS) {
+      return setCache(cacheKey, "running");
+    }
+
+    const parentUpdateMs = Date.parse(conv?.state?.updateTime || "");
+    if (Number.isFinite(parentUpdateMs) && nowMs - parentUpdateMs < RUN_IDLE_SETTLE_MS) {
+      return setCache(cacheKey, "running");
+    }
+
+    const listed = await callConversationMethod("ListConversations", {
+      parentConversationId: convId,
+      pageSize: 50,
+    });
+    if (!listed.ok || !listed.data || typeof listed.data !== "object") {
+      return null;
+    }
+    const children = Array.isArray(listed.data.conversations) ? listed.data.conversations : [];
+    for (const child of children) {
+      const childState = child?.state?.runState || "";
+      if (childState === "RUN_STATE_RUNNING" || childState === "RUN_STATE_CANCELLING") {
+        return setCache(cacheKey, "running");
+      }
+    }
+
+    const settleNowMs = now();
+    let latestUpdateMs = Date.parse(conv?.state?.updateTime || "");
+    for (const child of children) {
+      const childUpdateMs = Date.parse(child?.state?.updateTime || "");
+      if (Number.isFinite(childUpdateMs) && (!Number.isFinite(latestUpdateMs) || childUpdateMs > latestUpdateMs)) {
+        latestUpdateMs = childUpdateMs;
+      }
+    }
+    if (Number.isFinite(latestUpdateMs) && settleNowMs - latestUpdateMs < RUN_IDLE_SETTLE_MS) {
+      return setCache(cacheKey, "running");
+    }
+    return setCache(cacheKey, "ended");
+  }
+
+  return function checkRunLiveness(runRecord) {
+    const convId = validConversationId(runRecord?.conversationId);
+    if (!convId) return Promise.resolve(null);
+    const cacheKey = `${convId}:${runRecord?.startedAt || ""}`;
+    const cached = cache.get(cacheKey);
+    const nowMs = now();
+    if (cached && nowMs - cached.at < cacheMs) {
+      return Promise.resolve(cached.value);
+    }
+    const existing = inflight.get(cacheKey);
+    if (existing) return existing;
+    const p = probe(runRecord, convId, cacheKey).finally(() => {
+      if (inflight.get(cacheKey) === p) {
+        inflight.delete(cacheKey);
+      }
+    });
+    inflight.set(cacheKey, p);
+    return p;
+  };
+}
+
 export function createArchitectureSidecarServer({
   port = 0,
   token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || "",
@@ -309,13 +450,30 @@ export function createArchitectureSidecarServer({
   enableScheduler = true,
   schedulerIntervalMs = PERIODIC_CHECK_MS,
   triggerAutoSync = null,
+  checkRunLiveness = undefined,
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
   const panelJs = readFileSync(join(assetDir, "panel.js"), "utf8");
 
+  const resolvedLivenessChecker =
+    checkRunLiveness !== undefined ? checkRunLiveness : createConversationLivenessChecker({ now });
+
   const activeBackgroundRuns = new Set();
   const knownWorkspaceRoots = new Set();
+  const startRunQueues = new Map();
+
+  function runSerializedStart(lockKey, task) {
+    const prev = startRunQueues.get(lockKey) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    startRunQueues.set(lockKey, next);
+    next.finally(() => {
+      if (startRunQueues.get(lockKey) === next) {
+        startRunQueues.delete(lockKey);
+      }
+    });
+    return next;
+  }
 
   function launchBackgroundSync(repoRoot, { immediate = false, retryActionable = false } = {}) {
     const key = canonicalPath(repoRoot);
@@ -467,15 +625,24 @@ export function createArchitectureSidecarServer({
           return;
         }
         case "/api/status": {
+          const conversationId = validConversationId(body.conversationId);
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           for (const root of roots) knownWorkspaceRoots.add(root);
           const repos = await Promise.all(
-            roots.map((repoRoot) => readRepositoryStatus(repoRoot, { homeDir, now }))
+            roots.map((repoRoot) =>
+              readRepositoryStatus(repoRoot, {
+                homeDir,
+                now,
+                conversationId,
+                checkRunLiveness: resolvedLivenessChecker,
+              })
+            )
           );
           sendJson(res, 200, { repos, now: now() });
           return;
         }
         case "/api/auto-update": {
+          const conversationId = validConversationId(body.conversationId);
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
           if (!authorizedRoot) {
@@ -509,11 +676,17 @@ export function createArchitectureSidecarServer({
           if (enabled) {
             launchBackgroundSync(authorizedRoot, { immediate: true, retryActionable: true });
           }
-          const status = await readRepositoryStatus(authorizedRoot, { homeDir, now });
+          const status = await readRepositoryStatus(authorizedRoot, {
+            homeDir,
+            now,
+            conversationId,
+            checkRunLiveness: resolvedLivenessChecker,
+          });
           sendJson(res, 200, { ok: true, status });
           return;
         }
         case "/api/retry-auto": {
+          const conversationId = validConversationId(body.conversationId);
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
           if (!authorizedRoot) {
@@ -531,7 +704,12 @@ export function createArchitectureSidecarServer({
             { homeDir, now }
           );
           launchBackgroundSync(authorizedRoot, { immediate: true, retryActionable: true });
-          const status = await readRepositoryStatus(authorizedRoot, { homeDir, now });
+          const status = await readRepositoryStatus(authorizedRoot, {
+            homeDir,
+            now,
+            conversationId,
+            checkRunLiveness: resolvedLivenessChecker,
+          });
           sendJson(res, 200, { ok: true, status });
           return;
         }
@@ -541,14 +719,35 @@ export function createArchitectureSidecarServer({
             sendJson(res, 400, { error: `Invalid action: ${String(body.action || "")}` });
             return;
           }
+          const conversationId = validConversationId(body.conversationId);
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
           if (!authorizedRoot) {
             sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
             return;
           }
-          const started = await recordRunStart(authorizedRoot, action, { homeDir, now });
+          const pointer = await readRepoPointer(authorizedRoot);
+          const lockKey = pointer?.documentId
+            ? runKeyForCanvas(pointer.documentId)
+            : runKeyForRepo(authorizedRoot);
+          const started = await runSerializedStart(lockKey, () =>
+            recordRunStart(authorizedRoot, action, {
+              homeDir,
+              now,
+              conversationId,
+              rejectIfRunning: true,
+              checkRunLiveness: resolvedLivenessChecker,
+            })
+          );
           if (!started.ok) {
+            if (started.alreadyRunning) {
+              sendJson(res, 409, {
+                error: started.error,
+                alreadyRunning: true,
+                status: started.status,
+              });
+              return;
+            }
             sendJson(res, 400, { error: started.error });
             return;
           }
@@ -556,14 +755,20 @@ export function createArchitectureSidecarServer({
           return;
         }
         case "/api/clear-run": {
+          const conversationId = validConversationId(body.conversationId);
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
           if (!authorizedRoot) {
             sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
             return;
           }
-          await clearRunState(authorizedRoot, { homeDir });
-          const status = await readRepositoryStatus(authorizedRoot, { homeDir, now });
+          await clearRunState(authorizedRoot, { homeDir, conversationId });
+          const status = await readRepositoryStatus(authorizedRoot, {
+            homeDir,
+            now,
+            conversationId,
+            checkRunLiveness: resolvedLivenessChecker,
+          });
           sendJson(res, 200, { ok: true, status });
           return;
         }
