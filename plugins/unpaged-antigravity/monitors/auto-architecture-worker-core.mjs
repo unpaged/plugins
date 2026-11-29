@@ -101,9 +101,22 @@ export const OVERVIEW_SUMMARY_PREFIX = "Architecture auto-update";
 
 export const DESKTOP_MAX_PROMPT_CHARS = 18_000;
 export const DESKTOP_MAX_PATCH_PREVIEW_CHARS = 8_000;
+export const AUTO_LOCK_TOKEN_PREFIX = "[unpaged-auto-lock:";
+const AUTO_LOCK_TOKEN_RE = /^\[unpaged-auto-lock:(run-[0-9a-f]{32})\](?:\r?\n|$)/;
 const SAFE_MODEL_SHAPE = /^[A-Za-z0-9._:-]{1,80}$/;
-const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged", "claude_ai_Unpaged"]);
+export const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged", "claude_ai_Unpaged"]);
+const SINGLE_FILE_READ_TOOLS = new Set(["read_file", "view_file"]);
 const UNSAFE_COMMAND_CHARS = /["`$;\r\n]/;
+
+export function formatAutoLockPromptHeader(lockToken) {
+  return `${AUTO_LOCK_TOKEN_PREFIX}${lockToken}]\n`;
+}
+
+export function extractAutoLockToken(lastUserInput) {
+  if (typeof lastUserInput !== "string") return "";
+  const match = lastUserInput.trimStart().match(AUTO_LOCK_TOKEN_RE);
+  return match ? match[1] : "";
+}
 
 export function unpagedToolsForStage(stage) {
   return stage === "stage2" ? UNPAGED_STAGE2_TOOLS : UNPAGED_STAGE1_TOOLS;
@@ -309,8 +322,8 @@ function truncateBlockContent(content, maxChars, label) {
 }
 
 /**
- * Caps prompt size before passing as a CLI argument to `agentapi send-message`
- * so Windows (32 KiB) and Linux (128 KiB single-arg) limits can never be hit.
+ * Caps prompt size before sending to Antigravity Desktop `CreateConversation`
+ * so huge diffs never bloat the initial prompt.
  * Trims ONLY the interior of `<untrusted_*>` diff/file/commit blocks first so
  * closing tags, `STEPS`, and the `FINAL OUTPUT` JSON schema always survive intact.
  */
@@ -411,10 +424,18 @@ function hasUnsafeGlobPattern(pattern) {
 
 function extractMcpCall(toolName, toolArgs) {
   if (toolName === "call_mcp_tool" && toolArgs && typeof toolArgs === "object") {
+    let parsedArgs = toolArgs.Arguments;
+    if (typeof parsedArgs === "string") {
+      try {
+        parsedArgs = JSON.parse(parsedArgs);
+      } catch {
+        parsedArgs = {};
+      }
+    }
     return {
       server: String(toolArgs.ServerName || "").trim(),
       tool: String(toolArgs.ToolName || "").trim(),
-      args: toolArgs.Arguments && typeof toolArgs.Arguments === "object" ? toolArgs.Arguments : {},
+      args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {},
     };
   }
   const direct = typeof toolName === "string" ? toolName.match(/^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/) : null;
@@ -433,7 +454,14 @@ function extractMcpCall(toolName, toolArgs) {
  * and `claude -p`. Enforces strict read-only workspace confinement plus exact
  * stage-scoped Unpaged MCP calls bound to `lockedSession.documentId`.
  */
-export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, resolvedPath = null, cwd = null } = {}) {
+export function evaluateLockedToolCall({
+  lockedSession,
+  toolName,
+  toolArgs,
+  resolvedPath = null,
+  cwd = null,
+  extraReadRoots = [],
+} = {}) {
   if (!lockedSession || !isDocumentId(lockedSession.documentId) || !lockedSession.worktreePath) {
     return { decision: "deny", reason: "Invalid locked background session record." };
   }
@@ -454,13 +482,20 @@ export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, reso
     const hasResolved = typeof resolvedPath === "string" && resolvedPath.trim().length > 0;
     const effectiveRaw = rawPath || (optionalPathTool ? String(cwd || "") : "");
     const pathToCheck = hasResolved ? resolvedPath : effectiveRaw;
-    if (!effectiveRaw || !isPathInsideRoot(pathToCheck, lockedSession.worktreePath)) {
+    const insideWorktree = Boolean(effectiveRaw) && isPathInsideRoot(pathToCheck, lockedSession.worktreePath);
+    const insideExtraReadRoot =
+      !insideWorktree &&
+      Boolean(rawPath) &&
+      SINGLE_FILE_READ_TOOLS.has(cleanTool) &&
+      Array.isArray(extraReadRoots) &&
+      extraReadRoots.some((root) => typeof root === "string" && root.trim() && isPathInsideRoot(pathToCheck, root));
+    if (!insideWorktree && !insideExtraReadRoot) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only read files inside the clean default-branch checkout.",
       };
     }
-    return { decision: "auto_approve" };
+    return { decision: "allow" };
   }
 
   const mcp = extractMcpCall(cleanTool, toolArgs);
@@ -483,7 +518,7 @@ export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, reso
         reason: "Locked background architecture run may only access the repository's configured architecture canvas.",
       };
     }
-    return { decision: "auto_approve" };
+    return { decision: "allow" };
   }
 
   return {
@@ -856,6 +891,41 @@ function tryParseJson(text) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Extracts the last non-empty assistant/model response text from an Antigravity
+ * transcript JSONL file (`transcript_full.jsonl` or `transcript.jsonl`),
+ * supporting both Antigravity 2.0 `PLANNER_RESPONSE` entries and legacy
+ * `role: "assistant" | "model"` entries while ignoring `GENERIC` tool outputs.
+ */
+export function extractLastAssistantTextFromTranscript(rawJsonl) {
+  if (typeof rawJsonl !== "string" || !rawJsonl.trim()) return "";
+  const lines = rawJsonl.split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const entry = JSON.parse(lines[i]);
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const type = String(entry.type || "").toUpperCase();
+      const role = String(entry.role || entry.type || "").toLowerCase();
+      const isAssistant = type === "PLANNER_RESPONSE" || role === "assistant" || role === "model";
+      if (!isAssistant) continue;
+      const content =
+        typeof entry.content === "string"
+          ? entry.content
+          : Array.isArray(entry.content)
+            ? entry.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
+            : typeof entry.response === "string"
+              ? entry.response
+              : typeof entry.text === "string"
+                ? entry.text
+                : "";
+      if (content.trim()) return content;
+    } catch {
+      // Ignore malformed transcript line.
+    }
+  }
+  return "";
 }
 
 /**
