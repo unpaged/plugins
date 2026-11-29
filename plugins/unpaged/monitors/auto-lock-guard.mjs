@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeLockedSession } from "./auto-architecture-core.mjs";
+import { hardenWindowsCurrentDirectoryLookup } from "./auto-architecture-git.mjs";
 import { inspectLockedSession } from "./auto-architecture-store.mjs";
 import {
   AGY_READ_TOOLS,
@@ -23,6 +24,8 @@ import {
   evaluateLockedToolCall,
   extractFileToolPath,
 } from "./auto-architecture-worker-core.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 
 const MAX_POLICY_BYTES = 64 * 1024;
 

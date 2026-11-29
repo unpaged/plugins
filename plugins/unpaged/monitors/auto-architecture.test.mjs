@@ -41,10 +41,13 @@ import {
 } from "./auto-architecture-store.mjs";
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
+  buildGitSpawnSpec,
   createCleanCheckout,
   nonInteractiveGitEnv,
   quietRemoteFetch,
   resolveDefaultBranch,
+  resolveGitExecutable,
+  resolveTaskkillPath,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
 import {
@@ -1355,12 +1358,58 @@ test("blobless partial clones retry transient git diff failures instead of skipp
   });
 });
 
-test("detached background check spawn options set windowsHide: true so Windows never flashes console windows", () => {
-  const opts = buildDetachedCheckSpawnOptions("/tmp/repo");
-  assert.equal(opts.detached, true);
-  assert.equal(opts.stdio, "ignore");
-  assert.equal(opts.windowsHide, true);
-  assert.equal(opts.cwd, "/tmp/repo");
+test("detached background check spawn options set windowsHide: true, use a neutral cwd, and harden Windows CWD lookup", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const opts = buildDetachedCheckSpawnOptions("/tmp/untrusted-repo", {
+      homeDir,
+      platform: "win32",
+      env: { PATH: "C:\\Program Files\\Git\\cmd" },
+    });
+    assert.equal(opts.detached, true);
+    assert.equal(opts.stdio, "ignore");
+    assert.equal(opts.windowsHide, true);
+    assert.notEqual(opts.cwd, "/tmp/untrusted-repo", "detached check must never inherit the checkout as cwd");
+    assert.equal(opts.cwd, sharedArchitecturePaths(homeDir).rootDir);
+    assert.equal(opts.env.NoDefaultCurrentDirectoryInExePath, "1");
+
+    // git and taskkill resolve to absolute Windows paths (never bare CWD names) and carry NoDefaultCurrentDirectoryInExePath=1.
+    const gitExe = "C:\\Program Files\\Git\\cmd\\git.exe";
+    const taskkillExe = "C:\\Windows\\System32\\taskkill.exe";
+    const winEnv = {
+      PATH: "C:\\Program Files\\Git\\cmd;C:\\Windows\\System32",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      SystemRoot: "C:\\Windows",
+    };
+    const resolvedGit = resolveGitExecutable(winEnv, {
+      platform: "win32",
+      isFileFn: (p) => p.toLowerCase() === gitExe.toLowerCase(),
+    });
+    assert.equal(resolvedGit, gitExe);
+    assert.equal(
+      resolveGitExecutable({ PATH: "C:\\empty", PATHEXT: ".EXE" }, { platform: "win32", isFileFn: () => false }),
+      null,
+      "missing git on PATH must not fall back to bare git (which searches CWD on Windows)"
+    );
+    assert.equal(
+      resolveTaskkillPath(winEnv, {
+        platform: "win32",
+        isFileFn: (p) => p.toLowerCase() === taskkillExe.toLowerCase(),
+      }),
+      taskkillExe
+    );
+
+    const gitSpec = buildGitSpawnSpec("C:\\untrusted-repo", ["status"], {
+      env: winEnv,
+      platform: "win32",
+      isFileFn: (p) => p.toLowerCase() === gitExe.toLowerCase(),
+      neutralCwd: "C:\\Temp",
+    });
+    assert.equal(gitSpec.command, gitExe);
+    assert.equal(gitSpec.options.cwd, "C:\\Temp");
+    assert.equal(gitSpec.options.env.NoDefaultCurrentDirectoryInExePath, "1");
+    assert.equal(nonInteractiveGitEnv(winEnv, { platform: "win32" }).NoDefaultCurrentDirectoryInExePath, "1");
+  });
 });
 
 test("cross-machine updating claim keeps commit note parseable, prevents duplicate teammate Stage 2 runs, and lets a machine recover from its own leftover claim", async () => {

@@ -1,7 +1,9 @@
 // Deterministic, non-interactive git operations and isolated temporary worktree
 // lifecycle for hands-off automatic architecture sync.
 // Security invariants:
-// - Always executes git via execFile (never shell: true).
+// - Always executes git directly (never shell: true), resolves Windows
+//   executables strictly from PATH/SystemRoot (never CWD), and sets
+//   NoDefaultCurrentDirectoryInExePath on Windows.
 // - Disables interactive credential and SSH prompts on every remote check.
 // - Validates commit SHAs, branch names, and skip patterns before argv use.
 // - Creates temporary checkouts strictly outside the user's repository in a
@@ -9,9 +11,10 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 as win32Path } from "node:path";
 import {
   MAX_PATCH_PREVIEW_CHARS,
   WORKTREE_MAX_AGE_MS,
@@ -33,8 +36,174 @@ const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const DEFAULT_SSH_NON_INTERACTIVE = "ssh -o BatchMode=yes -o ConnectTimeout=10";
 const CORE_SSH_CACHE_TTL_MS = 30_000;
 const CORE_SSH_CACHE_MAX = 64;
+const DEFAULT_WIN32_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+const EXIT_GRACE_MS = 250;
 const coreSshCommandCache = new Map();
 const coreSshInFlight = new Map();
+const win32GitPathCache = new Map();
+
+export function getEnvCaseInsensitive(env, key) {
+  if (!env || typeof env !== "object") return "";
+  if (typeof env[key] === "string") return env[key];
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === "string") {
+      return v;
+    }
+  }
+  return "";
+}
+
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isBatchExtension(filePath) {
+  return /\.(?:cmd|bat)$/i.test(String(filePath || "").trim());
+}
+
+/**
+ * Sets `NoDefaultCurrentDirectoryInExePath=1` on Windows so neither libuv's
+ * bare-name lookup nor `cmd.exe` searches the current working directory before
+ * `PATH`. Inherited by child processes.
+ */
+export function hardenWindowsCurrentDirectoryLookup({
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (platform === "win32" && env && typeof env === "object") {
+    env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
+  return env;
+}
+
+/**
+ * Returns a shallow env copy carrying `NoDefaultCurrentDirectoryInExePath=1`
+ * on Windows so child spawns and `cmd.exe` shims never execute binaries from
+ * the repository checkout or temp worktree.
+ */
+export function withSafeWindowsSpawnEnv(baseEnv = process.env, { platform = process.platform } = {}) {
+  const env = baseEnv && typeof baseEnv === "object" ? { ...baseEnv } : {};
+  if (platform === "win32") {
+    env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
+  return env;
+}
+
+/**
+ * Resolves a command on Windows strictly from `PATH` + `PATHEXT` (or explicit
+ * path), NEVER from the current working directory. Returns `{ file, isBatch,
+ * found, isBareName }` so callers can route `.cmd`/`.bat` shims safely and
+ * refuse missing bare commands without falling back to CWD lookup.
+ */
+export function resolveWindowsExecutable(
+  file,
+  env = process.env,
+  { platform = process.platform, isFileFn = isRegularFile } = {}
+) {
+  if (platform !== "win32" || typeof file !== "string" || !file.trim()) {
+    return { file, isBatch: false, found: true, isBareName: false };
+  }
+  const raw = file.trim();
+  const pathextRaw = getEnvCaseInsensitive(env, "PATHEXT") || DEFAULT_WIN32_PATHEXT;
+  const pathext = pathextRaw
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter(Boolean)
+    .map((ext) => (ext.startsWith(".") ? ext : `.${ext}`).toLowerCase());
+  const effectivePathext = pathext.length > 0 ? pathext : [".com", ".exe", ".bat", ".cmd"];
+  const lowerRaw = raw.toLowerCase();
+  const hasKnownExt = effectivePathext.some((ext) => lowerRaw.endsWith(ext));
+
+  if (/[\\/]/.test(raw) || /^[A-Za-z]:/.test(raw)) {
+    if (hasKnownExt) {
+      return { file: raw, isBatch: isBatchExtension(raw), found: isFileFn(raw), isBareName: false };
+    }
+    if (isFileFn(raw)) {
+      return { file: raw, isBatch: isBatchExtension(raw), found: true, isBareName: false };
+    }
+    for (const ext of effectivePathext) {
+      const candidate = `${raw}${ext}`;
+      if (isFileFn(candidate)) {
+        return { file: candidate, isBatch: isBatchExtension(candidate), found: true, isBareName: false };
+      }
+    }
+    return { file: raw, isBatch: isBatchExtension(raw), found: false, isBareName: false };
+  }
+
+  const pathRaw = getEnvCaseInsensitive(env, "PATH");
+  const pathDirs = pathRaw
+    .split(";")
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  const suffixes = hasKnownExt ? [""] : effectivePathext;
+  for (const dir of pathDirs) {
+    for (const ext of suffixes) {
+      const candidate = win32Path.join(dir, `${raw}${ext}`);
+      if (isFileFn(candidate)) {
+        return { file: candidate, isBatch: isBatchExtension(candidate), found: true, isBareName: true };
+      }
+    }
+  }
+
+  return { file: raw, isBatch: isBatchExtension(raw), found: false, isBareName: true };
+}
+
+/**
+ * Resolves `git` to an absolute path on Windows using `PATH` + `PATHEXT` (never
+ * CWD). Returns `null` when `git` is not found on `PATH` on Windows so callers
+ * fail with `ENOENT` instead of spawning a bare `git` from the checkout.
+ */
+export function resolveGitExecutable(
+  env = process.env,
+  { platform = process.platform, isFileFn = isRegularFile } = {}
+) {
+  if (platform !== "win32") return "git";
+  const cacheable = isFileFn === isRegularFile;
+  const cacheKey = cacheable
+    ? `${getEnvCaseInsensitive(env, "PATH")}\0${getEnvCaseInsensitive(env, "PATHEXT")}`
+    : "";
+  if (cacheable && win32GitPathCache.has(cacheKey)) {
+    const cached = win32GitPathCache.get(cacheKey);
+    if (cached && isRegularFile(cached)) return cached;
+    win32GitPathCache.delete(cacheKey);
+  }
+  const resolved = resolveWindowsExecutable("git", env, { platform, isFileFn });
+  if (!resolved.found) return null;
+  if (cacheable) {
+    if (win32GitPathCache.size >= 16) win32GitPathCache.clear();
+    win32GitPathCache.set(cacheKey, resolved.file);
+  }
+  return resolved.file;
+}
+
+/**
+ * Resolves `taskkill.exe` on Windows, preferring `%SystemRoot%\System32\taskkill.exe`
+ * so a repository checkout or poisoned `PATH` can never hijack tree termination.
+ */
+export function resolveTaskkillPath(
+  env = process.env,
+  { platform = process.platform, isFileFn = isRegularFile } = {}
+) {
+  if (platform !== "win32") return "taskkill";
+  const systemRoot =
+    getEnvCaseInsensitive(env, "SystemRoot") ||
+    getEnvCaseInsensitive(env, "windir") ||
+    "C:\\Windows";
+  const systemTaskkill = win32Path.join(systemRoot, "System32", "taskkill.exe");
+  if (isFileFn(systemTaskkill)) {
+    return systemTaskkill;
+  }
+  const onPath = resolveWindowsExecutable("taskkill", env, { platform, isFileFn });
+  if (onPath.found) {
+    return onPath.file;
+  }
+  return systemTaskkill;
+}
 
 function isSshExecutable(command) {
   const trimmed = typeof command === "string" ? command.trim() : "";
@@ -51,8 +220,11 @@ function isSshExecutable(command) {
  * OpenSSH (`ssh`, an absolute path to `ssh`, or `ssh.exe`), and never sets
  * `GIT_SSH_COMMAND` over a custom `core.sshCommand` script or `GIT_SSH`.
  */
-export function nonInteractiveGitEnv(baseEnv = process.env, { coreSshCommand = null } = {}) {
-  const env = { ...baseEnv };
+export function nonInteractiveGitEnv(
+  baseEnv = process.env,
+  { coreSshCommand = null, platform = process.platform } = {}
+) {
+  const env = withSafeWindowsSpawnEnv(baseEnv, { platform });
   env.GIT_TERMINAL_PROMPT = "0";
   env.GCM_INTERACTIVE = "never";
   env.GIT_ASKPASS = "";
@@ -80,16 +252,26 @@ export function nonInteractiveGitEnv(baseEnv = process.env, { coreSshCommand = n
 
 const GIT_KILL_ESCALATION_MS = 1_500;
 
-function killGitTree(child, sig = "SIGTERM") {
+function killGitTree(child, sig = "SIGTERM", { env = process.env, platform = process.platform } = {}) {
   if (!child || !child.pid) return;
-  if (process.platform === "win32") {
-    execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {
-      try {
-        child.kill();
-      } catch {
-        // Already exited.
+  if (platform === "win32") {
+    const taskkillBin = resolveTaskkillPath(env, { platform });
+    execFile(
+      taskkillBin,
+      ["/PID", String(child.pid), "/T", "/F"],
+      {
+        cwd: tmpdir(),
+        env: withSafeWindowsSpawnEnv(env, { platform }),
+        windowsHide: true,
+      },
+      () => {
+        try {
+          child.kill();
+        } catch {
+          // Already exited.
+        }
       }
-    });
+    );
     return;
   }
   try {
@@ -105,6 +287,26 @@ function killGitTree(child, sig = "SIGTERM") {
   }
 }
 
+export function buildGitSpawnSpec(
+  repoRoot,
+  args,
+  { env = process.env, platform = process.platform, isFileFn = isRegularFile, neutralCwd = tmpdir() } = {}
+) {
+  const safeEnv = withSafeWindowsSpawnEnv(env, { platform });
+  const command = resolveGitExecutable(safeEnv, { platform, isFileFn });
+  return {
+    command,
+    args: ["-C", repoRoot, ...args],
+    options: {
+      cwd: neutralCwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: platform !== "win32",
+      windowsHide: true,
+      env: safeEnv,
+    },
+  };
+}
+
 function execGitRaw(
   repoRoot,
   args,
@@ -115,6 +317,18 @@ function execGitRaw(
   } = {}
 ) {
   return new Promise((resolvePromise) => {
+    const spec = buildGitSpawnSpec(repoRoot, args, { env });
+    if (!spec.command) {
+      resolvePromise({
+        ok: false,
+        code: "ENOENT",
+        timedOut: false,
+        stdout: "",
+        stderr: "git executable not found on PATH",
+      });
+      return;
+    }
+
     let settled = false;
     let timedOut = false;
     let maxBufferExceeded = false;
@@ -124,20 +338,16 @@ function execGitRaw(
     let stderrBytes = 0;
     let timeoutTimer = null;
     let killTimer = null;
+    let exitGraceTimer = null;
 
-    const child = spawn("git", ["-C", repoRoot, ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      env,
-    });
+    const child = spawn(spec.command, spec.args, spec.options);
 
     function terminate(reason) {
       if (reason === "timeout") timedOut = true;
       if (reason === "maxBuffer") maxBufferExceeded = true;
-      killGitTree(child, "SIGTERM");
+      killGitTree(child, "SIGTERM", { env: spec.options.env });
       if (!killTimer && process.platform !== "win32") {
-        killTimer = setTimeout(() => killGitTree(child, "SIGKILL"), GIT_KILL_ESCALATION_MS);
+        killTimer = setTimeout(() => killGitTree(child, "SIGKILL", { env: spec.options.env }), GIT_KILL_ESCALATION_MS);
         if (typeof killTimer.unref === "function") killTimer.unref();
       }
     }
@@ -151,6 +361,7 @@ function execGitRaw(
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (exitGraceTimer) clearTimeout(exitGraceTimer);
       resolvePromise(result);
     }
 
@@ -158,6 +369,25 @@ function execGitRaw(
       timeoutTimer = setTimeout(() => terminate("timeout"), timeoutMs);
       if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
     }
+
+    child.on("exit", (code, sig) => {
+      if (!timedOut && !maxBufferExceeded) return;
+      if (exitGraceTimer) return;
+      exitGraceTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        const stdout = decodeChunks(stdoutChunks);
+        const stderr = decodeChunks(stderrChunks);
+        finish({
+          ok: false,
+          code: timedOut ? "ETIMEDOUT" : code ?? (sig ? 1 : 1),
+          timedOut,
+          stdout,
+          stderr: stderr || (timedOut ? `git timed out after ${timeoutMs}ms` : maxBufferExceeded ? "git output exceeded maxBuffer" : ""),
+        });
+      }, EXIT_GRACE_MS);
+      if (typeof exitGraceTimer.unref === "function") exitGraceTimer.unref();
+    });
 
     child.stdout?.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);

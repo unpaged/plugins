@@ -8,13 +8,20 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, win32 as win32Path } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDocumentId } from "./listen-core.mjs";
 import { localTodayIso } from "./auto-architecture-core.mjs";
+import {
+  getEnvCaseInsensitive,
+  hardenWindowsCurrentDirectoryLookup,
+  resolveTaskkillPath,
+  resolveWindowsExecutable,
+  withSafeWindowsSpawnEnv,
+} from "./auto-architecture-git.mjs";
 import {
   markLockedSessionCancelled,
   registerLockedSession,
@@ -35,6 +42,8 @@ import {
   parseStage2Result,
 } from "./auto-architecture-worker-core.mjs";
 
+hardenWindowsCurrentDirectoryLookup();
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = dirname(__dirname);
 const GUARD_SCRIPT_PATH = join(__dirname, "auto-lock-guard.mjs");
@@ -52,33 +61,9 @@ const STAGE2_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_CLI_BUFFER = 16 * 1024 * 1024;
 const DESKTOP_POLL_INTERVAL_MS = 2_000;
 const KILL_ESCALATION_MS = 2_000;
+const EXIT_GRACE_MS = 250;
 
-const DEFAULT_WIN32_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 const JSON_FILE_FLAGS = new Set(["--settings", "--mcp-config"]);
-
-function getEnvCaseInsensitive(env, key) {
-  if (!env || typeof env !== "object") return "";
-  if (typeof env[key] === "string") return env[key];
-  const target = key.toLowerCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === target && typeof v === "string") {
-      return v;
-    }
-  }
-  return "";
-}
-
-function isRegularFile(filePath) {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isBatchExtension(filePath) {
-  return /\.(?:cmd|bat)$/i.test(String(filePath || "").trim());
-}
 
 /**
  * Resolves a CLI command on Windows across PATH and PATHEXT so npm/pnpm/yarn
@@ -88,56 +73,13 @@ function isBatchExtension(filePath) {
 export function resolveWindowsCommand(
   file,
   env = process.env,
-  { platform = process.platform, isFileFn = isRegularFile } = {}
+  { platform = process.platform, isFileFn } = {}
 ) {
-  if (platform !== "win32" || typeof file !== "string" || !file.trim()) {
-    return { file, isBatch: false };
-  }
-  const raw = file.trim();
-  const pathextRaw = getEnvCaseInsensitive(env, "PATHEXT") || DEFAULT_WIN32_PATHEXT;
-  const pathext = pathextRaw
-    .split(";")
-    .map((ext) => ext.trim())
-    .filter(Boolean)
-    .map((ext) => (ext.startsWith(".") ? ext : `.${ext}`).toLowerCase());
-  const effectivePathext = pathext.length > 0 ? pathext : [".com", ".exe", ".bat", ".cmd"];
-  const lowerRaw = raw.toLowerCase();
-  const hasKnownExt = effectivePathext.some((ext) => lowerRaw.endsWith(ext.toLowerCase()));
-
-  // Explicit path (contains separator or drive letter): check directly, then with PATHEXT.
-  if (/[\\/]/.test(raw) || /^[A-Za-z]:/.test(raw)) {
-    if (hasKnownExt) {
-      return { file: raw, isBatch: isBatchExtension(raw) };
-    }
-    if (isFileFn(raw)) {
-      return { file: raw, isBatch: isBatchExtension(raw) };
-    }
-    for (const ext of effectivePathext) {
-      const candidate = `${raw}${ext}`;
-      if (isFileFn(candidate)) {
-        return { file: candidate, isBatch: isBatchExtension(candidate) };
-      }
-    }
-    return { file: raw, isBatch: isBatchExtension(raw) };
-  }
-
-  const pathRaw = getEnvCaseInsensitive(env, "PATH");
-  const pathDirs = pathRaw
-    .split(";")
-    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
-    .filter(Boolean);
-  const suffixes = hasKnownExt ? [""] : ["", ...effectivePathext];
-  for (const dir of pathDirs) {
-    for (const ext of suffixes) {
-      if (ext === "" && !hasKnownExt) continue;
-      const candidate = win32Path.join(dir, `${raw}${ext}`);
-      if (isFileFn(candidate)) {
-        return { file: candidate, isBatch: isBatchExtension(candidate) };
-      }
-    }
-  }
-
-  return { file: raw, isBatch: isBatchExtension(raw) };
+  const resolved = resolveWindowsExecutable(file, env, {
+    platform,
+    ...(typeof isFileFn === "function" ? { isFileFn } : {}),
+  });
+  return { file: resolved.file, isBatch: resolved.isBatch };
 }
 
 /**
@@ -198,26 +140,48 @@ export function materializeBatchJsonArgs(args, { tempDirPrefix = "unpaged-cli-ar
   };
 }
 
-function killChildTree(child, sig = "SIGTERM") {
+export function killChildTree(
+  child,
+  sig = "SIGTERM",
+  { platform = process.platform, execFileFn = execFile, env = process.env, isFileFn } = {}
+) {
   if (!child || !child.pid) return;
-  if (process.platform === "win32") {
+  if (platform === "win32") {
+    const taskkillBin = resolveTaskkillPath(env, {
+      platform,
+      ...(typeof isFileFn === "function" ? { isFileFn } : {}),
+    });
+    let fallbackCalled = false;
+    const fallbackKill = () => {
+      if (fallbackCalled) return;
+      fallbackCalled = true;
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    };
     try {
-      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {});
-      killer.unref();
+      execFileFn(
+        taskkillBin,
+        ["/PID", String(child.pid), "/T", "/F"],
+        {
+          cwd: tmpdir(),
+          env: withSafeWindowsSpawnEnv(env, { platform }),
+          windowsHide: true,
+        },
+        () => fallbackKill()
+      );
     } catch {
-      // Fall through to direct child kill.
+      fallbackKill();
     }
-  } else {
-    try {
-      process.kill(-child.pid, sig);
-      return;
-    } catch {
-      // Fall back to direct child kill.
-    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, sig);
+    return;
+  } catch {
+    // Fall back to direct child kill.
   }
   try {
     child.kill(sig);
@@ -226,10 +190,10 @@ function killChildTree(child, sig = "SIGTERM") {
   }
 }
 
-export function buildCliSpawnOptions({ cwd, env, platform = process.platform } = {}) {
+export function buildCliSpawnOptions({ cwd, env = process.env, platform = process.platform } = {}) {
   return {
     cwd,
-    env,
+    env: withSafeWindowsSpawnEnv(env, { platform }),
     stdio: ["pipe", "pipe", "pipe"],
     detached: platform !== "win32",
     windowsHide: true,
@@ -243,18 +207,34 @@ export function buildCliSpawnPlan(
     cwd,
     env = process.env,
     platform = process.platform,
-    isFileFn = isRegularFile,
+    isFileFn,
     materializeJsonArgs = null,
   } = {}
 ) {
-  const resolved = resolveWindowsCommand(file, env, { platform, isFileFn });
-  const baseOptions = buildCliSpawnOptions({ cwd, env, platform });
+  const safeEnv = withSafeWindowsSpawnEnv(env, { platform });
+  const resolved = resolveWindowsExecutable(file, safeEnv, {
+    platform,
+    ...(typeof isFileFn === "function" ? { isFileFn } : {}),
+  });
+  const baseOptions = buildCliSpawnOptions({ cwd, env: safeEnv, platform });
+  if (platform === "win32" && !resolved.found && resolved.isBareName) {
+    return {
+      command: resolved.file,
+      args,
+      options: baseOptions,
+      isBatch: false,
+      notFound: true,
+      resolvedFile: resolved.file,
+      cleanup: () => {},
+    };
+  }
   if (!resolved.isBatch) {
     return {
       command: resolved.file,
       args,
       options: baseOptions,
       isBatch: false,
+      notFound: false,
       resolvedFile: resolved.file,
       cleanup: () => {},
     };
@@ -262,7 +242,7 @@ export function buildCliSpawnPlan(
   const materialized =
     typeof materializeJsonArgs === "function" ? materializeJsonArgs(args) : { args, cleanup: () => {} };
   const cmdLine = [resolved.file, ...materialized.args].map(quoteForCmdExe).join(" ");
-  const comspec = getEnvCaseInsensitive(env, "ComSpec") || "cmd.exe";
+  const comspec = getEnvCaseInsensitive(safeEnv, "ComSpec") || "cmd.exe";
   return {
     command: comspec,
     args: ["/d", "/s", "/c", `"${cmdLine}"`],
@@ -271,6 +251,7 @@ export function buildCliSpawnPlan(
       windowsVerbatimArguments: true,
     },
     isBatch: true,
+    notFound: false,
     resolvedFile: resolved.file,
     cleanup: materialized.cleanup,
   };
@@ -284,6 +265,8 @@ export function defaultSpawnCli(file, args, options = {}) {
     stdinText = null,
     signal = null,
     maxBuffer = MAX_CLI_BUFFER,
+    exitGraceMs = EXIT_GRACE_MS,
+    killFn = killChildTree,
   } = options;
   return new Promise((resolvePromise) => {
     if (signal?.aborted) {
@@ -318,6 +301,19 @@ export function defaultSpawnCli(file, args, options = {}) {
       return;
     }
 
+    if (plan.notFound) {
+      plan.cleanup();
+      resolvePromise({
+        ok: false,
+        code: "ENOENT",
+        timedOut: false,
+        aborted: false,
+        stdout: "",
+        stderr: `spawn ${file} ENOENT`,
+      });
+      return;
+    }
+
     let settled = false;
     let timedOut = false;
     let aborted = false;
@@ -327,15 +323,16 @@ export function defaultSpawnCli(file, args, options = {}) {
     let stderrBytes = 0;
     let timeoutTimer = null;
     let killTimer = null;
+    let exitGraceTimer = null;
 
     const child = spawn(plan.command, plan.args, plan.options);
 
     function terminate(reason) {
       if (reason === "timeout") timedOut = true;
       if (reason === "abort") aborted = true;
-      killChildTree(child, "SIGTERM");
-      if (!killTimer) {
-        killTimer = setTimeout(() => killChildTree(child, "SIGKILL"), KILL_ESCALATION_MS);
+      killFn(child, "SIGTERM", { env: plan.options.env });
+      if (!killTimer && process.platform !== "win32") {
+        killTimer = setTimeout(() => killFn(child, "SIGKILL", { env: plan.options.env }), KILL_ESCALATION_MS);
         if (typeof killTimer.unref === "function") killTimer.unref();
       }
     }
@@ -343,6 +340,7 @@ export function defaultSpawnCli(file, args, options = {}) {
     function cleanupListeners() {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (exitGraceTimer) clearTimeout(exitGraceTimer);
       if (signal && onAbort) {
         signal.removeEventListener("abort", onAbort);
       }
@@ -397,6 +395,24 @@ export function defaultSpawnCli(file, args, options = {}) {
       });
     });
 
+    child.on("exit", (code, sig) => {
+      if (!timedOut && !aborted) return;
+      if (exitGraceTimer) return;
+      exitGraceTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish({
+          ok: false,
+          code: code ?? (sig ? 1 : 1),
+          timedOut,
+          aborted,
+          stdout,
+          stderr,
+        });
+      }, exitGraceMs);
+      if (typeof exitGraceTimer.unref === "function") exitGraceTimer.unref();
+    });
+
     child.on("close", (code, sig) => {
       const ok = !timedOut && !aborted && code === 0;
       finish({
@@ -420,31 +436,44 @@ export function defaultSpawnCli(file, args, options = {}) {
   });
 }
 
-function defaultExecFile(file, args, options) {
+function defaultExecFile(file, args, options = {}) {
   return new Promise((resolvePromise) => {
-    execFile(
-      file,
-      args,
-      { encoding: "utf8", maxBuffer: MAX_CLI_BUFFER, windowsHide: true, ...options },
-      (error, stdout, stderr) => {
-      if (error) {
-        resolvePromise({
-          ok: false,
-          code: error.code === "ENOENT" ? "ENOENT" : typeof error.code === "number" ? error.code : 1,
-          timedOut: Boolean(error.killed),
-          stdout: typeof stdout === "string" ? stdout : "",
-          stderr: typeof stderr === "string" ? stderr : error.message || "",
-        });
-        return;
-      }
+    const safeEnv = withSafeWindowsSpawnEnv(options.env ?? process.env);
+    const resolved = resolveWindowsExecutable(file, safeEnv);
+    if (process.platform === "win32" && !resolved.found && resolved.isBareName) {
       resolvePromise({
-        ok: true,
-        code: 0,
+        ok: false,
+        code: "ENOENT",
         timedOut: false,
-        stdout: typeof stdout === "string" ? stdout : "",
-        stderr: typeof stderr === "string" ? stderr : "",
+        stdout: "",
+        stderr: `spawn ${file} ENOENT`,
       });
-    });
+      return;
+    }
+    execFile(
+      resolved.file,
+      args,
+      { cwd: tmpdir(), encoding: "utf8", maxBuffer: MAX_CLI_BUFFER, windowsHide: true, ...options, env: safeEnv },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolvePromise({
+            ok: false,
+            code: error.code === "ENOENT" ? "ENOENT" : typeof error.code === "number" ? error.code : 1,
+            timedOut: Boolean(error.killed),
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : error.message || "",
+          });
+          return;
+        }
+        resolvePromise({
+          ok: true,
+          code: 0,
+          timedOut: false,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+        });
+      }
+    );
   });
 }
 

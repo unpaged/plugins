@@ -40,12 +40,18 @@ import {
   extractDocumentVerdict,
   validCommit,
 } from "./auto-architecture-core.mjs";
-import { isPartialSparseClone, resolveMergeBaseWithDefault } from "./auto-architecture-git.mjs";
+import {
+  hardenWindowsCurrentDirectoryLookup,
+  isPartialSparseClone,
+  resolveMergeBaseWithDefault,
+} from "./auto-architecture-git.mjs";
 import {
   readCanvasLock,
   readSharedState,
   updateSharedState,
 } from "./auto-architecture-store.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 
 const MAX_POINTER_BYTES = 256 * 1024;
 const MAX_VERDICT_BYTES = 64 * 1024;

@@ -11,7 +11,10 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { formatAttentionMarkdown } from "./architecture-core.mjs";
 import { findRepositoryRoot, readRepositoryStatus } from "./architecture.mjs";
+import { hardenWindowsCurrentDirectoryLookup } from "./auto-architecture-git.mjs";
 import { spawnDetachedAutoCheck } from "./post-command-check.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 
 function readStdin() {
   return new Promise((resolvePromise) => {

@@ -36,6 +36,8 @@ import {
   buildCliSpawnOptions,
   buildCliSpawnPlan,
   createTwoStageWorker,
+  defaultSpawnCli,
+  killChildTree,
   materializeBatchJsonArgs,
   quoteForCmdExe,
   resolveWindowsCommand,
@@ -1468,11 +1470,23 @@ describe("auto-lock-guard PreToolUse hook (Claude Code, agy, and Antigravity Des
       materializeJsonArgs: materializeBatchJsonArgs,
     });
     assert.equal(nativePlan.isBatch, false);
+    assert.equal(nativePlan.notFound, false);
     assert.equal(nativePlan.command, claudeExe);
     assert.deepEqual(nativePlan.args, ["--print", "--restricted"]);
     assert.equal(nativePlan.options.windowsVerbatimArguments, undefined);
     assert.equal(nativePlan.options.windowsHide, true);
     assert.equal(nativePlan.options.detached, false);
+    assert.equal(nativePlan.options.env.NoDefaultCurrentDirectoryInExePath, "1");
+
+    // 2b. Missing bare claude on win32 PATH returns notFound: true instead of falling back to bare CWD search.
+    const missingPlan = buildCliSpawnPlan("claude", ["--print"], {
+      cwd: "C:\\untrusted-worktree",
+      env: { PATH: "C:\\empty", PATHEXT: ".EXE;.CMD" },
+      platform: "win32",
+      isFileFn: () => false,
+    });
+    assert.equal(missingPlan.notFound, true);
+    assert.equal(missingPlan.options.env.NoDefaultCurrentDirectoryInExePath, "1");
 
     // 3. Full Claude Stage 2 args with claude.cmd -> launches via cmd.exe /d /s /c with materialized --settings file.
     const settings = buildClaudeLockedSettings({
@@ -1498,6 +1512,7 @@ describe("auto-lock-guard PreToolUse hook (Claude Code, agy, and Antigravity Des
       assert.equal(batchPlan.options.windowsVerbatimArguments, true);
       assert.equal(batchPlan.options.windowsHide, true);
       assert.equal(batchPlan.options.detached, false);
+      assert.equal(batchPlan.options.env.NoDefaultCurrentDirectoryInExePath, "1");
       const cmdString = batchPlan.args[3];
       assert.ok(cmdString.startsWith('"') && cmdString.endsWith('"'));
       assert.ok(cmdString.includes(`"${claudeCmd}"`));
@@ -1546,5 +1561,84 @@ describe("auto-lock-guard PreToolUse hook (Claude Code, agy, and Antigravity Des
     assert.equal(posixPlan.isBatch, false);
     assert.equal(posixPlan.command, "claude");
     assert.equal(posixPlan.options.detached, true);
+  });
+
+  it("killChildTree waits for taskkill on win32 before falling back to child.kill, and defaultSpawnCli settles promptly when an orphan grandchild holds stdout", async () => {
+    const events = [];
+    let taskkillCallback = null;
+    let taskkillCall = null;
+    const fakeChild = {
+      pid: 42424,
+      kill() {
+        events.push("child.kill");
+      },
+    };
+    const fakeExecFile = (bin, args, opts, cb) => {
+      events.push("taskkill.start");
+      taskkillCall = { bin, args, opts };
+      taskkillCallback = cb;
+    };
+
+    const taskkillExe = "C:\\Windows\\System32\\taskkill.exe";
+    killChildTree(fakeChild, "SIGTERM", {
+      platform: "win32",
+      execFileFn: fakeExecFile,
+      env: { SystemRoot: "C:\\Windows", PATH: "C:\\Windows\\System32" },
+      isFileFn: (p) => p.toLowerCase() === taskkillExe.toLowerCase(),
+    });
+
+    assert.equal(taskkillCall?.bin, taskkillExe);
+    assert.deepEqual(taskkillCall?.args, ["/PID", "42424", "/T", "/F"]);
+    assert.equal(taskkillCall?.opts?.windowsHide, true);
+    assert.equal(taskkillCall?.opts?.env?.NoDefaultCurrentDirectoryInExePath, "1");
+    assert.deepEqual(events, ["taskkill.start"], "child.kill must NEVER run before taskkill finishes walking the tree");
+
+    taskkillCallback(null, "", "");
+    assert.deepEqual(events, ["taskkill.start", "child.kill"]);
+
+    // Emulate a detached grandchild holding stdout open after the direct child is killed on timeout:
+    // defaultSpawnCli must settle shortly after exit instead of waiting 8 seconds for the grandchild.
+    const root = makeTempDir("unpaged-orphan-pipe-");
+    let grandchildPid = null;
+    try {
+      const parentScript = [
+        'const { spawn } = require("node:child_process");',
+        'const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { detached: true, stdio: ["ignore", 1, 2] });',
+        'process.stdout.write(`GC_PID=${gc.pid}\\n`);',
+        'gc.unref();',
+        'setTimeout(() => {}, 8000);',
+      ].join("\n");
+
+      const startedAt = Date.now();
+      const res = await defaultSpawnCli(process.execPath, ["-e", parentScript], {
+        cwd: root,
+        timeout: 200,
+        exitGraceMs: 100,
+        // Kill only the direct child (simulating a missing/failed process-tree kill) so the grandchild still holds stdout!
+        killFn: (child) => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already dead.
+          }
+        },
+      });
+      const elapsedMs = Date.now() - startedAt;
+      const m = res.stdout.match(/GC_PID=(\d+)/);
+      if (m) grandchildPid = Number(m[1]);
+
+      assert.equal(res.ok, false);
+      assert.equal(res.timedOut, true);
+      assert.ok(elapsedMs < 2500, `expected timeout to settle promptly despite orphan pipe holder, took ${elapsedMs}ms`);
+    } finally {
+      if (grandchildPid) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

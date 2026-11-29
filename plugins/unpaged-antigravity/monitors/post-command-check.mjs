@@ -10,8 +10,15 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { shouldTriggerCheckForCommand } from "./auto-architecture-core.mjs";
+import { hardenWindowsCurrentDirectoryLookup } from "./auto-architecture-git.mjs";
 import { readCanvasLock, readSharedState } from "./auto-architecture-store.mjs";
-import { findGitRoot, readRepoPointer } from "./auto-architecture-sync.mjs";
+import {
+  buildDetachedCheckSpawnOptions,
+  findGitRoot,
+  readRepoPointer,
+} from "./auto-architecture-sync.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SYNC_SCRIPT = join(__dirname, "auto-architecture-sync.mjs");
@@ -44,19 +51,13 @@ function normalizeCandidatePath(entry) {
 
 export function spawnDetachedAutoCheck(
   repoRoot,
-  { owner = "antigravity", runner = "antigravity-desktop", spawnFn = spawn } = {}
+  { owner = "antigravity", runner = "antigravity-desktop", spawnFn = spawn, homeDir = homedir() } = {}
 ) {
   try {
     const child = spawnFn(
       process.execPath,
       [SYNC_SCRIPT, "check", repoRoot, "--owner", owner, "--runner", runner],
-      {
-        cwd: repoRoot,
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        env: process.env,
-      }
+      buildDetachedCheckSpawnOptions(repoRoot, { env: process.env, homeDir })
     );
     child.unref();
     return true;

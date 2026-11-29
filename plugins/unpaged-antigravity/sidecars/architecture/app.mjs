@@ -9,7 +9,7 @@ import { execFile } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RUN_ACTIONS } from "../../monitors/architecture-core.mjs";
@@ -21,7 +21,14 @@ import {
   recordRunStart,
 } from "../../monitors/architecture.mjs";
 import { PERIODIC_CHECK_MS } from "../../monitors/auto-architecture-core.mjs";
-import { isPartialSparseClone } from "../../monitors/auto-architecture-git.mjs";
+import {
+  hardenWindowsCurrentDirectoryLookup,
+  isPartialSparseClone,
+  resolveWindowsExecutable,
+  withSafeWindowsSpawnEnv,
+} from "../../monitors/auto-architecture-git.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 import {
   setAutoUpdatePreference,
   updateSharedState,
@@ -87,19 +94,24 @@ export function loadPreloadScript({ appDataDir = process.env.ANTIGRAVITY_APP_DAT
 
 function defaultExecAgentApi(args, { projectId } = {}) {
   return new Promise((resolvePromise) => {
-    const env = { ...process.env };
+    const env = withSafeWindowsSpawnEnv(process.env);
     if (typeof projectId === "string" && projectId.trim()) {
       env.ANTIGRAVITY_PROJECT_ID = projectId.trim();
     }
     const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
-    const file = exe || "agentapi";
+    const rawFile = exe || "agentapi";
+    const resolved = resolveWindowsExecutable(rawFile, env);
+    if (process.platform === "win32" && !resolved.found && resolved.isBareName) {
+      resolvePromise({ error: `spawn ${rawFile} ENOENT` });
+      return;
+    }
     const isDirectAgentApi = !exe || basename(exe).toLowerCase().startsWith("agentapi");
     const execArgs = isDirectAgentApi ? args : ["agentapi", ...args];
 
     execFile(
-      file,
+      resolved.file,
       execArgs,
-      { encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
+      { cwd: tmpdir(), encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
           resolvePromise({ error: error.message, stderr: stderr ? String(stderr) : undefined });

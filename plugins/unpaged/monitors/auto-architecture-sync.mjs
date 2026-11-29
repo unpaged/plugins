@@ -13,8 +13,8 @@
 
 import { spawn } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
-import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -53,12 +53,14 @@ import {
   releaseCanvasLock,
   releaseFetchLock,
   setAutoUpdatePreference,
+  sharedArchitecturePaths,
   sweepStaleLockedSessions,
   updateSharedState,
 } from "./auto-architecture-store.mjs";
 import {
   computeDeterministicDiff,
   createCleanCheckout,
+  hardenWindowsCurrentDirectoryLookup,
   isCommitAncestor,
   isPartialSparseClone,
   quietRemoteFetch,
@@ -66,6 +68,7 @@ import {
   resolveMergeBaseWithDefault,
   runGit,
   sweepOrphanWorktrees,
+  withSafeWindowsSpawnEnv,
 } from "./auto-architecture-git.mjs";
 import { createTwoStageWorker } from "./auto-architecture-worker.mjs";
 
@@ -1047,17 +1050,31 @@ async function resolveSeedVerdict(repoRoot, pointer, flags) {
   };
 }
 
-export function buildDetachedCheckSpawnOptions(target, { env = process.env } = {}) {
+export function ensureNeutralSpawnCwd({ homeDir = homedir() } = {}) {
+  const { rootDir } = sharedArchitecturePaths(homeDir);
+  try {
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    return rootDir;
+  } catch {
+    return tmpdir();
+  }
+}
+
+export function buildDetachedCheckSpawnOptions(
+  _target,
+  { env = process.env, homeDir = homedir(), platform = process.platform } = {}
+) {
   return {
-    cwd: target,
+    cwd: ensureNeutralSpawnCwd({ homeDir }),
     detached: true,
     stdio: "ignore",
     windowsHide: true,
-    env,
+    env: withSafeWindowsSpawnEnv(env, { platform }),
   };
 }
 
 async function runCli() {
+  hardenWindowsCurrentDirectoryLookup();
   const [verb, ...rest] = process.argv.slice(2);
   if (verb === "enable" || verb === "check" || verb === "check-detached") {
     const runtime = checkNodeRuntimeSupport();
