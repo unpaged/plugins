@@ -261,23 +261,24 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       }).decision,
       "auto_approve"
     );
-    // Multi-key path mismatch (file_path inside worktree + AbsolutePath/Path outside) -> deny
-    assert.equal(
-      evaluateLockedToolCall({
-        lockedSession: s1,
-        toolName: "view_file",
-        toolArgs: { file_path: "/tmp/wt/demo/src/app.js", AbsolutePath: "/etc/passwd" },
-      }).decision,
-      "deny"
-    );
-    assert.equal(
-      evaluateLockedToolCall({
-        lockedSession: s1,
-        toolName: "read_file",
-        toolArgs: { file_path: "/tmp/wt/demo/src/app.js", Path: "/etc/passwd" },
-      }).decision,
-      "deny"
-    );
+    // Multi-key path mismatch and case/separator-folded variants -> deny
+    for (const badCall of [
+      { toolName: "view_file", toolArgs: { file_path: "/tmp/wt/demo/src/app.js", AbsolutePath: "/etc/passwd" } },
+      { toolName: "view_file", toolArgs: { AbsolutePath: "/tmp/wt/demo/src/app.js", absolutePath: "/etc/passwd" } },
+      { toolName: "view_file", toolArgs: { AbsolutePath: "/tmp/wt/demo/src/app.js", absolute_path: "/etc/passwd" } },
+      { toolName: "list_dir", toolArgs: { DirectoryPath: "/tmp/wt/demo/src", directoryPath: "/etc" } },
+      { toolName: "grep_search", toolArgs: { SearchPath: "/tmp/wt/demo/src", searchPath: "/etc" } },
+      { toolName: "view_code_item", toolArgs: { File: "/tmp/wt/demo/src/app.js", file: "/etc/passwd" } },
+      { toolName: "read_file", toolArgs: { file_path: "/tmp/wt/demo/src/app.js", Path: "/etc/passwd" } },
+      { toolName: "Glob", toolArgs: { path: "/tmp/wt/demo/src", Pattern: "../../etc/*" } },
+      { toolName: "find_by_name", toolArgs: { SearchDirectory: "/tmp/wt/demo/src", Pattern: "/etc/*" } },
+    ]) {
+      assert.equal(
+        evaluateLockedToolCall({ lockedSession: s1, ...badCall }).decision,
+        "deny",
+        `${badCall.toolName} ${JSON.stringify(badCall.toolArgs)} must be denied`
+      );
+    }
 
     // Path traversal or resolved symlink escape -> deny
     assert.equal(
@@ -342,6 +343,31 @@ describe("auto-architecture-worker-core pure guarantees", () => {
         lockedSession: s1,
         toolName: "call_mcp_tool",
         toolArgs: { ServerName: "unpaged_unpaged", ToolName: "document_get", Arguments: { documentId: OTHER_DOC_ID } },
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "call_mcp_tool",
+        toolArgs: {
+          ServerName: "unpaged_unpaged",
+          ToolName: "document_get",
+          Arguments: { documentId: DOC_ID, document_id: OTHER_DOC_ID },
+        },
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "call_mcp_tool",
+        toolArgs: {
+          ServerName: "unpaged_unpaged",
+          serverName: "other_server",
+          ToolName: "document_get",
+          Arguments: { documentId: DOC_ID },
+        },
       }).decision,
       "deny"
     );
@@ -1318,7 +1344,7 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
     assert.equal(extractAutoLockToken("[unpaged-auto-lock:../escape]\nHello"), "");
   });
 
-  it("fails closed on CreateConversation network failure (cancels lock token) and unregisters cleanly on explicit HTTP rejection", async () => {
+  it("fails closed on CreateConversation network failure and 5xx (cancels lock token) and unregisters cleanly only on 4xx rejection", async () => {
     const root = makeTempDir();
     const homeDir = join(root, "home");
     try {
@@ -1339,8 +1365,8 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
       assert.equal(netErr.ok, false);
       assert.equal((await inspectLockedSession(netToken, { homeDir })).status, "cancelled");
 
-      let httpToken = "";
-      const httpErr = await runAntigravityDesktopConversation({
+      let http5xxToken = "";
+      const http5xxErr = await runAntigravityDesktopConversation({
         stage: "stage1",
         prompt: "triage",
         documentId: DOC_ID,
@@ -1349,12 +1375,29 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
         csrfToken: "secret",
         homeDir,
         fetchFn: async (_url, init) => {
-          httpToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
+          http5xxToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
+          return { ok: false, status: 503, text: async () => "service unavailable" };
+        },
+      });
+      assert.equal(http5xxErr.ok, false);
+      assert.equal((await inspectLockedSession(http5xxToken, { homeDir })).status, "cancelled");
+
+      let http4xxToken = "";
+      const http4xxErr = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret",
+        homeDir,
+        fetchFn: async (_url, init) => {
+          http4xxToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
           return { ok: false, status: 400, text: async () => "bad request" };
         },
       });
-      assert.equal(httpErr.ok, false);
-      assert.equal((await inspectLockedSession(httpToken, { homeDir })).status, "none");
+      assert.equal(http4xxErr.ok, false);
+      assert.equal((await inspectLockedSession(http4xxToken, { homeDir })).status, "none");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

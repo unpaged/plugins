@@ -844,7 +844,10 @@ export async function runAntigravityDesktopConversation({
         fetchFn,
       });
     } catch (err) {
-      if (Number.isFinite(err?.status)) {
+      // Only a 4xx confirms the server refused the request before starting a turn.
+      // A 5xx (Connect's internal, unknown, unavailable, deadline_exceeded) does not
+      // prove the inline turn failed to start, so fail CLOSED in finally.
+      if (Number.isFinite(err?.status) && err.status >= 400 && err.status < 500) {
         createExplicitlyRejected = true;
       }
       throw err;
@@ -1004,8 +1007,8 @@ export async function runAntigravityDesktopConversation({
       if (createExplicitlyRejected) {
         await unregisterLockedSession(lockToken, { homeDir }).catch(() => {});
       } else {
-        // CreateConversation failed without an explicit HTTP rejection (e.g. timeout
-        // or dropped connection): fail CLOSED in case the server still started the turn.
+        // CreateConversation failed without an explicit 4xx rejection (e.g. network error,
+        // timeout, or 5xx): fail CLOSED in case the server still started the turn.
         await markLockedSessionCancelled(lockToken, { homeDir, now }).catch(() => {});
       }
     }

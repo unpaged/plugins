@@ -391,26 +391,35 @@ export function isPathInsideRoot(candidatePath, rootPath) {
   return cleanTarget.startsWith(rootWithSlash);
 }
 
-const FILE_TOOL_PATH_KEYS = Object.freeze([
-  "file_path",
-  "AbsolutePath",
-  "Path",
-  "File",
+// Keys are compared folded (upper- then lower-cased, letters only), so
+// `absolutePath`, `ABSOLUTEPATH` or `absolute_path` are checked as well:
+// a case-insensitive decoder (such as Go's encoding/json) maps any of them
+// onto the canonical field.
+const FILE_TOOL_PATH_KEYS = new Set([
+  "filepath",
+  "absolutepath",
   "path",
-  "DirectoryPath",
-  "SearchDirectory",
-  "SearchPath",
-  "TargetFile",
+  "file",
+  "directorypath",
+  "searchdirectory",
+  "searchpath",
+  "targetfile",
 ]);
+
+function foldArgKey(key) {
+  return String(key || "")
+    .toUpperCase()
+    .toLowerCase()
+    .replace(/[^a-z]/g, "");
+}
 
 export function extractAllFileToolPaths(_toolName, toolArgs) {
   if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) {
     return { paths: [], invalid: false };
   }
   const paths = [];
-  for (const key of FILE_TOOL_PATH_KEYS) {
-    if (!Object.prototype.hasOwnProperty.call(toolArgs, key)) continue;
-    const val = toolArgs[key];
+  for (const [key, val] of Object.entries(toolArgs)) {
+    if (!FILE_TOOL_PATH_KEYS.has(foldArgKey(key))) continue;
     if (val === undefined || val === null || val === "") continue;
     if (typeof val !== "string") {
       return { paths: [], invalid: true };
@@ -434,9 +443,37 @@ function hasUnsafeGlobPattern(pattern) {
   return false;
 }
 
+function hasUnsafePatternArg(toolArgs) {
+  if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) return false;
+  for (const [key, val] of Object.entries(toolArgs)) {
+    if (foldArgKey(key) !== "pattern") continue;
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string" || hasUnsafeGlobPattern(val)) return true;
+  }
+  return false;
+}
+
+function extractSingleFoldedField(obj, foldedTarget) {
+  const values = [];
+  for (const [key, val] of Object.entries(obj)) {
+    if (foldArgKey(key) !== foldedTarget) continue;
+    if (val === undefined || val === null || val === "") continue;
+    values.push(val);
+  }
+  if (values.length === 0) return { found: false, conflict: false, value: undefined };
+  if (values.length > 1) return { found: true, conflict: true, value: undefined };
+  return { found: true, conflict: false, value: values[0] };
+}
+
 function extractMcpCall(toolName, toolArgs) {
-  if (toolName === "call_mcp_tool" && toolArgs && typeof toolArgs === "object") {
-    let parsedArgs = toolArgs.Arguments;
+  if (toolName === "call_mcp_tool" && toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)) {
+    const serverField = extractSingleFoldedField(toolArgs, "servername");
+    const toolField = extractSingleFoldedField(toolArgs, "toolname");
+    const argsField = extractSingleFoldedField(toolArgs, "arguments");
+    if (serverField.conflict || toolField.conflict || argsField.conflict) {
+      return { server: "", tool: "", args: {}, conflict: true };
+    }
+    let parsedArgs = argsField.value;
     if (typeof parsedArgs === "string") {
       try {
         parsedArgs = JSON.parse(parsedArgs);
@@ -445,9 +482,10 @@ function extractMcpCall(toolName, toolArgs) {
       }
     }
     return {
-      server: String(toolArgs.ServerName || "").trim(),
-      tool: String(toolArgs.ToolName || "").trim(),
+      server: typeof serverField.value === "string" ? serverField.value.trim() : "",
+      tool: typeof toolField.value === "string" ? toolField.value.trim() : "",
       args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {},
+      conflict: false,
     };
   }
   const direct = typeof toolName === "string" ? toolName.match(/^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/) : null;
@@ -455,10 +493,24 @@ function extractMcpCall(toolName, toolArgs) {
     return {
       server: direct[1],
       tool: direct[2],
-      args: toolArgs && typeof toolArgs === "object" ? toolArgs : {},
+      args: toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs) ? toolArgs : {},
+      conflict: false,
     };
   }
   return null;
+}
+
+function extractMcpDocumentIds(mcpArgs) {
+  if (!mcpArgs || typeof mcpArgs !== "object" || Array.isArray(mcpArgs)) return { ids: [], invalid: false };
+  const ids = [];
+  for (const [key, val] of Object.entries(mcpArgs)) {
+    if (foldArgKey(key) !== "documentid") continue;
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string") return { ids: [], invalid: true };
+    const trimmed = val.trim();
+    if (trimmed) ids.push(trimmed);
+  }
+  return { ids, invalid: false };
 }
 
 /**
@@ -484,7 +536,7 @@ export function evaluateLockedToolCall({
   const cleanTool = toolName.trim();
 
   if (AGY_READ_TOOLS.includes(cleanTool) || CLAUDE_READ_TOOLS.includes(cleanTool)) {
-    if (cleanTool === "Glob" && hasUnsafeGlobPattern(toolArgs?.pattern)) {
+    if ((cleanTool === "Glob" || cleanTool === "find_by_name") && hasUnsafePatternArg(toolArgs)) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only glob paths inside the clean default-branch checkout.",
@@ -542,6 +594,7 @@ export function evaluateLockedToolCall({
   if (mcp) {
     const allowedSet = new Set(unpagedToolsForStage(lockedSession.stage));
     if (
+      mcp.conflict ||
       !UNPAGED_MCP_SERVERS.has(mcp.server) ||
       UNPAGED_FORBIDDEN_TOOLS.includes(mcp.tool) ||
       !allowedSet.has(mcp.tool)
@@ -551,8 +604,8 @@ export function evaluateLockedToolCall({
         reason: `Tool "${mcp.server}/${mcp.tool}" is not allowed during a locked background architecture run.`,
       };
     }
-    const targetDocId = typeof mcp.args?.documentId === "string" ? mcp.args.documentId.trim() : "";
-    if (targetDocId !== lockedSession.documentId) {
+    const { ids: targetDocIds, invalid: invalidDocId } = extractMcpDocumentIds(mcp.args);
+    if (invalidDocId || targetDocIds.length === 0 || !targetDocIds.every((id) => id === lockedSession.documentId)) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only access the repository's configured architecture canvas.",
