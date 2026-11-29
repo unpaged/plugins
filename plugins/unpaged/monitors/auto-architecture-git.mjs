@@ -7,7 +7,7 @@
 // - Creates temporary checkouts strictly outside the user's repository in a
 //   mode-0700 directory with core.hooksPath pointed at an empty directory.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -78,6 +78,33 @@ export function nonInteractiveGitEnv(baseEnv = process.env, { coreSshCommand = n
   return env;
 }
 
+const GIT_KILL_ESCALATION_MS = 1_500;
+
+function killGitTree(child, sig = "SIGTERM") {
+  if (!child || !child.pid) return;
+  if (process.platform === "win32") {
+    execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+    return;
+  }
+  try {
+    process.kill(-child.pid, sig);
+    return;
+  } catch {
+    // Fall back to direct child kill.
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // Already exited.
+  }
+}
+
 function execGitRaw(
   repoRoot,
   args,
@@ -88,36 +115,86 @@ function execGitRaw(
   } = {}
 ) {
   return new Promise((resolvePromise) => {
-    execFile(
-      "git",
-      ["-C", repoRoot, ...args],
-      {
-        encoding: "utf8",
-        env,
-        timeout: timeoutMs,
-        maxBuffer,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          resolvePromise({
-            ok: false,
-            code: typeof error.code === "number" ? error.code : 1,
-            timedOut: Boolean(error.killed),
-            stdout: typeof stdout === "string" ? stdout : "",
-            stderr: typeof stderr === "string" ? stderr : error.message || "",
-          });
-          return;
-        }
-        resolvePromise({
-          ok: true,
-          code: 0,
-          timedOut: false,
-          stdout: typeof stdout === "string" ? stdout : "",
-          stderr: typeof stderr === "string" ? stderr : "",
-        });
+    let settled = false;
+    let timedOut = false;
+    let maxBufferExceeded = false;
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timeoutTimer = null;
+    let killTimer = null;
+
+    const child = spawn("git", ["-C", repoRoot, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      env,
+    });
+
+    function terminate(reason) {
+      if (reason === "timeout") timedOut = true;
+      if (reason === "maxBuffer") maxBufferExceeded = true;
+      killGitTree(child, "SIGTERM");
+      if (!killTimer && process.platform !== "win32") {
+        killTimer = setTimeout(() => killGitTree(child, "SIGKILL"), GIT_KILL_ESCALATION_MS);
+        if (typeof killTimer.unref === "function") killTimer.unref();
       }
-    );
+    }
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise(result);
+    }
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => terminate("timeout"), timeoutMs);
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) {
+        terminate("maxBuffer");
+        return;
+      }
+      stdout += buf.toString("utf8");
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stderrBytes += buf.length;
+      if (stderrBytes > maxBuffer) {
+        terminate("maxBuffer");
+        return;
+      }
+      stderr += buf.toString("utf8");
+    });
+
+    child.on("error", (error) => {
+      finish({
+        ok: false,
+        code: typeof error.code === "number" ? error.code : 1,
+        timedOut,
+        stdout,
+        stderr: stderr || error.message || "",
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      const ok = !timedOut && !maxBufferExceeded && code === 0 && !signal;
+      finish({
+        ok,
+        code: typeof code === "number" ? code : 1,
+        timedOut,
+        stdout,
+        stderr: maxBufferExceeded && !stderr ? "maxBuffer exceeded" : stderr,
+      });
+    });
   });
 }
 
@@ -784,6 +861,35 @@ async function removeOwnedWorktreeAdminEntry(
   return removedAny;
 }
 
+/**
+ * Returns true when `repoRoot` is both a sparse checkout (`core.sparseCheckout=true`)
+ * AND a partial/promisor clone (`extensions.partialClone` or any `remote.*.promisor=true`),
+ * such as `scalar clone` or `git clone --filter=blob:none --sparse`. Full sparse checkouts
+ * (all blobs already local) and non-sparse partial clones return false.
+ */
+export async function isPartialSparseClone(repoRoot, { gitRunner = runGit } = {}) {
+  const sparseRes = await gitRunner(repoRoot, ["config", "--bool", "--get", "core.sparseCheckout"]).catch(() => ({
+    ok: false,
+    stdout: "",
+  }));
+  if (!sparseRes?.ok || sparseRes.stdout.trim() !== "true") {
+    return false;
+  }
+  const [partialExtRes, promisorRes] = await Promise.all([
+    gitRunner(repoRoot, ["config", "--get", "extensions.partialClone"]).catch(() => ({ ok: false, stdout: "" })),
+    gitRunner(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.promisor$"]).catch(() => ({ ok: false, stdout: "" })),
+  ]);
+  if (partialExtRes?.ok && partialExtRes.stdout.trim()) {
+    return true;
+  }
+  if (promisorRes?.ok && promisorRes.stdout) {
+    for (const line of promisorRes.stdout.split(/\r?\n/)) {
+      if (/\s+true$/i.test(line.trim())) return true;
+    }
+  }
+  return false;
+}
+
 async function listConfiguredFilterDrivers(repoRoot, { gitRunner = runGit } = {}) {
   const drivers = new Set(["lfs"]);
   const cfgRes = await gitRunner(repoRoot, [
@@ -832,6 +938,19 @@ export async function createCleanCheckout(
     err.source = "git";
     throw err;
   }
+
+  if (await isPartialSparseClone(repoRoot, { gitRunner })) {
+    const err = new Error("Auto-update needs a full clone (skipped in blobless sparse clone).");
+    err.source = "git";
+    err.code = "partial_sparse_clone";
+    throw err;
+  }
+
+  const sparseCheck = await gitRunner(repoRoot, ["config", "--bool", "--get", "core.sparseCheckout"]).catch(() => ({
+    ok: false,
+    stdout: "",
+  }));
+  const isSparseCheckout = Boolean(sparseCheck?.ok && sparseCheck.stdout.trim() === "true");
 
   const { worktreesDir, emptyHooksDir } = sharedArchitecturePaths(homeDir);
   await mkdir(worktreesDir, { recursive: true, mode: 0o700 });
@@ -888,7 +1007,10 @@ export async function createCleanCheckout(
       worktreePath,
       fullTarget,
     ],
-    { timeoutMs: WORKTREE_ADD_TIMEOUT_MS }
+    {
+      timeoutMs: WORKTREE_ADD_TIMEOUT_MS,
+      ...(isSparseCheckout ? { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } } : {}),
+    }
   );
   if (!addRes.ok) {
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});

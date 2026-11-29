@@ -58,6 +58,7 @@ export const ACTIONABLE_ERROR_CODES = Object.freeze([
   "access_denied",
   "canvas_deleted",
   "cli_unavailable",
+  "partial_sparse_clone",
 ]);
 export const TRANSIENT_ERROR_CODES = Object.freeze([
   "offline",
@@ -596,6 +597,17 @@ export function classifyBackgroundError(input) {
       kind: "actionable",
       code: "cli_unavailable",
       message: "Background architecture runner is unavailable in this environment. Run manual Update or install the CLI.",
+      actionLabel: "Update canvas",
+    };
+  }
+
+  // Blobless/partial sparse clone (e.g. `scalar clone` / `git clone --filter=blob:none --sparse`)
+  // would trigger lazy downloads of every blob outside the sparse cone on a full temp checkout.
+  if (codeHint === "partial_sparse_clone") {
+    return {
+      kind: "actionable",
+      code: "partial_sparse_clone",
+      message: "Auto-update needs a full clone (paused in blobless sparse clone to avoid downloading the whole repository).",
       actionLabel: "Update canvas",
     };
   }

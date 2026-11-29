@@ -433,6 +433,140 @@ export async function releaseCanvasLock(documentId, token, { homeDir = homedir()
   }
 }
 
+export const FETCH_LOCK_STALE_MS = 4 * 60 * 1000;
+
+function normalizeFetchLockRecord(raw, expectedDocumentId) {
+  let parsed;
+  try {
+    parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (expectedDocumentId && parsed.documentId !== expectedDocumentId) return null;
+  if (!Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+  if (typeof parsed.token !== "string" || !parsed.token.trim()) return null;
+  const startedMs = typeof parsed.startedAt === "string" ? Date.parse(parsed.startedAt) : Number.NaN;
+  if (!Number.isFinite(startedMs)) return null;
+  return {
+    documentId: parsed.documentId,
+    owner: typeof parsed.owner === "string" ? parsed.owner : "plugin",
+    pid: parsed.pid,
+    token: parsed.token,
+    repoRoot: typeof parsed.repoRoot === "string" ? parsed.repoRoot : null,
+    startedAt: parsed.startedAt,
+  };
+}
+
+export async function readFetchLock(
+  documentId,
+  {
+    homeDir = homedir(),
+    now = () => Date.now(),
+    isPidAlive = isProcessAlive,
+    staleMs = FETCH_LOCK_STALE_MS,
+  } = {}
+) {
+  if (!isDocumentId(documentId)) return { locked: false, stale: false, lock: null };
+  const { locksDir } = sharedArchitecturePaths(homeDir);
+  try {
+    const raw = await readBoundedText(join(locksDir, `fetch-${documentId}.json`));
+    if (!raw) return { locked: false, stale: true, lock: null };
+    const lock = normalizeFetchLockRecord(raw, documentId);
+    if (!lock) return { locked: false, stale: true, lock: null };
+    const startedMs = Date.parse(lock.startedAt);
+    const stale = !isPidAlive(lock.pid) || now() - startedMs >= staleMs;
+    return { locked: !stale, stale, lock };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { locked: false, stale: false, lock: null };
+    return { locked: false, stale: true, lock: null };
+  }
+}
+
+/**
+ * Acquires a per-repository fetch lock under `~/.unpaged/architecture/locks/`
+ * using `wx` (mode 0600) + pid/stale recovery so overlapping hooks never run
+ * concurrent `git fetch` downloads against the same repository.
+ */
+export async function acquireFetchLock(
+  documentId,
+  {
+    owner = "plugin",
+    repoRoot = null,
+    pid = process.pid,
+    homeDir = homedir(),
+    now = () => Date.now(),
+    isPidAlive = isProcessAlive,
+    staleMs = FETCH_LOCK_STALE_MS,
+  } = {}
+) {
+  if (!isDocumentId(documentId)) {
+    return { acquired: false, error: "invalid_document_id", lock: null };
+  }
+  const { locksDir } = sharedArchitecturePaths(homeDir);
+  await ensurePrivateDir(locksDir);
+  const lockPath = join(locksDir, `fetch-${documentId}.json`);
+  const token = randomBytes(16).toString("hex");
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const record = {
+      documentId,
+      owner,
+      pid,
+      token,
+      repoRoot,
+      startedAt: new Date(now()).toISOString(),
+    };
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+      } finally {
+        await handle.close();
+      }
+      return { acquired: true, lock: record, recoveredStale: attempt > 0 };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+
+    const existing = await readFetchLock(documentId, { homeDir, now, isPidAlive, staleMs });
+    if (existing.locked) {
+      return { acquired: false, lock: existing.lock, recoveredStale: false };
+    }
+
+    const staleAside = `${lockPath}.stale.${pid}-${randomBytes(4).toString("hex")}`;
+    try {
+      await rename(lockPath, staleAside);
+      await rm(staleAside, { force: true }).catch(() => {});
+    } catch (renameErr) {
+      if (renameErr?.code !== "ENOENT") {
+        const recheck = await readFetchLock(documentId, { homeDir, now, isPidAlive, staleMs });
+        if (recheck.locked) {
+          return { acquired: false, lock: recheck.lock, recoveredStale: false };
+        }
+      }
+    }
+  }
+
+  const finalCheck = await readFetchLock(documentId, { homeDir, now, isPidAlive, staleMs });
+  return { acquired: false, lock: finalCheck.lock, recoveredStale: false };
+}
+
+export async function releaseFetchLock(documentId, token, { homeDir = homedir() } = {}) {
+  if (!isDocumentId(documentId) || typeof token !== "string" || !token) return false;
+  const { locksDir } = sharedArchitecturePaths(homeDir);
+  const lockPath = join(locksDir, `fetch-${documentId}.json`);
+  try {
+    const raw = await readBoundedText(lockPath);
+    const current = normalizeFetchLockRecord(raw, documentId);
+    if (!current || current.token !== token) return false;
+    await rm(lockPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function queueFollowUp(
   documentId,
   { targetCommit, repoRoot = null, requestedBy = "plugin" } = {},

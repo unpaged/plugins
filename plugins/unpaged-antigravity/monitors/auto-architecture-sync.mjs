@@ -40,6 +40,7 @@ import {
 } from "./auto-architecture-core.mjs";
 import {
   acquireCanvasLock,
+  acquireFetchLock,
   consumeFollowUp,
   getOrCreateMachineId,
   isProcessAlive,
@@ -50,6 +51,7 @@ import {
   recordManualVerdict,
   refreshCanvasLock,
   releaseCanvasLock,
+  releaseFetchLock,
   setAutoUpdatePreference,
   sweepStaleLockedSessions,
   updateSharedState,
@@ -58,6 +60,7 @@ import {
   computeDeterministicDiff,
   createCleanCheckout,
   isCommitAncestor,
+  isPartialSparseClone,
   quietRemoteFetch,
   resolveFullCommit,
   resolveMergeBaseWithDefault,
@@ -171,7 +174,11 @@ export async function runAutoArchitectureSync(
   if (!retryActionable && state.error?.kind === "actionable") {
     return { ok: true, outcome: "paused_actionable_error", documentId, repoRoot, error: state.error, state };
   }
-  if (!immediate && isRetryBackoffActive(state.error, nowMs)) {
+  const fetchBackoffActive =
+    !immediate &&
+    state.error?.code === "git_fetch_timeout" &&
+    isRetryBackoffActive(state.error, nowMs);
+  if (!immediate && !fetchBackoffActive && isRetryBackoffActive(state.error, nowMs)) {
     return {
       ok: true,
       outcome: "backoff_waiting",
@@ -182,7 +189,67 @@ export async function runAutoArchitectureSync(
     };
   }
 
-  const fetched = await quietFetchFn(repoRoot, { gitRunner, skipRemote: skipRemoteFetch });
+  // In a blobless/partial sparse clone (e.g. `scalar clone`), stop before any
+  // fetch, diff, or full temp checkout so we never download blobs outside the
+  // engineer's sparse cone into their repository.
+  if (await isPartialSparseClone(repoRoot, { gitRunner })) {
+    const classified = classifyBackgroundError({ code: "partial_sparse_clone", source: "git" });
+    const errorRecord = {
+      kind: classified.kind,
+      code: classified.code,
+      message: classified.message,
+      at: new Date(now()).toISOString(),
+      retryAfter: null,
+      consecutiveFailures: 1,
+    };
+    await updateSharedState(
+      documentId,
+      (cur) => ({
+        ...cur,
+        lastOutcome: "attention_needed",
+        lastSummary: classified.message,
+        error: errorRecord,
+        pending: null,
+      }),
+      { homeDir, now, pid }
+    ).catch(() => {});
+    return {
+      ok: false,
+      outcome: "actionable_error",
+      documentId,
+      repoRoot,
+      error: errorRecord,
+    };
+  }
+
+  let fetched;
+  if (skipRemoteFetch || fetchBackoffActive) {
+    fetched = await quietFetchFn(repoRoot, { gitRunner, skipRemote: true });
+  } else {
+    const fetchLock = await acquireFetchLock(documentId, {
+      owner,
+      repoRoot,
+      pid,
+      homeDir,
+      now,
+      isPidAlive,
+    });
+    if (fetchLock.acquired) {
+      try {
+        fetched = await quietFetchFn(repoRoot, { gitRunner, skipRemote: false });
+      } finally {
+        await releaseFetchLock(documentId, fetchLock.lock.token, { homeDir }).catch(() => {});
+      }
+    } else {
+      // Another live process is already fetching this repository; skip duplicate
+      // remote download and proceed with the local refs.
+      fetched = await quietFetchFn(repoRoot, { gitRunner, skipRemote: true });
+    }
+  }
+
+  const keepSkippedFetchBackoff = (curError) =>
+    !fetched.fetched && curError?.code === "git_fetch_timeout" ? curError : null;
+
   if (fetched.fetchTimedOut) {
     const prevFailures = state.error?.kind === "transient" ? state.error.consecutiveFailures : 0;
     const consecutiveFailures = prevFailures + 1;
@@ -231,13 +298,13 @@ export async function runAutoArchitectureSync(
     (await isCommitAlreadyCovered(repoRoot, state.lastCheckedDefaultCommit, targetCommit, { gitRunner })) ||
     (await isCommitAlreadyCovered(repoRoot, state.verdict?.commit, targetCommit, { gitRunner }));
   if (locallyCovered) {
-    if (state.pending || state.error?.code === "git_fetch_timeout") {
+    if (state.pending || (fetched.fetched && state.error?.code === "git_fetch_timeout")) {
       await updateSharedState(
         documentId,
         (cur) => ({
           ...cur,
           pending: null,
-          error: cur.error?.code === "git_fetch_timeout" ? null : cur.error,
+          error: keepSkippedFetchBackoff(cur.error),
           defaultBranch: fetched.branchName || cur.defaultBranch,
         }),
         { homeDir, now, pid }
@@ -495,7 +562,7 @@ export async function runAutoArchitectureSync(
               lastSummary: `Already updated on canvas (${liveVerdict.commit}) · skipped at 0 usage`,
               verdict: settledVerdict,
               pending: cur.pending?.targetCommit === targetCommit ? null : cur.pending,
-              error: null,
+              error: keepSkippedFetchBackoff(cur.error),
             }),
             { homeDir, now, pid }
           );
@@ -581,7 +648,7 @@ export async function runAutoArchitectureSync(
               lastSummary: summary,
               verdict: nextVerdict,
               pending: cur.pending?.targetCommit === targetCommit ? null : cur.pending,
-              error: null,
+              error: keepSkippedFetchBackoff(cur.error),
             }),
             { homeDir, now, pid }
           );
@@ -753,7 +820,7 @@ export async function runAutoArchitectureSync(
                     lastSummary: summary,
                     verdict: reportedVerdict,
                     pending: cur.pending?.targetCommit === targetCommit ? null : cur.pending,
-                    error: null,
+                    error: keepSkippedFetchBackoff(cur.error),
                   }),
                   { homeDir, now, pid }
                 );

@@ -1978,10 +1978,10 @@ test("turning Auto-update off aborts an in-progress run cleanly without recordin
   });
 });
 
-test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a timed-out fetch", async () => {
+test("quietRemoteFetch uses a multi-minute fetch timeout, skips only remote fetch during backoff, and still processes local commits", async () => {
   await withTempDir(async (dir) => {
     const homeDir = join(dir, "home");
-    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
     let clockMs = Date.parse("2026-11-29T03:00:00.000Z");
     const now = () => clockMs;
     await setAutoUpdatePreference(
@@ -1990,6 +1990,7 @@ test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a t
       { homeDir, now }
     );
 
+    let currentOriginRef = baseCommit;
     const fetchTimeoutsSeen = [];
     let shouldTimeOut = true;
     const stubGitRunner = async (_cwd, args, opts = {}) => {
@@ -2003,9 +2004,10 @@ test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a t
         return { ok: true, code: 0, timedOut: false, stdout: "", stderr: "" };
       }
       if (args[0] === "rev-parse" && args.includes("--short")) {
-        return { ok: true, code: 0, stdout: `${baseCommit.slice(0, 7)}\n`, stderr: "" };
+        return { ok: true, code: 0, stdout: `${currentOriginRef.slice(0, 7)}\n`, stderr: "" };
       }
-      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${baseCommit}\n`, stderr: "" };
+      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${currentOriginRef}\n`, stderr: "" };
+      if (args[0] === "merge-base") return { ok: false, code: 1, stdout: "", stderr: "" };
       return { ok: false, code: 1, stdout: "", stderr: "" };
     };
 
@@ -2018,15 +2020,38 @@ test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a t
     assert.equal(fetchTimeoutsSeen[0], DEFAULT_FETCH_TIMEOUT_MS);
     assert.ok(fetchTimeoutsSeen[0] >= 120_000, "background git fetch timeout must allow multi-minute packs");
 
-    // 2. A second check 5 minutes later (next periodic tick, still inside 15m fetch-timeout backoff) must NOT run git fetch again.
+    // 2. A second check 5 minutes later (inside 15m backoff) skips remote fetch, uses local refs, and preserves the backoff record.
     clockMs += 5 * 60 * 1000;
     const second = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
     assert.equal(second.ok, true);
-    assert.equal(second.outcome, "backoff_waiting");
+    assert.equal(second.outcome, "already_up_to_date");
     assert.equal(fetchTimeoutsSeen.length, 1, "must not re-run git fetch while timeout backoff is active");
+    assert.equal(
+      (await readSharedState(DOC_1, { homeDir }))?.error?.code,
+      "git_fetch_timeout",
+      "must keep git_fetch_timeout backoff until a remote fetch actually succeeds"
+    );
 
-    // 3. After the 15-minute backoff expires, fetch runs again and clears the git_fetch_timeout error.
+    // 2b. Engineer's own `git fetch` advances local origin/main while backoff is active -> non-immediate check
+    // skips background git fetch AND still targets the new local commit immediately (no 15-60m hold!).
+    await writeFile(join(seedDir, "src", "pulled.ts"), "export const pulled = true;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: engineer pulled commit");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    git(cloneDir, "fetch", "--quiet", "origin");
+    currentOriginRef = git(cloneDir, "rev-parse", "refs/remotes/origin/main");
+
+    clockMs += 60 * 1000;
+    const localProgress = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
+    assert.equal(localProgress.ok, true);
+    assert.equal(localProgress.outcome, "coalescing");
+    assert.equal(localProgress.targetCommit, currentOriginRef);
+    assert.equal(fetchTimeoutsSeen.length, 1, "must still skip remote fetch while backoff is active");
+    assert.equal((await readSharedState(DOC_1, { homeDir }))?.error?.code, "git_fetch_timeout");
+
+    // 3. After the 15-minute backoff expires, fetch runs again, succeeds, and clears git_fetch_timeout.
     shouldTimeOut = false;
+    currentOriginRef = baseCommit;
     clockMs += 11 * 60 * 1000;
     const third = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
     assert.equal(third.ok, true);
@@ -2034,6 +2059,125 @@ test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a t
     assert.equal(fetchTimeoutsSeen.length, 2);
     const settledState = await readSharedState(DOC_1, { homeDir });
     assert.equal(settledState?.error, null);
+  });
+});
+
+test("per-repository fetch lock prevents overlapping checks from running duplicate git fetch downloads", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+
+    let fetchCalls = 0;
+    let notifyFetchStarted;
+    let releaseFetch;
+    const fetchStarted = new Promise((r) => {
+      notifyFetchStarted = r;
+    });
+    const fetchGate = new Promise((r) => {
+      releaseFetch = r;
+    });
+
+    const slowFetchRunner = async (_cwd, args) => {
+      if (args[0] === "remote") return { ok: true, code: 0, stdout: "origin\n", stderr: "" };
+      if (args[0] === "symbolic-ref") return { ok: true, code: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      if (args[0] === "fetch") {
+        fetchCalls += 1;
+        notifyFetchStarted();
+        await fetchGate;
+        return { ok: true, code: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (args[0] === "rev-parse" && args.includes("--short")) {
+        return { ok: true, code: 0, stdout: `${baseCommit.slice(0, 7)}\n`, stderr: "" };
+      }
+      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${baseCommit}\n`, stderr: "" };
+      return { ok: false, code: 1, stdout: "", stderr: "" };
+    };
+
+    // Start check #1; wait until it holds the per-repository fetch lock inside git fetch.
+    const firstPromise = runAutoArchitectureSync(cloneDir, { homeDir, gitRunner: slowFetchRunner });
+    await fetchStarted;
+    assert.equal(fetchCalls, 1);
+
+    // Start check #2 while check #1 is still fetching -> must skip git fetch and finish with local refs!
+    const secondRes = await runAutoArchitectureSync(cloneDir, { homeDir, gitRunner: slowFetchRunner });
+    assert.equal(secondRes.ok, true);
+    assert.equal(secondRes.outcome, "already_up_to_date");
+    assert.equal(fetchCalls, 1, "overlapping check must NOT start a second concurrent git fetch");
+
+    releaseFetch();
+    const firstRes = await firstPromise;
+    assert.equal(firstRes.ok, true);
+    assert.equal(firstRes.outcome, "already_up_to_date");
+  });
+});
+
+test("blobless sparse clone (scalar layout) stops with actionable error without downloading blobs outside the cone", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    const sparsePartial = join(dir, "blobless-sparse");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedDir, { recursive: true });
+
+    git(originDir, "init", "--bare", "--initial-branch=main");
+    git(dir, "--git-dir", originDir, "config", "uploadpack.allowFilter", "true");
+    git(seedDir, "init", "--initial-branch=main");
+    git(seedDir, "remote", "add", "origin", originDir);
+
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "services", "api"), { recursive: true });
+    await mkdir(join(seedDir, "services", "billing"), { recursive: true });
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "mono" }), "utf8");
+    await writeFile(join(seedDir, "services", "api", "index.ts"), "export const api = 1;\n", "utf8");
+    for (let i = 0; i < 20; i++) {
+      await writeFile(join(seedDir, "services", "billing", `ledger-${i}.ts`), `export const row${i} = "${"x".repeat(4096)}";\n`, "utf8");
+    }
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "chore: initial monorepo");
+    git(seedDir, "push", "--quiet", "-u", "origin", "main");
+    const baseSha = git(seedDir, "rev-parse", "HEAD");
+
+    const fileUrl = `file://${originDir.replace(/\\/g, "/")}`;
+    git(dir, "clone", "--quiet", "--filter=blob:none", "--sparse", fileUrl, sparsePartial);
+    git(sparsePartial, "sparse-checkout", "set", "services/api", ".unpaged");
+
+    // Teammate modifies a file outside the engineer's cone.
+    await writeFile(join(seedDir, "services", "billing", "ledger-0.ts"), `export const row0 = "${"y".repeat(4096)}";\n`, "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: update billing ledger");
+    git(seedDir, "push", "--quiet", "origin", "main");
+
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "mono", lastCheckedDefaultCommit: baseSha },
+      { homeDir }
+    );
+
+    const parseSizePack = (out) => {
+      const m = out.match(/^size-pack:\s*(\d+)/m);
+      return m ? Number(m[1]) : -1;
+    };
+    const sizePackBefore = parseSizePack(git(sparsePartial, "count-objects", "-v"));
+
+    const res = await runAutoArchitectureSync(sparsePartial, { homeDir, immediate: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.outcome, "actionable_error");
+    assert.equal(res.error?.code, "partial_sparse_clone");
+    assert.equal(res.error?.kind, "actionable");
+
+    const sizePackAfter = parseSizePack(git(sparsePartial, "count-objects", "-v"));
+    assert.equal(sizePackAfter, sizePackBefore, "must NOT download blobs outside the sparse cone into the user's repo");
+
+    // Subsequent background checks stay quietly paused instead of retrying.
+    const nextRes = await runAutoArchitectureSync(sparsePartial, { homeDir });
+    assert.equal(nextRes.ok, true);
+    assert.equal(nextRes.outcome, "paused_actionable_error");
   });
 });
 
