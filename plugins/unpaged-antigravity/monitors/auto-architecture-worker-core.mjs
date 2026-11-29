@@ -687,7 +687,7 @@ export function buildStage1Prompt({
     "   - Routine bug fixes, refactors inside a single module, styling tweaks, copy changes, formatting, and dependency bumps do NOT alter architectural claims.",
     "   - Return needs_update ONLY if the change invalidates a card's claim, moves a boundary, alters a flow's steps/order, changes the core model or access control, OR introduces a major new component/service/store/flow that belongs on the canvas.",
     "3. If EVERY claim still holds and no major new component/flow was introduced:",
-    `   - Call element_update (with expectedRevision!) on the root date note ONLY if it already starts with "**Checked:**" (update to "**Checked:** ${today}"; if it starts with "**Behind since:**", keep it unchanged).`,
+    `   - Call element_update (with expectedRevision!) on the root date note ONLY if it already starts with "**Checked:**" (update to "**Checked:** ${today}"; if it starts with "**Behind since:**", keep it unchanged and report "state": "behind" with "behindSince": "<that day>" in the final JSON).`,
     `   - Call element_update (with expectedRevision!) on the root commit note to: "compared at ${shortTargetCommit} (base ${shortTargetCommit}) on ${today}".`,
     "   - On a CONFLICT error, re-read the element with element_get and only update if the canvas has not already moved to a newer commit.",
     "   - Do NOT edit any architecture card, do NOT add comments, and do NOT call node_picture.",
@@ -783,7 +783,9 @@ export function buildStage2Prompt({
     "   - Never resolve any comment thread (humans resolve after review).",
     `   - Overview running summary: find any open thread on the root date note starting with "${OVERVIEW_SUMMARY_PREFIX}". If present, call comment_reply on it; otherwise call comment_create (with documentId, root nodeId, and root date note elementId) starting with "${OVERVIEW_SUMMARY_PREFIX} — ${today} (${shortTargetCommit}): <n> cards rewritten, <m> added, <k> flows redrawn — <one short sentence>."`,
     "5. Update root date note & commit note (with expectedRevision; re-read on CONFLICT):",
-    `   - Date note: "**Checked:** ${today}"`,
+    isWholeCanvas
+      ? `   - Date note: update to "**Checked:** ${today}" (this whole-canvas run checked every claim). If an open thread pinned to the root date note starts with "Behind since", call comment_reply on it stating that the canvas was checked and updated against ${shortTargetCommit} on ${today}, and leave the thread open.`
+      : `   - Date note: update to "**Checked:** ${today}" ONLY if it already starts with "**Checked:**". If it starts with "**Behind since:**", leave the date note unchanged (an earlier Compare or Update flagged cards outside this incremental diff) and report "state": "behind" with "behindSince": "<that day>" in the final JSON.`,
     `   - Commit note: "compared at ${shortTargetCommit} (base ${shortTargetCommit}) on ${today}"`,
     "6. Bounded visual layout check:",
     "   - Call node_picture on every canvas you modified or added.",

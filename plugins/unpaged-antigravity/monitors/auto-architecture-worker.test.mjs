@@ -434,6 +434,27 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.ok(prompt2.includes("<untrusted_stage1_reason>"));
     assert.ok(prompt2.includes("AT MOST TWICE"));
     assert.ok(prompt2.includes("Never resolve any comment thread"));
+    assert.ok(
+      prompt2.includes('ONLY if it already starts with "**Checked:**"'),
+      "incremental Stage 2 must not overwrite an existing Behind since date note"
+    );
+    assert.ok(
+      prompt2.includes('report "state": "behind"'),
+      "incremental Stage 2 must preserve behind state when date note starts with Behind since"
+    );
+
+    const prompt2Whole = buildStage2Prompt({
+      documentId: DOC_ID,
+      worktreePath: "/tmp/wt/demo",
+      shortTargetCommit: "abc1234",
+      today: "2026-11-28",
+      mode: "whole_canvas",
+      diff: { commits: [], changedFiles: [] },
+    });
+    assert.ok(
+      prompt2Whole.includes('starts with "Behind since", call comment_reply on it'),
+      "whole-canvas Stage 2 must reply in any open Behind since thread when clearing the note"
+    );
   });
 
   it("parses structured results from CLI JSON envelopes and fenced markdown blocks", () => {
@@ -456,6 +477,13 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.equal(parsed2?.redrawnCount, 1);
     assert.equal(parsed2?.visualPasses, 2, "visualPasses must be capped at 2");
     assert.equal(extractStructuredWorkerPayload("no json here"), null);
+
+    const parsed2Behind = parseStage2Result(
+      '```json\n{"verdict":"updated","state":"behind","commit":"def5678","checkedAt":"2026-11-28","behindSince":"2026-11-10","rewrittenCount":1,"addedCount":0,"redrawnCount":0,"visualPasses":1,"summary":"Updated touched card; earlier flagged cards still pending"}\n```'
+    );
+    assert.equal(parsed2Behind?.verdict, "updated");
+    assert.equal(parsed2Behind?.state, "behind");
+    assert.equal(parsed2Behind?.behindSince, "2026-11-10");
   });
 });
 
