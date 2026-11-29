@@ -26,10 +26,13 @@ const MAX_STORE_BYTES = 256 * 1024;
 const SAFE_CONV_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const LOCKED_SESSION_SWEEP_GRACE_MS = 24 * 60 * 60 * 1000;
 
+const SAFE_MACHINE_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
 export function sharedArchitecturePaths(homeDir = homedir()) {
   const rootDir = join(homeDir, SHARED_ARCH_DIR_RELATIVE);
   return {
     rootDir,
+    machineIdFile: join(rootDir, "machine-id"),
     reposDir: join(rootDir, "repos"),
     locksDir: join(rootDir, "locks"),
     followUpsDir: join(rootDir, "followups"),
@@ -38,6 +41,47 @@ export function sharedArchitecturePaths(homeDir = homedir()) {
     lockedSessionsDir: join(rootDir, "locked-sessions"),
     legacyGeminiArchDir: join(homeDir, ".gemini", "unpaged", "architecture"),
   };
+}
+
+/**
+ * Returns a stable random per-machine identifier stored at
+ * `~/.unpaged/architecture/machine-id` (mode 0600, shared by Claude Code and
+ * Antigravity on the same machine). Uses opaque random hex so no hostname or
+ * username is written onto shared team canvases.
+ */
+export async function getOrCreateMachineId({ homeDir = homedir() } = {}) {
+  const { rootDir, machineIdFile } = sharedArchitecturePaths(homeDir);
+  try {
+    const existing = (await readFile(machineIdFile, "utf8")).trim();
+    if (SAFE_MACHINE_ID.test(existing)) return existing;
+  } catch {
+    // Not created yet.
+  }
+  await ensurePrivateDir(rootDir);
+  const generated = randomBytes(8).toString("hex");
+  try {
+    const handle = await open(machineIdFile, "wx", 0o600);
+    try {
+      await handle.writeFile(`${generated}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+    return generated;
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      try {
+        const winner = (await readFile(machineIdFile, "utf8")).trim();
+        if (SAFE_MACHINE_ID.test(winner)) return winner;
+      } catch {
+        // Fall through to atomic overwrite of corrupt file.
+      }
+      const tmp = `${machineIdFile}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+      await writeFile(tmp, `${generated}\n`, { mode: 0o600 });
+      await rename(tmp, machineIdFile);
+      return generated;
+    }
+    throw err;
+  }
 }
 
 export function isProcessAlive(pid) {

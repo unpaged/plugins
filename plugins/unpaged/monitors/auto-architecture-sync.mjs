@@ -40,6 +40,7 @@ import {
 import {
   acquireCanvasLock,
   consumeFollowUp,
+  getOrCreateMachineId,
   isProcessAlive,
   mirrorLegacyGeminiVerdict,
   queueFollowUp,
@@ -315,6 +316,7 @@ export async function runAutoArchitectureSync(
     const freshState =
       (await readSharedState(documentId, { homeDir })) ??
       defaultSharedState(documentId, { title: pointer.title || basename(repoRoot) });
+    const machineId = await getOrCreateMachineId({ homeDir });
 
     if (
       (await isCommitAlreadyCovered(repoRoot, freshState.lastCheckedDefaultCommit, targetCommit, { gitRunner })) ||
@@ -349,8 +351,11 @@ export async function runAutoArchitectureSync(
         liveVerdict = liveCanvasDoc ? extractDocumentVerdict(documentId, liveCanvasDoc) : null;
       }
 
-      if (isPeerClaimFresh(liveVerdict?.updatingClaim, now())) {
-        const peerSummary = `Another machine is updating this canvas (${liveVerdict.updatingClaim.targetCommit}) · will re-check later`;
+      if (isPeerClaimFresh(liveVerdict?.updatingClaim, now(), { ownMachineId: machineId })) {
+        const peerSummary =
+          liveVerdict.updatingClaim.machineId === "manual"
+            ? `A manual update is updating this canvas (${liveVerdict.updatingClaim.targetCommit}) · will re-check later`
+            : `Another machine is updating this canvas (${liveVerdict.updatingClaim.targetCommit}) · will re-check later`;
         await updateSharedState(
           documentId,
           (cur) => ({
@@ -538,6 +543,7 @@ export async function runAutoArchitectureSync(
               const workerResult = await runWorker({
                 documentId,
                 repoRoot,
+                machineId,
                 worktreePath: checkout.path,
                 usedTempWorktree: checkout.isTemp,
                 pointer,

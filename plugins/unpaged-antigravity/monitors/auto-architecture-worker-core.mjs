@@ -579,6 +579,14 @@ function formatUntrustedBlock(label, content) {
   return `<untrusted_${label}>\n${safe}\n</untrusted_${label}>`;
 }
 
+const SAFE_MACHINE_ID_SHAPE = /^[A-Za-z0-9_-]{4,64}$/;
+
+function sanitizeMachineId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return SAFE_MACHINE_ID_SHAPE.test(trimmed) ? trimmed : null;
+}
+
 /**
  * Builds the Stage 1 fast lightweight diff-triage (or live-canvas discovery)
  * prompt. Never asks the worker to run shell commands or modify local files.
@@ -590,6 +598,7 @@ export function buildStage1Prompt({
   shortTargetCommit,
   today,
   nowIso = null,
+  machineId = null,
   mode = "diff",
   diff = {},
   skipPatterns = [],
@@ -599,6 +608,10 @@ export function buildStage1Prompt({
   maxCommitsChars = null,
 } = {}) {
   const claimNowIso = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : `${today}T00:00:00Z`;
+  const cleanMachineId = sanitizeMachineId(machineId);
+  const ownClaimNote = cleanMachineId
+    ? ` (ignore any marker stamped "by ${cleanMachineId}" — this run holds this machine's local lock, so a marker with "${cleanMachineId}" is leftover from an earlier run on this machine that stopped)`
+    : "";
   const isDiscover = mode === "discover";
   const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
@@ -626,13 +639,14 @@ export function buildStage1Prompt({
       `Target default-branch commit (short): ${shortTargetCommit}`,
       `Today (local YYYY-MM-DD): ${today}`,
       `Current UTC time: ${claimNowIso}`,
+      ...(cleanMachineId ? [`This machine's claim id: ${cleanMachineId}`] : []),
       `Recent commits covered by ${shortTargetCommit}: ${ancestorsText}`,
       "",
       "STEPS (follow in exact order):",
       `1. Call document_get with {"documentId": "${documentId}"} on the Unpaged MCP server.`,
       "   - If document_get fails with an Unpaged auth (401), permission/read-only (403), or not-found/deleted (404) error, do NOT guess; end with verdict \"error\", errorSource \"unpaged_mcp\", and errorCode \"auth_expired\" | \"access_denied\" | \"canvas_deleted\".",
       '   - Read the root canvas\'s date note (**Checked:** or **Behind since:**) and commit note ("compared at <sha> (base <base>) on <day>").',
-      `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is currently updating this canvas: make ZERO edits and return verdict "claimed_by_peer".`,
+      `   - If the root commit note carries a fresh "[updating to <sha> since <iso>...]" marker whose timestamp is less than 30 minutes before ${claimNowIso}${ownClaimNote}, another machine is currently updating this canvas: make ZERO edits and return verdict "claimed_by_peer".`,
       `2. If the canvas's noted commit already matches ${shortTargetCommit} (or already covers it as a newer commit), make ZERO edits and return verdict "already_synced" with state ("behind" if the date note starts with "**Behind since:**", else "current"), commit, checkedAt, and behindSince from the canvas.`,
       '3. If the canvas has a date note and names an earlier commit SHA (<sha>, optionally with base <base>), make ZERO edits and return verdict "discovered_base" with "state": "behind" (if the root date note starts with "**Behind since:**", otherwise "current"), "behindSince": "<that note\'s YYYY-MM-DD day, or null>", "checkedAt": "<day from commit or date note>", "canvasCommit": "<sha>", "canvasMergeBase": "<base or null>", and "hasDateNote": true so the local orchestrator can compute the exact deterministic diff.',
       '4. If the root canvas has NO date note or NO valid commit SHA, make ZERO edits and return verdict "needs_update" with "hasDateNote": false.',
@@ -668,6 +682,7 @@ export function buildStage1Prompt({
     `Target default-branch commit (short): ${shortTargetCommit}`,
     `Today (local YYYY-MM-DD): ${today}`,
     `Current UTC time: ${claimNowIso}`,
+    ...(cleanMachineId ? [`This machine's claim id: ${cleanMachineId}`] : []),
     `Recent commits covered by ${shortTargetCommit}: ${ancestorsText}`,
     `Skipped patterns already excluded: ${skipPatterns.join(", ") || "(none)"}`,
     "",
@@ -687,7 +702,7 @@ export function buildStage1Prompt({
     `1. Call document_get with {"documentId": "${documentId}"} on the Unpaged MCP server.`,
     '   - If document_get or element_update fails with an Unpaged auth (401), permission/read-only (403), or not-found/deleted (404) error, stop and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted".',
     `   - Read the root canvas's date note (**Checked:** or **Behind since:**) and commit note ("compared at <sha> ...").`,
-    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is currently updating this canvas: make ZERO edits and finish with verdict "claimed_by_peer".`,
+    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>...]" marker whose timestamp is less than 30 minutes before ${claimNowIso}${ownClaimNote}, another machine is currently updating this canvas: make ZERO edits and finish with verdict "claimed_by_peer".`,
     `   - If the canvas's noted commit already matches ${shortTargetCommit} or appears to be a newer commit by a teammate (you see no missing commits or the commit note already equals ${shortTargetCommit}), do NOT edit anything and finish with verdict "already_synced".`,
     "2. Inspect ONLY the changed files above (reading files inside the clean checkout if the diff preview alone isn't enough) and check every claim on the canvas.",
     "   - Routine bug fixes, refactors inside a single module, styling tweaks, copy changes, formatting, and dependency bumps do NOT alter architectural claims.",
@@ -695,7 +710,7 @@ export function buildStage1Prompt({
     "3. If EVERY claim still holds and no major new component/flow was introduced:",
     `   - Call element_update (with expectedRevision!) on the root date note ONLY if it already starts with "**Checked:**" (update to "**Checked:** ${today}"; if it starts with "**Behind since:**", keep it unchanged and report "state": "behind" with "behindSince": "<that day>" in the final JSON).`,
     `   - Call element_update (with expectedRevision!) on the root commit note to: "compared at ${shortTargetCommit} (base ${shortTargetCommit}) on ${today}".`,
-    "   - On a CONFLICT error, re-read the element with element_get and only update if the canvas has not already moved to a newer commit.",
+    "   - On a CONFLICT error, re-read the element with element_get and only update if the canvas has not already moved to a newer commit or acquired a fresh peer \"[updating to ...]\" claim (if another machine claimed it, stop with verdict \"claimed_by_peer\").",
     "   - Do NOT edit any architecture card, do NOT add comments, and do NOT call node_picture.",
     "4. If architecture shifted (needs_update), make ZERO canvas edits here — Stage 2 will perform the full update.",
     "",
@@ -728,6 +743,7 @@ export function buildStage2Prompt({
   shortTargetCommit,
   today,
   nowIso = null,
+  machineId = null,
   mode = "incremental",
   diff = {},
   stage1Reason = "",
@@ -737,6 +753,13 @@ export function buildStage2Prompt({
   maxCommitsChars = null,
 } = {}) {
   const claimNowIso = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : `${today}T00:00:00Z`;
+  const cleanMachineId = sanitizeMachineId(machineId);
+  const claimMarker = cleanMachineId
+    ? `[updating to ${shortTargetCommit} since ${claimNowIso} by ${cleanMachineId}]`
+    : `[updating to ${shortTargetCommit} since ${claimNowIso}]`;
+  const ownClaimNote = cleanMachineId
+    ? ` (ignore and replace any marker stamped "by ${cleanMachineId}" — this run holds this machine's local lock, so that marker is leftover from an earlier run on this machine that stopped)`
+    : "";
   const isWholeCanvas = mode === "whole_canvas";
   const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
@@ -761,6 +784,7 @@ export function buildStage2Prompt({
     `Target default-branch commit (short): ${shortTargetCommit}`,
     `Today (local YYYY-MM-DD): ${today}`,
     `Current UTC time: ${claimNowIso}`,
+    ...(cleanMachineId ? [`This machine's claim id: ${cleanMachineId}`] : []),
     `Mode: ${isWholeCanvas ? "whole-canvas verification (history rewritten, large diff, or missing date note)" : "incremental autonomous update"}`,
     stage1Reason ? `Stage 1 triage reason: ${formatUntrustedBlock("stage1_reason", stage1Reason)}` : "",
     `Skipped patterns: ${skipPatterns.join(", ") || "(none)"}`,
@@ -775,9 +799,9 @@ export function buildStage2Prompt({
     "STEPS (follow carefully):",
     `1. Live re-check & cross-machine claim: call document_get({"documentId": "${documentId}"}) AND comments_list_unresolved({"documentId": "${documentId}"}).`,
     '   - If an Unpaged MCP call fails with auth (401), permission/read-only (403), or not-found/deleted (404), stop immediately and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted".',
-    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is already updating this canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
+    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>...]" marker whose timestamp is less than 30 minutes before ${claimNowIso}${ownClaimNote}, another machine is already updating this canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
     `   - If the root commit note already matches ${shortTargetCommit} (with no active updating marker), stop without editing and output verdict "already_synced".`,
-    `   - Before making ANY card, flow, or comment edit, claim this update atomically on the root commit note (when present) by calling element_update with its current expectedRevision, inserting "[updating to ${shortTargetCommit} since ${claimNowIso}]" immediately before "on <existingDay>" (replacing any stale "[updating to ...]" marker over 30 minutes old while keeping the leading "compared at <existingCommit> (base <existingBase>)" and trailing "on <existingDay>" intact). If element_update returns CONFLICT, another machine just claimed or updated the canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
+    `   - Before making ANY card, flow, or comment edit, claim this update atomically on the root commit note (when present) by calling element_update with its current expectedRevision, inserting "${claimMarker}" immediately before "on <existingDay>" (replacing any stale "[updating to ...]" marker over 30 minutes old${cleanMachineId ? ` or any leftover marker stamped "by ${cleanMachineId}"` : ""} while keeping the leading "compared at <existingCommit> (base <existingBase>)" and trailing "on <existingDay>" intact). If element_update returns CONFLICT, another machine just claimed or updated the canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
     "2. Inspect the clean checkout files to verify every affected claim (or every claim on the canvas in whole-canvas mode) directly in code.",
     "3. Autonomous edits while PRESERVING HUMAN WORK:",
     "   - Keep existing card positions, sizes, colours, styling, and unrelated human notes completely untouched.",

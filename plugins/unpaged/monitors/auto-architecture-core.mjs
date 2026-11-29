@@ -746,21 +746,37 @@ export const PEER_CLAIM_MAX_AGE_MS = LOCK_MAX_AGE_MS;
  */
 export function parseUpdatingClaim(text) {
   if (typeof text !== "string") return null;
-  const match = text.match(/\[updating\s+to\s+([0-9a-f]{7,40})\s+since\s+([^\]]+)\]/i);
+  const match = text.match(
+    /\[updating\s+to\s+([0-9a-f]{7,40})\s+since\s+([^\s\]]+)(?:\s+by\s+([A-Za-z0-9_-]{4,64}))?\]/i
+  );
   if (!match) return null;
   const targetCommit = validCommit(match[1]);
   const claimedAt = validIsoTimestamp(match[2].trim());
   if (!targetCommit || !claimedAt) return null;
-  return { targetCommit, claimedAt };
+  const machineId = typeof match[3] === "string" && match[3].trim() ? match[3].trim() : null;
+  return { targetCommit, claimedAt, machineId };
 }
 
-export function isPeerClaimFresh(claim, nowMs = Date.now(), maxAgeMs = PEER_CLAIM_MAX_AGE_MS) {
+export function isPeerClaimFresh(claim, nowMs = Date.now(), maxAgeOrOpts = PEER_CLAIM_MAX_AGE_MS) {
   if (!claim || typeof claim !== "object") return false;
+  const opts =
+    typeof maxAgeOrOpts === "number"
+      ? { maxAgeMs: maxAgeOrOpts, ownMachineId: null }
+      : {
+          maxAgeMs: maxAgeOrOpts?.maxAgeMs ?? PEER_CLAIM_MAX_AGE_MS,
+          ownMachineId: maxAgeOrOpts?.ownMachineId ?? null,
+        };
+  // A run only checks this while holding this machine's local canvas lock, so a
+  // claim stamped with this machine's own id is always a leftover from an
+  // earlier run on this machine that failed or was interrupted.
+  if (opts.ownMachineId && claim.machineId && claim.machineId === opts.ownMachineId) {
+    return false;
+  }
   const claimedMs = Date.parse(claim.claimedAt || "");
   if (!Number.isFinite(claimedMs)) return false;
   const age = nowMs - claimedMs;
   // Allow up to 2 minutes of small clock skew between teammates' machines.
-  return age >= -2 * 60 * 1000 && age < maxAgeMs;
+  return age >= -2 * 60 * 1000 && age < opts.maxAgeMs;
 }
 
 /**

@@ -40,6 +40,7 @@ import {
   runClaudeHeadless,
 } from "./auto-architecture-worker.mjs";
 import {
+  getOrCreateMachineId,
   inspectLockedSession,
   readCanvasLock,
   readLockedSession,
@@ -427,6 +428,8 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       worktreePath: "/tmp/wt/demo",
       shortTargetCommit: "abc1234",
       today: "2026-11-28",
+      nowIso: "2026-11-28T12:00:00.000Z",
+      machineId: "0123456789abcdef",
       mode: "incremental",
       stage1Reason: injection,
       diff: { commits: [{ sha: "abc1234", subject: "add worker" }], changedFiles: ["src/worker.js"] },
@@ -441,6 +444,14 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.ok(
       prompt2.includes('report "state": "behind"'),
       "incremental Stage 2 must preserve behind state when date note starts with Behind since"
+    );
+    assert.ok(
+      prompt2.includes("[updating to abc1234 since 2026-11-28T12:00:00.000Z by 0123456789abcdef]"),
+      "Stage 2 claim marker must include this machine's opaque id"
+    );
+    assert.ok(
+      prompt2.includes('ignore and replace any marker stamped "by 0123456789abcdef"'),
+      "Stage 2 must recover from a leftover marker stamped with its own machine id"
     );
 
     const prompt2Whole = buildStage2Prompt({
@@ -467,6 +478,7 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       shortTargetCommit: "abc1234",
       today: "2026-11-28",
       nowIso: "2026-11-28T12:00:00.000Z",
+      machineId: "0123456789abcdef",
       mode: "discover",
     });
     assert.ok(
@@ -476,6 +488,25 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.ok(
       discoverPrompt.includes('return verdict "claimed_by_peer"'),
       "discover must yield with claimed_by_peer when a fresh peer updating claim is present"
+    );
+    assert.ok(
+      discoverPrompt.includes('ignore any marker stamped "by 0123456789abcdef"'),
+      "Stage 1 discover must ignore leftover markers stamped with this machine's own id"
+    );
+
+    const diffWithMachine = buildStage1Prompt({
+      documentId: DOC_ID,
+      worktreePath: "/tmp/wt/demo",
+      shortTargetCommit: "abc1234",
+      today: "2026-11-28",
+      nowIso: "2026-11-28T12:00:00.000Z",
+      machineId: "0123456789abcdef",
+      mode: "diff",
+      diff: { commits: [{ sha: "abc1234", subject: "feat: api" }], changedFiles: ["src/api.js"] },
+    });
+    assert.ok(
+      diffWithMachine.includes('ignore any marker stamped "by 0123456789abcdef"'),
+      "Stage 1 diff must ignore leftover markers stamped with this machine's own id"
     );
   });
 
@@ -624,9 +655,14 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
       const worker = createTwoStageWorker({
         runtime: "agy",
         homeDir,
-        execFn: async (file, args) => {
+        execFn: async (file, args, opts) => {
           const lockSnap = await readCanvasLock(DOC_ID, { homeDir });
-          stagesObserved.push({ file, lockStage: lockSnap.lock?.stage, settings: JSON.parse(args[args.indexOf("--settings") + 1]) });
+          stagesObserved.push({
+            file,
+            lockStage: lockSnap.lock?.stage,
+            settings: JSON.parse(args[args.indexOf("--settings") + 1]),
+            stdinText: opts?.stdinText || "",
+          });
           if (stagesObserved.length === 1) {
             return {
               ok: true,
@@ -656,12 +692,15 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
         runWorker: worker,
       });
 
+      const machineId = await getOrCreateMachineId({ homeDir });
       assert.equal(res.ok, true);
       assert.equal(res.outcome, "updated");
       assert.equal(stagesObserved.length, 2);
       assert.equal(stagesObserved[0].file, "agy");
       assert.equal(stagesObserved[0].lockStage, "stage1");
       assert.equal(stagesObserved[1].lockStage, "stage2");
+      assert.ok(stagesObserved[0].stdinText.includes(`by ${machineId}`), "Stage 1 prompt must carry this machine's claim id");
+      assert.ok(stagesObserved[1].stdinText.includes(`by ${machineId}`), "Stage 2 prompt must carry this machine's claim id");
       assert.equal(stagesObserved[0].settings.permissions.allow.includes("mcp(unpaged_unpaged/element_create)"), false);
       assert.equal(stagesObserved[1].settings.permissions.allow.includes("mcp(unpaged_unpaged/element_create)"), true);
       assert.equal(res.workerResult.stats.addedCount, 1);

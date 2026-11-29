@@ -30,6 +30,7 @@ import {
 import {
   acquireCanvasLock,
   consumeFollowUp,
+  getOrCreateMachineId,
   queueFollowUp,
   readCanvasLock,
   readSharedState,
@@ -1356,12 +1357,32 @@ test("detached background check spawn options set windowsHide: true so Windows n
   assert.equal(opts.cwd, "/tmp/repo");
 });
 
-test("cross-machine updating claim keeps commit note parseable and prevents duplicate teammate Stage 2 runs", async () => {
-  const claimNote = "compared at 13d3fb2 (base 13d3fb2) [updating to a69da80 since 2026-11-29T00:10:00.000Z] on 2026-11-28";
+test("cross-machine updating claim keeps commit note parseable, prevents duplicate teammate Stage 2 runs, and lets a machine recover from its own leftover claim", async () => {
+  const legacyNote = "compared at 13d3fb2 (base 13d3fb2) [updating to a69da80 since 2026-11-29T00:10:00.000Z] on 2026-11-28";
+  const parsedLegacy = parseUpdatingClaim(legacyNote);
+  assert.deepEqual(parsedLegacy, { targetCommit: "a69da80", claimedAt: "2026-11-29T00:10:00.000Z", machineId: null });
+  assert.equal(isPeerClaimFresh(parsedLegacy, Date.parse("2026-11-29T00:25:00.000Z")), true);
+  assert.equal(isPeerClaimFresh(parsedLegacy, Date.parse("2026-11-29T00:45:00.000Z")), false);
+
+  const claimNote = "compared at 13d3fb2 (base 13d3fb2) [updating to a69da80 since 2026-11-29T00:10:00.000Z by deadbeefcafebabe] on 2026-11-28";
   const parsedClaim = parseUpdatingClaim(claimNote);
-  assert.deepEqual(parsedClaim, { targetCommit: "a69da80", claimedAt: "2026-11-29T00:10:00.000Z" });
-  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:25:00.000Z")), true);
-  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:45:00.000Z")), false);
+  assert.deepEqual(parsedClaim, {
+    targetCommit: "a69da80",
+    claimedAt: "2026-11-29T00:10:00.000Z",
+    machineId: "deadbeefcafebabe",
+  });
+  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:25:00.000Z"), { ownMachineId: "0123456789abcdef" }), true);
+  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:25:00.000Z"), { ownMachineId: "deadbeefcafebabe" }), false);
+
+  const manualClaim = parseUpdatingClaim(
+    "compared at 13d3fb2 (base 13d3fb2) [updating to a69da80 since 2026-11-29T00:10:00.000Z by manual] on 2026-11-28"
+  );
+  assert.deepEqual(manualClaim, {
+    targetCommit: "a69da80",
+    claimedAt: "2026-11-29T00:10:00.000Z",
+    machineId: "manual",
+  });
+  assert.equal(isPeerClaimFresh(manualClaim, Date.parse("2026-11-29T00:25:00.000Z"), { ownMachineId: "0123456789abcdef" }), true);
 
   const liveVerdict = extractDocumentVerdict(DOC_1, {
     id: DOC_1,
@@ -1383,9 +1404,17 @@ test("cross-machine updating claim keeps commit note parseable and prevents dupl
   assert.deepEqual(liveVerdict?.updatingClaim, parsedClaim);
 
   // Two machines (separate HOMEs + clones): while Ana's claim is fresh, Ben yields with peer_updating
-  // without marking the commit checked; once Ana finishes, Ben skips at zero edits.
+  // without marking the commit checked; Ben's OWN leftover claim recovers immediately after a failed Stage 2.
   await withTempDir(async (dir) => {
     const benHome = join(dir, "ben-home");
+    const benMachineId = await getOrCreateMachineId({ homeDir: benHome });
+    assert.match(benMachineId, /^[0-9a-f]{16}$/);
+    assert.equal(await getOrCreateMachineId({ homeDir: benHome }), benMachineId, "machineId must persist stably");
+    if (process.platform !== "win32") {
+      const idStat = await stat(sharedArchitecturePaths(benHome).machineIdFile);
+      assert.equal(idStat.mode & 0o777, 0o600);
+    }
+
     const { seedDir, cloneDir: benClone, baseCommit } = await setupBareOriginAndClone(dir);
     let clockMs = Date.parse("2026-11-29T00:15:00.000Z");
     const now = () => clockMs;
@@ -1425,7 +1454,7 @@ test("cross-machine updating claim keeps commit note parseable and prevents dupl
                 { properties: { text: "**Checked:** 2026-11-28" } },
                 {
                   properties: {
-                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z] on 2026-11-28`,
+                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z by deadbeefcafebabe] on 2026-11-28`,
                   },
                 },
               ],
@@ -1444,20 +1473,8 @@ test("cross-machine updating claim keeps commit note parseable and prevents dupl
     const benStateDuring = await readSharedState(DOC_1, { homeDir: benHome });
     assert.equal(benStateDuring?.lastCheckedDefaultCommit, baseCommit, "must NOT mark commit checked while peer is updating");
 
-    // 2. Worker-returned peer_updating (e.g. CONFLICT when claiming) also keeps baseCommit unchecked.
-    const conflictRun = await runAutoArchitectureSync(benClone, {
-      homeDir: benHome,
-      now,
-      immediate: true,
-      runWorker: async () => ({ outcome: "peer_updating", summary: "Peer won expectedRevision claim" }),
-    });
-    assert.equal(conflictRun.outcome, "peer_updating");
-    const benStateAfterConflict = await readSharedState(DOC_1, { homeDir: benHome });
-    assert.equal(benStateAfterConflict?.lastCheckedDefaultCommit, baseCommit);
-
-    // 3. Stale claim (>30m old after a crash) lets Ben take over cleanly!
-    clockMs = Date.parse("2026-11-29T00:50:00.000Z");
-    const staleTakeover = await runAutoArchitectureSync(benClone, {
+    // 1b. A manual update's fresh claim ("by manual") also makes Auto-update yield instead of colliding.
+    const whileManualClaimed = await runAutoArchitectureSync(benClone, {
       homeDir: benHome,
       now,
       immediate: true,
@@ -1473,7 +1490,112 @@ test("cross-machine updating claim keeps commit note parseable and prevents dupl
                 { properties: { text: "**Checked:** 2026-11-28" } },
                 {
                   properties: {
-                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z] on 2026-11-28`,
+                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z by manual] on 2026-11-28`,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      runWorker: async () => {
+        benWorkerCalls += 1;
+        return { outcome: "updated" };
+      },
+    });
+    assert.equal(whileManualClaimed.outcome, "peer_updating");
+    assert.equal(benWorkerCalls, 0);
+
+    // 2. Worker-returned peer_updating (e.g. CONFLICT when claiming) also keeps baseCommit unchecked.
+    const conflictRun = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      runWorker: async () => ({ outcome: "peer_updating", summary: "Peer won expectedRevision claim" }),
+    });
+    assert.equal(conflictRun.outcome, "peer_updating");
+    const benStateAfterConflict = await readSharedState(DOC_1, { homeDir: benHome });
+    assert.equal(benStateAfterConflict?.lastCheckedDefaultCommit, baseCommit);
+
+    // 2b. Single-machine failure recovery: Ben's own Stage 2 fails after writing its own machineId claim;
+    // 5 minutes later on the SAME HOME (well inside 30 min), Ben ignores its own leftover marker and succeeds.
+    const seenMachineIds = [];
+    const failedOwnRun = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      runWorker: async (ctx) => {
+        seenMachineIds.push(ctx.machineId);
+        return { outcome: "error", error: { code: "transient_error", message: "API 529 overloaded", source: "ai_runtime" } };
+      },
+    });
+    assert.equal(failedOwnRun.outcome, "transient_error");
+    assert.equal(seenMachineIds[0], benMachineId);
+
+    clockMs = Date.parse("2026-11-29T00:20:00.000Z"); // only 5 minutes later (< 30m TTL!)
+    let retryWorkerRan = false;
+    const ownRecovery = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      force: true,
+      fetchLiveCanvas: async () => ({
+        document: {
+          id: DOC_1,
+          title: "demo-app",
+          rootNodeId: "r",
+          nodes: [
+            {
+              id: "r",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-28" } },
+                {
+                  properties: {
+                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:15:00.000Z by ${benMachineId}] on 2026-11-28`,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      runWorker: async (ctx) => {
+        retryWorkerRan = true;
+        assert.equal(ctx.machineId, benMachineId);
+        return {
+          outcome: "updated",
+          verdict: { state: "current", checkedAt: "2026-11-29", commit: ctx.shortTargetCommit, mergeBase: ctx.shortTargetCommit },
+        };
+      },
+    });
+    assert.equal(retryWorkerRan, true, "same machine must not block itself on its own leftover claim");
+    assert.equal(ownRecovery.outcome, "updated");
+
+    // 3. Stale peer claim (>30m old after another machine crashed) also lets Ben take over on a new commit!
+    await writeFile(join(seedDir, "src", "billing.ts"), "export const billing = true;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add billing service");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const mergeHead2 = git(seedDir, "rev-parse", "HEAD");
+
+    clockMs = Date.parse("2026-11-29T01:05:00.000Z");
+    const staleTakeover = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      fetchLiveCanvas: async () => ({
+        document: {
+          id: DOC_1,
+          title: "demo-app",
+          rootNodeId: "r",
+          nodes: [
+            {
+              id: "r",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-29" } },
+                {
+                  properties: {
+                    text: `compared at ${mergeHead.slice(0, 7)} (base ${mergeHead.slice(0, 7)}) [updating to ${mergeHead2.slice(0, 7)} since 2026-11-29T00:25:00.000Z by deadbeefcafebabe] on 2026-11-29`,
                   },
                 },
               ],
@@ -1488,7 +1610,7 @@ test("cross-machine updating claim keeps commit note parseable and prevents dupl
     });
     assert.equal(staleTakeover.outcome, "updated");
     const benStateAfterTakeover = await readSharedState(DOC_1, { homeDir: benHome });
-    assert.equal(benStateAfterTakeover?.lastCheckedDefaultCommit, mergeHead);
+    assert.equal(benStateAfterTakeover?.lastCheckedDefaultCommit, mergeHead2);
   });
 });
 
