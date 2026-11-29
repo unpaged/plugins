@@ -42,15 +42,19 @@ function normalizeCandidatePath(entry) {
   return trimmed;
 }
 
-export function spawnDetachedAutoCheck(repoRoot, { owner = "antigravity", runner = "antigravity-desktop" } = {}) {
+export function spawnDetachedAutoCheck(
+  repoRoot,
+  { owner = "antigravity", runner = "antigravity-desktop", spawnFn = spawn } = {}
+) {
   try {
-    const child = spawn(
+    const child = spawnFn(
       process.execPath,
       [SYNC_SCRIPT, "check", repoRoot, "--owner", owner, "--runner", runner],
       {
         cwd: repoRoot,
         detached: true,
         stdio: "ignore",
+        windowsHide: true,
         env: process.env,
       }
     );

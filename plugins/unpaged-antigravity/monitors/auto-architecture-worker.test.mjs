@@ -33,6 +33,7 @@ import {
 } from "./auto-architecture-worker-core.mjs";
 import { classifyBackgroundError } from "./auto-architecture-core.mjs";
 import {
+  buildCliSpawnOptions,
   createTwoStageWorker,
   runAgyHeadless,
   runAntigravityDesktopConversation,
@@ -151,6 +152,10 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     });
     assert.ok(withMcpCfg.includes("--mcp-config"));
     assert.equal(withMcpCfg.includes("--plugin-dir"), false);
+
+    const cliSpawnOpts = buildCliSpawnOptions({ cwd: "/tmp/wt/demo", env: { FOO: "bar" } });
+    assert.equal(cliSpawnOpts.windowsHide, true);
+    assert.equal(cliSpawnOpts.cwd, "/tmp/wt/demo");
 
     const s2Args = buildClaudeWorkerArgs({ stage: "stage2", settings });
     const s2Allowed = s2Args[s2Args.indexOf("--allowedTools") + 1].split(",");

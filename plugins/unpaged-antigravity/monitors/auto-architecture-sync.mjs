@@ -770,6 +770,16 @@ async function resolveSeedVerdict(repoRoot, pointer, flags) {
   };
 }
 
+export function buildDetachedCheckSpawnOptions(target, { env = process.env } = {}) {
+  return {
+    cwd: target,
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env,
+  };
+}
+
 async function runCli() {
   const [verb, ...rest] = process.argv.slice(2);
   const { positionals, flags } = parseCliFlags(rest);
@@ -784,12 +794,7 @@ async function runCli() {
       if (flags.retry) forwarded.push("--retry");
       if (flags.skipRemote) forwarded.push("--skip-remote");
       if (flags.prepareOnly) forwarded.push("--prepare-only");
-      const child = spawn(process.execPath, forwarded, {
-        cwd: target,
-        detached: true,
-        stdio: "ignore",
-        env: process.env,
-      });
+      const child = spawn(process.execPath, forwarded, buildDetachedCheckSpawnOptions(target));
       child.unref();
       process.stdout.write(`${JSON.stringify({ spawned: true, pid: child.pid ?? null })}\n`);
       return 0;

@@ -43,7 +43,7 @@ import {
   resolveDefaultBranch,
   sweepOrphanWorktrees,
 } from "./auto-architecture-git.mjs";
-import { runAutoArchitectureSync } from "./auto-architecture-sync.mjs";
+import { buildDetachedCheckSpawnOptions, runAutoArchitectureSync } from "./auto-architecture-sync.mjs";
 
 const DOC_1 = "21655eba-fa32-4a7d-8249-4ee28c8f1157";
 const CORE_PATH = fileURLToPath(new URL("./auto-architecture-core.mjs", import.meta.url));
@@ -1225,8 +1225,19 @@ test("blobless partial clones retry transient git diff failures instead of skipp
     await mkdir(join(seedDir, "src"), { recursive: true });
 
     git(bareDir, "init", "--bare", "--initial-branch=main");
-    git(bareDir, "config", "uploadpack.allowFilter", "true");
-    git(bareDir, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const bareGitConfig = (...cfgArgs) =>
+      execFileSync("git", ["--git-dir", bareDir, "config", ...cfgArgs], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+    bareGitConfig("uploadpack.allowFilter", "true");
+    bareGitConfig("uploadpack.allowAnySHA1InWant", "true");
 
     git(seedDir, "init", "--initial-branch=main");
     await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "partial-app" }), "utf8");
@@ -1333,6 +1344,14 @@ test("blobless partial clones retry transient git diff failures instead of skipp
     assert.equal(sshPartialJson.targetCommit, bHead);
     assert.deepEqual(sshPartialJson.diff.changedFiles, ["src/b.ts"]);
   });
+});
+
+test("detached background check spawn options set windowsHide: true so Windows never flashes console windows", () => {
+  const opts = buildDetachedCheckSpawnOptions("/tmp/repo");
+  assert.equal(opts.detached, true);
+  assert.equal(opts.stdio, "ignore");
+  assert.equal(opts.windowsHide, true);
+  assert.equal(opts.cwd, "/tmp/repo");
 });
 
 test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {

@@ -94,6 +94,7 @@ function execGitRaw(
         env,
         timeout: timeoutMs,
         maxBuffer,
+        windowsHide: true,
       },
       (error, stdout, stderr) => {
         if (error) {

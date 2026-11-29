@@ -70,6 +70,16 @@ function killChildTree(child, sig = "SIGTERM") {
   }
 }
 
+export function buildCliSpawnOptions({ cwd, env } = {}) {
+  return {
+    cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  };
+}
+
 export function defaultSpawnCli(file, args, options = {}) {
   const {
     cwd,
@@ -102,12 +112,7 @@ export function defaultSpawnCli(file, args, options = {}) {
     let timeoutTimer = null;
     let killTimer = null;
 
-    const child = spawn(file, args, {
-      cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-    });
+    const child = spawn(file, args, buildCliSpawnOptions({ cwd, env }));
 
     function terminate(reason) {
       if (reason === "timeout") timedOut = true;
@@ -196,7 +201,11 @@ export function defaultSpawnCli(file, args, options = {}) {
 
 function defaultExecFile(file, args, options) {
   return new Promise((resolvePromise) => {
-    execFile(file, args, { encoding: "utf8", maxBuffer: MAX_CLI_BUFFER, ...options }, (error, stdout, stderr) => {
+    execFile(
+      file,
+      args,
+      { encoding: "utf8", maxBuffer: MAX_CLI_BUFFER, windowsHide: true, ...options },
+      (error, stdout, stderr) => {
       if (error) {
         resolvePromise({
           ok: false,

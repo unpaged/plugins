@@ -98,7 +98,7 @@ function defaultExecAgentApi(args, { projectId } = {}) {
     execFile(
       file,
       execArgs,
-      { encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER },
+      { encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
           resolvePromise({ error: error.message, stderr: stderr ? String(stderr) : undefined });

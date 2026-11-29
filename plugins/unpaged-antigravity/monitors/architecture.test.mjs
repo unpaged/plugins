@@ -41,7 +41,7 @@ import {
   saveVerdictFromDocumentForRepo,
 } from "./architecture.mjs";
 import { buildSessionStartOutput } from "./session-start.mjs";
-import { handlePostCommandHook } from "./post-command-check.mjs";
+import { handlePostCommandHook, spawnDetachedAutoCheck } from "./post-command-check.mjs";
 import {
   acquireCanvasLock,
   readSharedState,
@@ -891,6 +891,18 @@ test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transi
     );
     const afterManualReport = await readSharedState(DOC_1, { homeDir });
     assert.equal(afterManualReport?.error, null);
+
+    // Detached Antigravity background check spawn sets windowsHide: true.
+    let capturedSpawnOpts = null;
+    const okSpawn = spawnDetachedAutoCheck(repo, {
+      spawnFn: (_file, _args, opts) => {
+        capturedSpawnOpts = opts;
+        return { unref() {} };
+      },
+    });
+    assert.equal(okSpawn, true);
+    assert.equal(capturedSpawnOpts?.detached, true);
+    assert.equal(capturedSpawnOpts?.windowsHide, true);
   });
 });
 
