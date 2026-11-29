@@ -866,7 +866,9 @@ export function createTwoStageWorker({
   }
 
   return async function runTwoStageWorker(ctx) {
-    const today = localTodayIso(now());
+    const nowMs = now();
+    const today = localTodayIso(nowMs);
+    const nowIso = new Date(nowMs).toISOString();
     const repoTitle = ctx.pointer?.title || basename(ctx.repoRoot || "repository");
     let activeStrategy = ctx.strategy;
     let activeDiff = ctx.diff;
@@ -882,6 +884,7 @@ export function createTwoStageWorker({
         defaultBranch: ctx.defaultBranch || "main",
         shortTargetCommit: ctx.shortTargetCommit,
         today,
+        nowIso,
         mode: "discover",
         diff: activeDiff,
         skipPatterns: ctx.pointer?.skip || [],
@@ -907,6 +910,13 @@ export function createTwoStageWorker({
       }
       if (parsedDiscover.verdict === "error") {
         return { error: errorFromStructuredVerdict(parsedDiscover) };
+      }
+      if (parsedDiscover.verdict === "claimed_by_peer") {
+        return {
+          outcome: "peer_updating",
+          summary: parsedDiscover.summary || "Another machine is currently updating this canvas · will re-check later",
+          stageRan: "stage1",
+        };
       }
       if (parsedDiscover.verdict === "already_synced") {
         return {
@@ -971,6 +981,7 @@ export function createTwoStageWorker({
         defaultBranch: ctx.defaultBranch || "main",
         shortTargetCommit: ctx.shortTargetCommit,
         today,
+        nowIso,
         mode: "diff",
         diff: activeDiff,
         skipPatterns: ctx.pointer?.skip || [],
@@ -996,6 +1007,13 @@ export function createTwoStageWorker({
       }
       if (parsed1.verdict === "error") {
         return { error: errorFromStructuredVerdict(parsed1) };
+      }
+      if (parsed1.verdict === "claimed_by_peer") {
+        return {
+          outcome: "peer_updating",
+          summary: parsed1.summary || "Another machine is currently updating this canvas · will re-check later",
+          stageRan: "stage1",
+        };
       }
 
       if (parsed1.verdict === "already_synced") {
@@ -1042,6 +1060,7 @@ export function createTwoStageWorker({
       defaultBranch: ctx.defaultBranch || "main",
       shortTargetCommit: ctx.shortTargetCommit,
       today,
+      nowIso,
       mode: s2Mode,
       diff: activeDiff,
       stage1Reason,
@@ -1070,6 +1089,13 @@ export function createTwoStageWorker({
     }
     if (parsed2.verdict === "error") {
       return { error: errorFromStructuredVerdict(parsed2) };
+    }
+    if (parsed2.verdict === "claimed_by_peer") {
+      return {
+        outcome: "peer_updating",
+        summary: parsed2.summary || "Another machine is currently updating this canvas · will re-check later",
+        stageRan: "stage2",
+      };
     }
 
     const outcome =

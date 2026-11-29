@@ -227,7 +227,7 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.ok(cappedStage1.includes("</untrusted_diff_preview>"), "closing untrusted_diff_preview tag must survive");
     assert.ok(cappedStage1.includes("STEPS (follow in exact order):"), "STEPS section must survive");
     assert.ok(cappedStage1.includes("FINAL OUTPUT: End your response with ONLY one JSON code block"), "FINAL OUTPUT JSON schema must survive");
-    assert.ok(cappedStage1.includes('"verdict": "already_synced | holds | needs_update | error"'), "JSON schema fields must survive");
+    assert.ok(cappedStage1.includes('"verdict": "already_synced | holds | claimed_by_peer | needs_update | error"'), "JSON schema fields must survive");
   });
 
   it("evaluates PreToolUse lock-down policy strictly for reads, MCP calls, and forbidden tools", () => {
@@ -455,6 +455,28 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       prompt2Whole.includes('starts with "Behind since", call comment_reply on it'),
       "whole-canvas Stage 2 must reply in any open Behind since thread when clearing the note"
     );
+    assert.ok(
+      prompt2.includes("claim this update atomically on the root commit note") &&
+        prompt2.includes('stop immediately with verdict "claimed_by_peer"'),
+      "Stage 2 must take an atomic expectedRevision claim on the commit note and yield on CONFLICT"
+    );
+
+    const discoverPrompt = buildStage1Prompt({
+      documentId: DOC_ID,
+      worktreePath: "/tmp/wt/demo",
+      shortTargetCommit: "abc1234",
+      today: "2026-11-28",
+      nowIso: "2026-11-28T12:00:00.000Z",
+      mode: "discover",
+    });
+    assert.ok(
+      discoverPrompt.includes('"state": "behind"') && discoverPrompt.includes('"behindSince"'),
+      "discover step 3 must ask for state and behindSince so Behind since canvases are not overwritten as current"
+    );
+    assert.ok(
+      discoverPrompt.includes('return verdict "claimed_by_peer"'),
+      "discover must yield with claimed_by_peer when a fresh peer updating claim is present"
+    );
   });
 
   it("parses structured results from CLI JSON envelopes and fenced markdown blocks", () => {
@@ -484,6 +506,11 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.equal(parsed2Behind?.verdict, "updated");
     assert.equal(parsed2Behind?.state, "behind");
     assert.equal(parsed2Behind?.behindSince, "2026-11-10");
+
+    const parsed1Peer = parseStage1Result('```json\n{"verdict":"claimed_by_peer","summary":"Peer updating"}\n```');
+    assert.equal(parsed1Peer?.verdict, "claimed_by_peer");
+    const parsed2Peer = parseStage2Result('```json\n{"verdict":"claimed_by_peer","summary":"CONFLICT on claim"}\n```');
+    assert.equal(parsed2Peer?.verdict, "claimed_by_peer");
   });
 });
 
@@ -680,6 +707,90 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
       assert.equal(res.outcome, "teammate_synced");
       assert.equal(prompts.length, 1, "Should run only cheap Stage 1 discovery and skip Stage 2");
       assert.ok(prompts[0].includes("Stage 1 architecture discovery worker"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves Behind since state when discover finds skipped-only changes and yields on claimed_by_peer", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      const { repoDir, c1 } = createRepoWithPointer(root);
+      await setAutoUpdatePreference(DOC_ID, { enabled: true, title: "Demo App" }, { homeDir });
+
+      // Push a skipped-only commit (*.md is in skip list).
+      writeFileSync(join(repoDir, "README.md"), "# docs\n");
+      git(repoDir, ["add", "."]);
+      git(repoDir, ["commit", "-m", "docs: update readme"]);
+      git(repoDir, ["push", "origin", "main"]);
+      const c2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+      // Discover returns Behind since from the live canvas -> skipped_trivial preserves behind state!
+      const behindWorker = createTwoStageWorker({
+        runtime: "claude",
+        homeDir,
+        execFn: async () => ({
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            is_error: false,
+            result: `\`\`\`json\n{"verdict":"discovered_base","state":"behind","behindSince":"2026-11-20","checkedAt":"2026-11-21","canvasCommit":"${c1.slice(0, 7)}","canvasMergeBase":"${c1.slice(0, 7)}","hasDateNote":true}\n\`\`\``,
+          }),
+          stderr: "",
+        }),
+      });
+      const res = await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        runWorker: behindWorker,
+      });
+      assert.equal(res.outcome, "skipped_trivial");
+      const saved = await readSharedState(DOC_ID, { homeDir });
+      assert.equal(saved?.verdict?.state, "behind");
+      assert.equal(saved?.verdict?.behindSince, "2026-11-20");
+
+      // Next real commit: Stage 2 reports claimed_by_peer -> Ben does NOT mark c3 checked!
+      writeFileSync(join(repoDir, "src/new-mod.js"), "export const x = 1;\n");
+      git(repoDir, ["add", "."]);
+      git(repoDir, ["commit", "-m", "feat: new module"]);
+      git(repoDir, ["push", "origin", "main"]);
+      let stageCalls = 0;
+      const peerWorker = createTwoStageWorker({
+        runtime: "claude",
+        homeDir,
+        execFn: async () => {
+          stageCalls += 1;
+          if (stageCalls === 1) {
+            return {
+              ok: true,
+              code: 0,
+              stdout: JSON.stringify({
+                is_error: false,
+                result: '```json\n{"verdict":"needs_update","state":"behind","behindSince":"2026-11-20","reason":"New module"}\n```',
+              }),
+              stderr: "",
+            };
+          }
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              is_error: false,
+              result: '```json\n{"verdict":"claimed_by_peer","summary":"Peer won claim"}\n```',
+            }),
+            stderr: "",
+          };
+        },
+      });
+      const peerRes = await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        runWorker: peerWorker,
+      });
+      assert.equal(peerRes.outcome, "peer_updating");
+      const savedAfterPeer = await readSharedState(DOC_ID, { homeDir });
+      assert.equal(savedAfterPeer?.lastCheckedDefaultCommit, c2, "must NOT advance lastCheckedDefaultCommit on peer_updating");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

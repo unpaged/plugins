@@ -544,7 +544,7 @@ describe('what the review asked for', () => {
   })
 
   test('a commit note that also names the merge base still gives the commit and the day', async ($, on) => {
-    const w = world(on, { now: NOW, docRule: 'allow', document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08') })
+    const w = world(on, { now: NOW, docRule: 'allow', document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) [updating to fed9876 since 2026-11-10T11:55:00.000Z] on 2026-11-08') })
     repo(on, w)
     await start($, w, l => l?.state === 'current')
     expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', commit: 'def5678', checkedAt: Date.parse('2026-11-08T00:00:00Z') }))

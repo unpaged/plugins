@@ -30,6 +30,7 @@ import {
   defaultSharedState,
   evaluateLiveCanvasSync,
   extractDocumentVerdict,
+  isPeerClaimFresh,
   isRetryBackoffActive,
   localTodayIso,
   parsePointerFile,
@@ -348,7 +349,31 @@ export async function runAutoArchitectureSync(
         liveVerdict = liveCanvasDoc ? extractDocumentVerdict(documentId, liveCanvasDoc) : null;
       }
 
-      if (liveVerdict?.commit) {
+      if (isPeerClaimFresh(liveVerdict?.updatingClaim, now())) {
+        const peerSummary = `Another machine is updating this canvas (${liveVerdict.updatingClaim.targetCommit}) · will re-check later`;
+        await updateSharedState(
+          documentId,
+          (cur) => ({
+            ...cur,
+            title: liveVerdict.title || pointer.title || cur.title || basename(repoRoot),
+            defaultBranch: fetched.branchName || cur.defaultBranch,
+            lastOutcome: "peer_updating",
+            lastSummary: peerSummary,
+          }),
+          { homeDir, now, pid }
+        );
+        result = {
+          ok: true,
+          outcome: "peer_updating",
+          zeroAiCost: true,
+          documentId,
+          repoRoot,
+          targetCommit,
+          peerClaim: liveVerdict.updatingClaim,
+        };
+      }
+
+      if (!result && liveVerdict?.commit) {
         const covered = await isCommitAlreadyCovered(repoRoot, liveVerdict.commit, targetCommit, { gitRunner });
         const syncEval = evaluateLiveCanvasSync({
           liveVerdict,
@@ -570,61 +595,88 @@ export async function runAutoArchitectureSync(
                 throw workerResult.error;
               }
 
-              const today = localTodayIso(now());
-              const reportedVerdict = workerResult?.verdict
-                ? {
-                    ...workerResult.verdict,
-                    title: workerResult.verdict.title || pointer.title || freshState.title || basename(repoRoot),
-                    reportedAt: new Date(now()).toISOString(),
-                  }
-                : {
-                    state: "current",
-                    title: pointer.title || freshState.title || basename(repoRoot),
-                    checkedAt: today,
-                    commit: shortTarget,
-                    mergeBase: shortTarget,
-                    behindSince: null,
-                    reportedAt: new Date(now()).toISOString(),
-                  };
+              if (workerResult?.outcome === "peer_updating") {
+                const peerSummary =
+                  workerResult.summary || "Another machine is currently updating this canvas · will re-check later";
+                await updateSharedState(
+                  documentId,
+                  (cur) => ({
+                    ...cur,
+                    title: pointer.title || cur.title || basename(repoRoot),
+                    defaultBranch: fetched.branchName || cur.defaultBranch,
+                    lastOutcome: "peer_updating",
+                    lastSummary: peerSummary,
+                  }),
+                  { homeDir, now, pid }
+                );
+                result = {
+                  ok: true,
+                  outcome: "peer_updating",
+                  documentId,
+                  repoRoot,
+                  targetCommit,
+                  shortTargetCommit: shortTarget,
+                  usedTempWorktree: checkout.isTemp,
+                  summary: peerSummary,
+                  workerResult,
+                };
+              } else {
+                const today = localTodayIso(now());
+                const reportedVerdict = workerResult?.verdict
+                  ? {
+                      ...workerResult.verdict,
+                      title: workerResult.verdict.title || pointer.title || freshState.title || basename(repoRoot),
+                      reportedAt: new Date(now()).toISOString(),
+                    }
+                  : {
+                      state: "current",
+                      title: pointer.title || freshState.title || basename(repoRoot),
+                      checkedAt: today,
+                      commit: shortTarget,
+                      mergeBase: shortTarget,
+                      behindSince: null,
+                      reportedAt: new Date(now()).toISOString(),
+                    };
 
-              const outcome = workerResult?.outcome || "updated";
-              const summary = workerResult?.summary || `Checked at ${shortTarget}`;
-              await updateSharedState(
-                documentId,
-                (cur) => ({
-                  ...cur,
+                const outcome = workerResult?.outcome || "updated";
+                const summary = workerResult?.summary || `Checked at ${shortTarget}`;
+                await updateSharedState(
+                  documentId,
+                  (cur) => ({
+                    ...cur,
+                    title: reportedVerdict.title,
+                    defaultBranch: fetched.branchName || cur.defaultBranch,
+                    lastSeenDefaultCommit: targetCommit,
+                    lastCheckedDefaultCommit: targetCommit,
+                    lastCheckedAt: new Date(now()).toISOString(),
+                    lastOutcome: outcome,
+                    lastSummary: summary,
+                    verdict: reportedVerdict,
+                    pending: cur.pending?.targetCommit === targetCommit ? null : cur.pending,
+                    error: null,
+                  }),
+                  { homeDir, now, pid }
+                );
+                await mirrorLegacyGeminiVerdict(documentId, reportedVerdict, {
+                  homeDir,
+                  now,
+                  pid,
                   title: reportedVerdict.title,
-                  defaultBranch: fetched.branchName || cur.defaultBranch,
-                  lastSeenDefaultCommit: targetCommit,
-                  lastCheckedDefaultCommit: targetCommit,
-                  lastCheckedAt: new Date(now()).toISOString(),
-                  lastOutcome: outcome,
-                  lastSummary: summary,
-                  verdict: reportedVerdict,
-                  pending: cur.pending?.targetCommit === targetCommit ? null : cur.pending,
-                  error: null,
-                }),
-                { homeDir, now, pid }
-              );
-              await mirrorLegacyGeminiVerdict(documentId, reportedVerdict, {
-                homeDir,
-                now,
-                pid,
-                title: reportedVerdict.title,
-              });
+                });
 
-              result = {
-                ok: true,
-                outcome,
-                documentId,
-                repoRoot,
-                targetCommit,
-                shortTargetCommit: shortTarget,
-                usedTempWorktree: checkout.isTemp,
-                summary,
-                verdict: reportedVerdict,
-                workerResult,
-              };
+                result = {
+                  ok: true,
+                  outcome,
+                  documentId,
+                  repoRoot,
+                  targetCommit,
+                  shortTargetCommit: shortTarget,
+                  usedTempWorktree: checkout.isTemp,
+                  summary,
+                  verdict: reportedVerdict,
+                  workerResult,
+                };
+              }
             }
           } finally {
             await checkout.cleanup();
@@ -675,7 +727,8 @@ export async function runAutoArchitectureSync(
     followUp &&
     followUp.targetCommit !== targetCommit &&
     _followUpDepth < MAX_FOLLOW_UPS &&
-    result?.outcome !== "actionable_error"
+    result?.outcome !== "actionable_error" &&
+    result?.outcome !== "peer_updating"
   ) {
     const followUpResult = await runAutoArchitectureSync(followUp.repoRoot || repoRoot, {
       homeDir,

@@ -736,6 +736,33 @@ export function classifyBackgroundError(input) {
   };
 }
 
+export const PEER_CLAIM_MAX_AGE_MS = LOCK_MAX_AGE_MS;
+
+/**
+ * Parses an optional cross-machine in-flight update claim written into the
+ * root commit note (`compared at <sha> (base <base>) [updating to <target> since <iso>] on <day>`).
+ * Placing the claim before `on <day>` keeps every existing commit-note parser
+ * (`verdictFromDocument` and `extractDocumentVerdict`) 100% compatible.
+ */
+export function parseUpdatingClaim(text) {
+  if (typeof text !== "string") return null;
+  const match = text.match(/\[updating\s+to\s+([0-9a-f]{7,40})\s+since\s+([^\]]+)\]/i);
+  if (!match) return null;
+  const targetCommit = validCommit(match[1]);
+  const claimedAt = validIsoTimestamp(match[2].trim());
+  if (!targetCommit || !claimedAt) return null;
+  return { targetCommit, claimedAt };
+}
+
+export function isPeerClaimFresh(claim, nowMs = Date.now(), maxAgeMs = PEER_CLAIM_MAX_AGE_MS) {
+  if (!claim || typeof claim !== "object") return false;
+  const claimedMs = Date.parse(claim.claimedAt || "");
+  if (!Number.isFinite(claimedMs)) return false;
+  const age = nowMs - claimedMs;
+  // Allow up to 2 minutes of small clock skew between teammates' machines.
+  return age >= -2 * 60 * 1000 && age < maxAgeMs;
+}
+
 /**
  * Extracts the root architecture verdict (including short commit and merge base)
  * from a raw `document_get` payload.
@@ -763,6 +790,7 @@ export function extractDocumentVerdict(documentId, value) {
   let behindSince = null;
   let commit = null;
   let mergeBase = null;
+  let updatingClaim = null;
   for (const element of Array.isArray(root.elements) ? root.elements : []) {
     const content = typeof element?.properties?.text === "string" ? element.properties.text.trim() : "";
     if (content.startsWith(CHECKED_PREFIX)) {
@@ -777,6 +805,7 @@ export function extractDocumentVerdict(documentId, value) {
       commit = validCommit(sha) ?? commit;
       const baseMatch = rest.match(/\(base\s+([0-9a-f]{7,40})\)/);
       mergeBase = validCommit(baseMatch?.[1]) ?? mergeBase;
+      updatingClaim = parseUpdatingClaim(rest) ?? updatingClaim;
       commitDay = validDay(rest.match(/\bon\s+(\d{4}-\d{2}-\d{2})\s*$/)?.[1]) ?? commitDay;
     }
   }
@@ -793,6 +822,7 @@ export function extractDocumentVerdict(documentId, value) {
     commit,
     mergeBase,
     behindSince: resolvedBehindSince,
+    ...(updatingClaim ? { updatingClaim } : {}),
   };
 }
 

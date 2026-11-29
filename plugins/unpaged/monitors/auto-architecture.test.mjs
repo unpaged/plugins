@@ -19,9 +19,11 @@ import {
   filterChangedFiles,
   filterSkipPatterns,
   isLockStale,
+  isPeerClaimFresh,
   isRetryBackoffActive,
   matchesSkipPattern,
   parsePointerFile,
+  parseUpdatingClaim,
   shouldTriggerCheckForCommand,
   validBranchName,
 } from "./auto-architecture-core.mjs";
@@ -1352,6 +1354,142 @@ test("detached background check spawn options set windowsHide: true so Windows n
   assert.equal(opts.stdio, "ignore");
   assert.equal(opts.windowsHide, true);
   assert.equal(opts.cwd, "/tmp/repo");
+});
+
+test("cross-machine updating claim keeps commit note parseable and prevents duplicate teammate Stage 2 runs", async () => {
+  const claimNote = "compared at 13d3fb2 (base 13d3fb2) [updating to a69da80 since 2026-11-29T00:10:00.000Z] on 2026-11-28";
+  const parsedClaim = parseUpdatingClaim(claimNote);
+  assert.deepEqual(parsedClaim, { targetCommit: "a69da80", claimedAt: "2026-11-29T00:10:00.000Z" });
+  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:25:00.000Z")), true);
+  assert.equal(isPeerClaimFresh(parsedClaim, Date.parse("2026-11-29T00:45:00.000Z")), false);
+
+  const liveVerdict = extractDocumentVerdict(DOC_1, {
+    id: DOC_1,
+    title: "team-app",
+    rootNodeId: "r",
+    nodes: [
+      {
+        id: "r",
+        elements: [
+          { properties: { text: "**Checked:** 2026-11-28" } },
+          { properties: { text: claimNote } },
+        ],
+      },
+    ],
+  });
+  assert.equal(liveVerdict?.commit, "13d3fb2");
+  assert.equal(liveVerdict?.mergeBase, "13d3fb2");
+  assert.equal(liveVerdict?.checkedAt, "2026-11-28");
+  assert.deepEqual(liveVerdict?.updatingClaim, parsedClaim);
+
+  // Two machines (separate HOMEs + clones): while Ana's claim is fresh, Ben yields with peer_updating
+  // without marking the commit checked; once Ana finishes, Ben skips at zero edits.
+  await withTempDir(async (dir) => {
+    const benHome = join(dir, "ben-home");
+    const { seedDir, cloneDir: benClone, baseCommit } = await setupBareOriginAndClone(dir);
+    let clockMs = Date.parse("2026-11-29T00:15:00.000Z");
+    const now = () => clockMs;
+    await setAutoUpdatePreference(
+      DOC_1,
+      {
+        enabled: true,
+        consentedBy: "consent",
+        title: "demo-app",
+        verdict: { state: "current", checkedAt: "2026-11-28", commit: baseCommit.slice(0, 7) },
+        lastCheckedDefaultCommit: baseCommit,
+      },
+      { homeDir: benHome, now }
+    );
+
+    await writeFile(join(seedDir, "src", "webhook.ts"), "export const webhook = true;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add webhook queue");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const mergeHead = git(seedDir, "rev-parse", "HEAD");
+
+    // 1. Live canvas shows Ana's fresh claim -> Ben yields at zero AI cost, keeps baseCommit as lastCheckedDefaultCommit.
+    let benWorkerCalls = 0;
+    const whileAnaClaimed = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      fetchLiveCanvas: async () => ({
+        document: {
+          id: DOC_1,
+          title: "demo-app",
+          rootNodeId: "r",
+          nodes: [
+            {
+              id: "r",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-28" } },
+                {
+                  properties: {
+                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z] on 2026-11-28`,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      runWorker: async () => {
+        benWorkerCalls += 1;
+        return { outcome: "updated" };
+      },
+    });
+    assert.equal(whileAnaClaimed.outcome, "peer_updating");
+    assert.equal(whileAnaClaimed.zeroAiCost, true);
+    assert.equal(benWorkerCalls, 0);
+    const benStateDuring = await readSharedState(DOC_1, { homeDir: benHome });
+    assert.equal(benStateDuring?.lastCheckedDefaultCommit, baseCommit, "must NOT mark commit checked while peer is updating");
+
+    // 2. Worker-returned peer_updating (e.g. CONFLICT when claiming) also keeps baseCommit unchecked.
+    const conflictRun = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      runWorker: async () => ({ outcome: "peer_updating", summary: "Peer won expectedRevision claim" }),
+    });
+    assert.equal(conflictRun.outcome, "peer_updating");
+    const benStateAfterConflict = await readSharedState(DOC_1, { homeDir: benHome });
+    assert.equal(benStateAfterConflict?.lastCheckedDefaultCommit, baseCommit);
+
+    // 3. Stale claim (>30m old after a crash) lets Ben take over cleanly!
+    clockMs = Date.parse("2026-11-29T00:50:00.000Z");
+    const staleTakeover = await runAutoArchitectureSync(benClone, {
+      homeDir: benHome,
+      now,
+      immediate: true,
+      fetchLiveCanvas: async () => ({
+        document: {
+          id: DOC_1,
+          title: "demo-app",
+          rootNodeId: "r",
+          nodes: [
+            {
+              id: "r",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-28" } },
+                {
+                  properties: {
+                    text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) [updating to ${mergeHead.slice(0, 7)} since 2026-11-29T00:14:00.000Z] on 2026-11-28`,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      runWorker: async (ctx) => ({
+        outcome: "updated",
+        verdict: { state: "current", checkedAt: "2026-11-29", commit: ctx.shortTargetCommit, mergeBase: ctx.shortTargetCommit },
+      }),
+    });
+    assert.equal(staleTakeover.outcome, "updated");
+    const benStateAfterTakeover = await readSharedState(DOC_1, { homeDir: benHome });
+    assert.equal(benStateAfterTakeover?.lastCheckedDefaultCommit, mergeHead);
+  });
 });
 
 test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {

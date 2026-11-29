@@ -589,6 +589,7 @@ export function buildStage1Prompt({
   defaultBranch = "main",
   shortTargetCommit,
   today,
+  nowIso = null,
   mode = "diff",
   diff = {},
   skipPatterns = [],
@@ -597,6 +598,7 @@ export function buildStage1Prompt({
   maxFilesChars = null,
   maxCommitsChars = null,
 } = {}) {
+  const claimNowIso = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : `${today}T00:00:00Z`;
   const isDiscover = mode === "discover";
   const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
@@ -623,20 +625,22 @@ export function buildStage1Prompt({
       `Target canvas documentId: ${documentId}`,
       `Target default-branch commit (short): ${shortTargetCommit}`,
       `Today (local YYYY-MM-DD): ${today}`,
+      `Current UTC time: ${claimNowIso}`,
       `Recent commits covered by ${shortTargetCommit}: ${ancestorsText}`,
       "",
       "STEPS (follow in exact order):",
       `1. Call document_get with {"documentId": "${documentId}"} on the Unpaged MCP server.`,
       "   - If document_get fails with an Unpaged auth (401), permission/read-only (403), or not-found/deleted (404) error, do NOT guess; end with verdict \"error\", errorSource \"unpaged_mcp\", and errorCode \"auth_expired\" | \"access_denied\" | \"canvas_deleted\".",
       '   - Read the root canvas\'s date note (**Checked:** or **Behind since:**) and commit note ("compared at <sha> (base <base>) on <day>").',
-      `2. If the canvas's noted commit already matches ${shortTargetCommit} (or already covers it as a newer commit), make ZERO edits and return verdict "already_synced" with state, commit, checkedAt, and behindSince from the canvas.`,
-      '3. If the canvas has a date note and names an earlier commit SHA (<sha>, optionally with base <base>), make ZERO edits and return verdict "discovered_base" with "canvasCommit": "<sha>", "canvasMergeBase": "<base or null>", and "hasDateNote": true so the local orchestrator can compute the exact deterministic diff.',
+      `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is currently updating this canvas: make ZERO edits and return verdict "claimed_by_peer".`,
+      `2. If the canvas's noted commit already matches ${shortTargetCommit} (or already covers it as a newer commit), make ZERO edits and return verdict "already_synced" with state ("behind" if the date note starts with "**Behind since:**", else "current"), commit, checkedAt, and behindSince from the canvas.`,
+      '3. If the canvas has a date note and names an earlier commit SHA (<sha>, optionally with base <base>), make ZERO edits and return verdict "discovered_base" with "state": "behind" (if the root date note starts with "**Behind since:**", otherwise "current"), "behindSince": "<that note\'s YYYY-MM-DD day, or null>", "checkedAt": "<day from commit or date note>", "canvasCommit": "<sha>", "canvasMergeBase": "<base or null>", and "hasDateNote": true so the local orchestrator can compute the exact deterministic diff.',
       '4. If the root canvas has NO date note or NO valid commit SHA, make ZERO edits and return verdict "needs_update" with "hasDateNote": false.',
       "",
       "FINAL OUTPUT: End your response with ONLY one JSON code block in this exact schema:",
       "```json",
       "{",
-      '  "verdict": "already_synced | discovered_base | needs_update | error",',
+      '  "verdict": "already_synced | discovered_base | claimed_by_peer | needs_update | error",',
       '  "state": "current | behind",',
       `  "commit": "${shortTargetCommit}",`,
       `  "checkedAt": "${today}",`,
@@ -663,6 +667,7 @@ export function buildStage1Prompt({
     `Target canvas documentId: ${documentId}`,
     `Target default-branch commit (short): ${shortTargetCommit}`,
     `Today (local YYYY-MM-DD): ${today}`,
+    `Current UTC time: ${claimNowIso}`,
     `Recent commits covered by ${shortTargetCommit}: ${ancestorsText}`,
     `Skipped patterns already excluded: ${skipPatterns.join(", ") || "(none)"}`,
     "",
@@ -682,6 +687,7 @@ export function buildStage1Prompt({
     `1. Call document_get with {"documentId": "${documentId}"} on the Unpaged MCP server.`,
     '   - If document_get or element_update fails with an Unpaged auth (401), permission/read-only (403), or not-found/deleted (404) error, stop and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted".',
     `   - Read the root canvas's date note (**Checked:** or **Behind since:**) and commit note ("compared at <sha> ...").`,
+    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is currently updating this canvas: make ZERO edits and finish with verdict "claimed_by_peer".`,
     `   - If the canvas's noted commit already matches ${shortTargetCommit} or appears to be a newer commit by a teammate (you see no missing commits or the commit note already equals ${shortTargetCommit}), do NOT edit anything and finish with verdict "already_synced".`,
     "2. Inspect ONLY the changed files above (reading files inside the clean checkout if the diff preview alone isn't enough) and check every claim on the canvas.",
     "   - Routine bug fixes, refactors inside a single module, styling tweaks, copy changes, formatting, and dependency bumps do NOT alter architectural claims.",
@@ -696,7 +702,7 @@ export function buildStage1Prompt({
     "FINAL OUTPUT: End your response with ONLY one JSON code block in this exact schema:",
     "```json",
     "{",
-    '  "verdict": "already_synced | holds | needs_update | error",',
+    '  "verdict": "already_synced | holds | claimed_by_peer | needs_update | error",',
     '  "state": "current | behind",',
     `  "commit": "${shortTargetCommit}",`,
     `  "checkedAt": "${today}",`,
@@ -721,6 +727,7 @@ export function buildStage2Prompt({
   defaultBranch = "main",
   shortTargetCommit,
   today,
+  nowIso = null,
   mode = "incremental",
   diff = {},
   stage1Reason = "",
@@ -729,6 +736,7 @@ export function buildStage2Prompt({
   maxFilesChars = null,
   maxCommitsChars = null,
 } = {}) {
+  const claimNowIso = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : `${today}T00:00:00Z`;
   const isWholeCanvas = mode === "whole_canvas";
   const rawCommitsText = Array.isArray(diff.commits) && diff.commits.length > 0
     ? diff.commits.map((c) => `${c.sha} ${c.subject}`).join("\n")
@@ -752,6 +760,7 @@ export function buildStage2Prompt({
     `Target canvas documentId: ${documentId}`,
     `Target default-branch commit (short): ${shortTargetCommit}`,
     `Today (local YYYY-MM-DD): ${today}`,
+    `Current UTC time: ${claimNowIso}`,
     `Mode: ${isWholeCanvas ? "whole-canvas verification (history rewritten, large diff, or missing date note)" : "incremental autonomous update"}`,
     stage1Reason ? `Stage 1 triage reason: ${formatUntrustedBlock("stage1_reason", stage1Reason)}` : "",
     `Skipped patterns: ${skipPatterns.join(", ") || "(none)"}`,
@@ -764,9 +773,11 @@ export function buildStage2Prompt({
     diffStatText ? `\nDiff stat:\n${formatUntrustedBlock("diff_stat", diffStatText)}` : "",
     "",
     "STEPS (follow carefully):",
-    `1. Live re-check: call document_get({"documentId": "${documentId}"}) AND comments_list_unresolved({"documentId": "${documentId}"}).`,
+    `1. Live re-check & cross-machine claim: call document_get({"documentId": "${documentId}"}) AND comments_list_unresolved({"documentId": "${documentId}"}).`,
     '   - If an Unpaged MCP call fails with auth (401), permission/read-only (403), or not-found/deleted (404), stop immediately and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted".',
-    `   - If the root commit note already matches ${shortTargetCommit}, stop without editing and output verdict "already_synced".`,
+    `   - If the root commit note carries a fresh "[updating to <sha> since <iso>]" marker whose timestamp is less than 30 minutes before ${claimNowIso}, another machine is already updating this canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
+    `   - If the root commit note already matches ${shortTargetCommit} (with no active updating marker), stop without editing and output verdict "already_synced".`,
+    `   - Before making ANY card, flow, or comment edit, claim this update atomically on the root commit note (when present) by calling element_update with its current expectedRevision, inserting "[updating to ${shortTargetCommit} since ${claimNowIso}]" immediately before "on <existingDay>" (replacing any stale "[updating to ...]" marker over 30 minutes old while keeping the leading "compared at <existingCommit> (base <existingBase>)" and trailing "on <existingDay>" intact). If element_update returns CONFLICT, another machine just claimed or updated the canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
     "2. Inspect the clean checkout files to verify every affected claim (or every claim on the canvas in whole-canvas mode) directly in code.",
     "3. Autonomous edits while PRESERVING HUMAN WORK:",
     "   - Keep existing card positions, sizes, colours, styling, and unrelated human notes completely untouched.",
@@ -786,7 +797,7 @@ export function buildStage2Prompt({
     isWholeCanvas
       ? `   - Date note: update to "**Checked:** ${today}" (this whole-canvas run checked every claim). If an open thread pinned to the root date note starts with "Behind since", call comment_reply on it stating that the canvas was checked and updated against ${shortTargetCommit} on ${today}, and leave the thread open.`
       : `   - Date note: update to "**Checked:** ${today}" ONLY if it already starts with "**Checked:**". If it starts with "**Behind since:**", leave the date note unchanged (an earlier Compare or Update flagged cards outside this incremental diff) and report "state": "behind" with "behindSince": "<that day>" in the final JSON.`,
-    `   - Commit note: "compared at ${shortTargetCommit} (base ${shortTargetCommit}) on ${today}"`,
+    `   - Commit note: "compared at ${shortTargetCommit} (base ${shortTargetCommit}) on ${today}" (clears any "[updating to ...]" claim)`,
     "6. Bounded visual layout check:",
     "   - Call node_picture on every canvas you modified or added.",
     "   - Fix any overlap, clipped text, or out-of-bounds card (resizing only modified/added cards without disturbing unrelated human notes).",
@@ -795,7 +806,7 @@ export function buildStage2Prompt({
     "FINAL OUTPUT: End your response with ONLY one JSON code block in this exact schema:",
     "```json",
     "{",
-    '  "verdict": "already_synced | updated | holds | error",',
+    '  "verdict": "already_synced | updated | holds | claimed_by_peer | error",',
     '  "state": "current | behind",',
     `  "commit": "${shortTargetCommit}",`,
     `  "checkedAt": "${today}",`,
@@ -881,7 +892,7 @@ export function parseStage1Result(rawOutput, { fallbackCommit = null, fallbackDa
   const payload = extractStructuredWorkerPayload(rawOutput);
   if (!payload) return null;
   const verdict = String(payload.verdict || "").trim();
-  if (!["already_synced", "discovered_base", "holds", "needs_update", "error"].includes(verdict)) return null;
+  if (!["already_synced", "discovered_base", "claimed_by_peer", "holds", "needs_update", "error"].includes(verdict)) return null;
   const state = payload.state === "behind" ? "behind" : "current";
   const commit = validCommit(payload.commit) ?? validCommit(fallbackCommit);
   const checkedAt = validDay(payload.checkedAt) ?? validDay(fallbackDay);
@@ -906,7 +917,7 @@ export function parseStage2Result(rawOutput, { fallbackCommit = null, fallbackDa
   const payload = extractStructuredWorkerPayload(rawOutput);
   if (!payload) return null;
   const verdict = String(payload.verdict || "").trim();
-  if (!["already_synced", "updated", "holds", "error"].includes(verdict)) return null;
+  if (!["already_synced", "updated", "holds", "claimed_by_peer", "error"].includes(verdict)) return null;
   const state = payload.state === "behind" ? "behind" : "current";
   const commit = validCommit(payload.commit) ?? validCommit(fallbackCommit);
   const checkedAt = validDay(payload.checkedAt) ?? validDay(fallbackDay);
