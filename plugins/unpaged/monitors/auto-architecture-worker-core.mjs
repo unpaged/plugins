@@ -101,9 +101,22 @@ export const OVERVIEW_SUMMARY_PREFIX = "Architecture auto-update";
 
 export const DESKTOP_MAX_PROMPT_CHARS = 18_000;
 export const DESKTOP_MAX_PATCH_PREVIEW_CHARS = 8_000;
+export const AUTO_LOCK_TOKEN_PREFIX = "[unpaged-auto-lock:";
+const AUTO_LOCK_TOKEN_RE = /^\[unpaged-auto-lock:(run-[0-9a-f]{32})\](?:\r?\n|$)/;
 const SAFE_MODEL_SHAPE = /^[A-Za-z0-9._:-]{1,80}$/;
-const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged", "claude_ai_Unpaged"]);
+export const UNPAGED_MCP_SERVERS = new Set(["unpaged_unpaged", "unpaged", "plugin_unpaged_unpaged", "claude_ai_Unpaged"]);
+const SINGLE_FILE_READ_TOOLS = new Set(["read_file", "view_file"]);
 const UNSAFE_COMMAND_CHARS = /["`$;\r\n]/;
+
+export function formatAutoLockPromptHeader(lockToken) {
+  return `${AUTO_LOCK_TOKEN_PREFIX}${lockToken}]\n`;
+}
+
+export function extractAutoLockToken(lastUserInput) {
+  if (typeof lastUserInput !== "string") return "";
+  const match = lastUserInput.trimStart().match(AUTO_LOCK_TOKEN_RE);
+  return match ? match[1] : "";
+}
 
 export function unpagedToolsForStage(stage) {
   return stage === "stage2" ? UNPAGED_STAGE2_TOOLS : UNPAGED_STAGE1_TOOLS;
@@ -309,8 +322,8 @@ function truncateBlockContent(content, maxChars, label) {
 }
 
 /**
- * Caps prompt size before passing as a CLI argument to `agentapi send-message`
- * so Windows (32 KiB) and Linux (128 KiB single-arg) limits can never be hit.
+ * Caps prompt size before sending to Antigravity Desktop `CreateConversation`
+ * so huge diffs never bloat the initial prompt.
  * Trims ONLY the interior of `<untrusted_*>` diff/file/commit blocks first so
  * closing tags, `STEPS`, and the `FINAL OUTPUT` JSON schema always survive intact.
  */
@@ -378,27 +391,48 @@ export function isPathInsideRoot(candidatePath, rootPath) {
   return cleanTarget.startsWith(rootWithSlash);
 }
 
+// Keys are compared folded (upper- then lower-cased, letters only), so
+// `absolutePath`, `ABSOLUTEPATH` or `absolute_path` are checked as well:
+// a case-insensitive decoder (such as Go's encoding/json) maps any of them
+// onto the canonical field.
+const FILE_TOOL_PATH_KEYS = new Set([
+  "filepath",
+  "absolutepath",
+  "path",
+  "file",
+  "directorypath",
+  "searchdirectory",
+  "searchpath",
+  "targetfile",
+]);
+
+function foldArgKey(key) {
+  return String(key || "")
+    .toUpperCase()
+    .toLowerCase()
+    .replace(/[^a-z]/g, "");
+}
+
+export function extractAllFileToolPaths(_toolName, toolArgs) {
+  if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) {
+    return { paths: [], invalid: false };
+  }
+  const paths = [];
+  for (const [key, val] of Object.entries(toolArgs)) {
+    if (!FILE_TOOL_PATH_KEYS.has(foldArgKey(key))) continue;
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string") {
+      return { paths: [], invalid: true };
+    }
+    const trimmed = val.trim();
+    if (trimmed) paths.push(trimmed);
+  }
+  return { paths, invalid: false };
+}
+
 export function extractFileToolPath(toolName, toolArgs) {
-  if (!toolArgs || typeof toolArgs !== "object") return "";
-  if (
-    toolName === "view_file" ||
-    toolName === "view_file_outline" ||
-    toolName === "view_code_item" ||
-    toolName === "read_file" ||
-    toolName === "Read"
-  ) {
-    return String(toolArgs.file_path || toolArgs.AbsolutePath || toolArgs.Path || toolArgs.File || toolArgs.path || "");
-  }
-  if (toolName === "list_dir") {
-    return String(toolArgs.DirectoryPath || toolArgs.path || "");
-  }
-  if (toolName === "find_by_name" || toolName === "Glob") {
-    return String(toolArgs.SearchDirectory || toolArgs.path || "");
-  }
-  if (toolName === "grep_search" || toolName === "Grep") {
-    return String(toolArgs.SearchPath || toolArgs.path || "");
-  }
-  return "";
+  const { paths } = extractAllFileToolPaths(toolName, toolArgs);
+  return paths[0] || "";
 }
 
 function hasUnsafeGlobPattern(pattern) {
@@ -409,12 +443,49 @@ function hasUnsafeGlobPattern(pattern) {
   return false;
 }
 
+function hasUnsafePatternArg(toolArgs) {
+  if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) return false;
+  for (const [key, val] of Object.entries(toolArgs)) {
+    if (foldArgKey(key) !== "pattern") continue;
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string" || hasUnsafeGlobPattern(val)) return true;
+  }
+  return false;
+}
+
+function extractSingleFoldedField(obj, foldedTarget) {
+  const values = [];
+  for (const [key, val] of Object.entries(obj)) {
+    if (foldArgKey(key) !== foldedTarget) continue;
+    if (val === undefined || val === null || val === "") continue;
+    values.push(val);
+  }
+  if (values.length === 0) return { found: false, conflict: false, value: undefined };
+  if (values.length > 1) return { found: true, conflict: true, value: undefined };
+  return { found: true, conflict: false, value: values[0] };
+}
+
 function extractMcpCall(toolName, toolArgs) {
-  if (toolName === "call_mcp_tool" && toolArgs && typeof toolArgs === "object") {
+  if (toolName === "call_mcp_tool" && toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)) {
+    const serverField = extractSingleFoldedField(toolArgs, "servername");
+    const toolField = extractSingleFoldedField(toolArgs, "toolname");
+    const argsField = extractSingleFoldedField(toolArgs, "arguments");
+    if (serverField.conflict || toolField.conflict || argsField.conflict) {
+      return { server: "", tool: "", args: {}, conflict: true };
+    }
+    let parsedArgs = argsField.value;
+    if (typeof parsedArgs === "string") {
+      try {
+        parsedArgs = JSON.parse(parsedArgs);
+      } catch {
+        parsedArgs = {};
+      }
+    }
     return {
-      server: String(toolArgs.ServerName || "").trim(),
-      tool: String(toolArgs.ToolName || "").trim(),
-      args: toolArgs.Arguments && typeof toolArgs.Arguments === "object" ? toolArgs.Arguments : {},
+      server: typeof serverField.value === "string" ? serverField.value.trim() : "",
+      tool: typeof toolField.value === "string" ? toolField.value.trim() : "",
+      args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {},
+      conflict: false,
     };
   }
   const direct = typeof toolName === "string" ? toolName.match(/^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/) : null;
@@ -422,10 +493,24 @@ function extractMcpCall(toolName, toolArgs) {
     return {
       server: direct[1],
       tool: direct[2],
-      args: toolArgs && typeof toolArgs === "object" ? toolArgs : {},
+      args: toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs) ? toolArgs : {},
+      conflict: false,
     };
   }
   return null;
+}
+
+function extractMcpDocumentIds(mcpArgs) {
+  if (!mcpArgs || typeof mcpArgs !== "object" || Array.isArray(mcpArgs)) return { ids: [], invalid: false };
+  const ids = [];
+  for (const [key, val] of Object.entries(mcpArgs)) {
+    if (foldArgKey(key) !== "documentid") continue;
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string") return { ids: [], invalid: true };
+    const trimmed = val.trim();
+    if (trimmed) ids.push(trimmed);
+  }
+  return { ids, invalid: false };
 }
 
 /**
@@ -433,7 +518,15 @@ function extractMcpCall(toolName, toolArgs) {
  * and `claude -p`. Enforces strict read-only workspace confinement plus exact
  * stage-scoped Unpaged MCP calls bound to `lockedSession.documentId`.
  */
-export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, resolvedPath = null, cwd = null } = {}) {
+export function evaluateLockedToolCall({
+  lockedSession,
+  toolName,
+  toolArgs,
+  resolvedPath = null,
+  resolvedPaths = null,
+  cwd = null,
+  extraReadRoots = [],
+} = {}) {
   if (!lockedSession || !isDocumentId(lockedSession.documentId) || !lockedSession.worktreePath) {
     return { decision: "deny", reason: "Invalid locked background session record." };
   }
@@ -443,18 +536,52 @@ export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, reso
   const cleanTool = toolName.trim();
 
   if (AGY_READ_TOOLS.includes(cleanTool) || CLAUDE_READ_TOOLS.includes(cleanTool)) {
-    if (cleanTool === "Glob" && hasUnsafeGlobPattern(toolArgs?.pattern)) {
+    if ((cleanTool === "Glob" || cleanTool === "find_by_name") && hasUnsafePatternArg(toolArgs)) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only glob paths inside the clean default-branch checkout.",
       };
     }
-    const rawPath = extractFileToolPath(cleanTool, toolArgs);
+    const { paths: rawPaths, invalid } = extractAllFileToolPaths(cleanTool, toolArgs);
+    if (invalid) {
+      return {
+        decision: "deny",
+        reason: "Locked background architecture run received a malformed file path argument.",
+      };
+    }
     const optionalPathTool = cleanTool === "Glob" || cleanTool === "Grep";
-    const hasResolved = typeof resolvedPath === "string" && resolvedPath.trim().length > 0;
-    const effectiveRaw = rawPath || (optionalPathTool ? String(cwd || "") : "");
-    const pathToCheck = hasResolved ? resolvedPath : effectiveRaw;
-    if (!effectiveRaw || !isPathInsideRoot(pathToCheck, lockedSession.worktreePath)) {
+    let candidates;
+    if (Array.isArray(resolvedPaths) && resolvedPaths.length > 0) {
+      candidates = resolvedPaths;
+    } else if (typeof resolvedPath === "string" && resolvedPath.trim().length > 0) {
+      candidates = [resolvedPath];
+    } else if (rawPaths.length > 0) {
+      candidates = rawPaths;
+    } else if (optionalPathTool && typeof cwd === "string" && cwd.trim().length > 0) {
+      candidates = [cwd];
+    } else {
+      candidates = [];
+    }
+    if (candidates.length === 0) {
+      return {
+        decision: "deny",
+        reason: "Locked background architecture run may only read files inside the clean default-branch checkout.",
+      };
+    }
+    const allowExtraRoots =
+      rawPaths.length > 0 &&
+      SINGLE_FILE_READ_TOOLS.has(cleanTool) &&
+      Array.isArray(extraReadRoots) &&
+      extraReadRoots.length > 0;
+    const allAllowed = candidates.every((candidate) => {
+      if (typeof candidate !== "string" || !candidate.trim()) return false;
+      if (isPathInsideRoot(candidate, lockedSession.worktreePath)) return true;
+      if (allowExtraRoots) {
+        return extraReadRoots.some((root) => typeof root === "string" && root.trim() && isPathInsideRoot(candidate, root));
+      }
+      return false;
+    });
+    if (!allAllowed) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only read files inside the clean default-branch checkout.",
@@ -467,6 +594,7 @@ export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, reso
   if (mcp) {
     const allowedSet = new Set(unpagedToolsForStage(lockedSession.stage));
     if (
+      mcp.conflict ||
       !UNPAGED_MCP_SERVERS.has(mcp.server) ||
       UNPAGED_FORBIDDEN_TOOLS.includes(mcp.tool) ||
       !allowedSet.has(mcp.tool)
@@ -476,8 +604,8 @@ export function evaluateLockedToolCall({ lockedSession, toolName, toolArgs, reso
         reason: `Tool "${mcp.server}/${mcp.tool}" is not allowed during a locked background architecture run.`,
       };
     }
-    const targetDocId = typeof mcp.args?.documentId === "string" ? mcp.args.documentId.trim() : "";
-    if (targetDocId !== lockedSession.documentId) {
+    const { ids: targetDocIds, invalid: invalidDocId } = extractMcpDocumentIds(mcp.args);
+    if (invalidDocId || targetDocIds.length === 0 || !targetDocIds.every((id) => id === lockedSession.documentId)) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only access the repository's configured architecture canvas.",
@@ -856,6 +984,41 @@ function tryParseJson(text) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Extracts the last non-empty assistant/model response text from an Antigravity
+ * transcript JSONL file (`transcript_full.jsonl` or `transcript.jsonl`),
+ * supporting both Antigravity 2.0 `PLANNER_RESPONSE` entries and legacy
+ * `role: "assistant" | "model"` entries while ignoring `GENERIC` tool outputs.
+ */
+export function extractLastAssistantTextFromTranscript(rawJsonl) {
+  if (typeof rawJsonl !== "string" || !rawJsonl.trim()) return "";
+  const lines = rawJsonl.split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const entry = JSON.parse(lines[i]);
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const type = String(entry.type || "").toUpperCase();
+      const role = String(entry.role || entry.type || "").toLowerCase();
+      const isAssistant = type === "PLANNER_RESPONSE" || role === "assistant" || role === "model";
+      if (!isAssistant) continue;
+      const content =
+        typeof entry.content === "string"
+          ? entry.content
+          : Array.isArray(entry.content)
+            ? entry.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
+            : typeof entry.response === "string"
+              ? entry.response
+              : typeof entry.text === "string"
+                ? entry.text
+                : "";
+      if (content.trim()) return content;
+    } catch {
+      // Ignore malformed transcript line.
+    }
+  }
+  return "";
 }
 
 /**

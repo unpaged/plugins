@@ -30,6 +30,7 @@ import {
 } from "./auto-architecture-store.mjs";
 import {
   DESKTOP_MAX_PATCH_PREVIEW_CHARS,
+  DESKTOP_MAX_PROMPT_CHARS,
   buildAgyWorkerArgs,
   buildClaudeLockedSettings,
   buildClaudeWorkerArgs,
@@ -37,7 +38,9 @@ import {
   buildStage2Prompt,
   capPromptForDesktopArgv,
   extractAgyStreamResult,
+  extractLastAssistantTextFromTranscript,
   formatAgyStreamPrompt,
+  formatAutoLockPromptHeader,
   parseStage1Result,
   parseStage2Result,
 } from "./auto-architecture-worker-core.mjs";
@@ -436,47 +439,6 @@ export function defaultSpawnCli(file, args, options = {}) {
   });
 }
 
-function defaultExecFile(file, args, options = {}) {
-  return new Promise((resolvePromise) => {
-    const safeEnv = withSafeWindowsSpawnEnv(options.env ?? process.env);
-    const resolved = resolveWindowsExecutable(file, safeEnv);
-    if (process.platform === "win32" && !resolved.found && resolved.isBareName) {
-      resolvePromise({
-        ok: false,
-        code: "ENOENT",
-        timedOut: false,
-        stdout: "",
-        stderr: `spawn ${file} ENOENT`,
-      });
-      return;
-    }
-    execFile(
-      resolved.file,
-      args,
-      { cwd: tmpdir(), encoding: "utf8", maxBuffer: MAX_CLI_BUFFER, windowsHide: true, ...options, env: safeEnv },
-      (error, stdout, stderr) => {
-        if (error) {
-          resolvePromise({
-            ok: false,
-            code: error.code === "ENOENT" ? "ENOENT" : typeof error.code === "number" ? error.code : 1,
-            timedOut: Boolean(error.killed),
-            stdout: typeof stdout === "string" ? stdout : "",
-            stderr: typeof stderr === "string" ? stderr : error.message || "",
-          });
-          return;
-        }
-        resolvePromise({
-          ok: true,
-          code: 0,
-          timedOut: false,
-          stdout: typeof stdout === "string" ? stdout : "",
-          stderr: typeof stderr === "string" ? stderr : "",
-        });
-      }
-    );
-  });
-}
-
 function makeTaggedError(message, { source = "worker_cli", code = null, status = null, apiErrorStatus = null, apiErrorType = null } = {}) {
   const err = new Error(message);
   if (source) err.source = source;
@@ -759,68 +721,39 @@ async function callConversationService(
   return text.trim() ? JSON.parse(text) : {};
 }
 
-async function defaultSendDesktopMessage(conversationId, message, { projectId = "", execFn = defaultExecFile, env = process.env } = {}) {
-  const exe = env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
-  const file = exe || "agentapi";
-  const isDirectAgentApi = !exe || basename(exe).toLowerCase().startsWith("agentapi");
-  const safeMessage = capPromptForDesktopArgv(message);
-  const args = isDirectAgentApi
-    ? ["send-message", conversationId, safeMessage]
-    : ["agentapi", "send-message", conversationId, safeMessage];
-  const childEnv = { ...env };
-  if (projectId) childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
-  const res = await execFn(file, args, { env: childEnv, timeout: 30_000 });
-  if (!res.ok) {
-    throw makeTaggedError(`agentapi send-message failed: ${res.stderr || res.stdout || res.code}`, {
-      source: "worker_cli",
-    });
-  }
-  return res.stdout;
-}
+const TRANSCRIPT_FLUSH_GRACE_MS = 4_000;
 
 async function readLastAssistantResponseFromTranscript(conversationId, { appDataDir, homeDir = homedir() } = {}) {
   const baseDir = appDataDir || join(homeDir, ".gemini", "antigravity");
-  const transcriptPath = join(baseDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
-  try {
-    const raw = await readFile(transcriptPath, "utf8");
-    const lines = raw.split(/\r?\n/).filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const entry = JSON.parse(lines[i]);
-        const role = String(entry?.role || entry?.type || "").toLowerCase();
-        if (role === "assistant" || role === "model") {
-          const content =
-            typeof entry.content === "string"
-              ? entry.content
-              : Array.isArray(entry.content)
-                ? entry.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
-                : typeof entry.text === "string"
-                  ? entry.text
-                  : "";
-          if (content.trim()) return content;
-        }
-      } catch {
-        // Ignore malformed transcript line.
-      }
+  const logsDir = join(baseDir, "brain", conversationId, ".system_generated", "logs");
+  for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    try {
+      const raw = await readFile(join(logsDir, fileName), "utf8");
+      const text = extractLastAssistantTextFromTranscript(raw);
+      if (text.trim()) return text;
+    } catch {
+      // Transcript may not be readable in all hosts; fall back cleanly.
     }
-  } catch {
-    // Transcript may not be readable in all hosts; caller falls back cleanly.
   }
   return "";
 }
 
 /**
  * Runs a locked-down background conversation in the Antigravity Desktop App:
- * 1. Creates an idle conversation with no initial prompt.
- * 2. Registers its `conversationId` in `~/.unpaged/architecture/locked-sessions/`
- *    so the `PreToolUse` hook enforces read-only + single-canvas bounds with zero race.
- * 3. Sends the bounded prompt via `agentapi send-message`.
- * 4. Polls `GetConversation` until `RUN_STATE_IDLE` (or timeout/abort).
- * 5. In `finally`:
- *    - If confirmed idle: archives the conversation and unregisters the lock record.
- *    - If timed out, cancelled, or still running: marks the lock record `cancelled`
- *      immediately (fail-closed!), requests deletion/archival, and ONLY removes the
- *      lock record once the conversation is confirmed idle or deleted.
+ * 1. Pre-registers a random per-run lock token in `~/.unpaged/architecture/locked-sessions/`
+ *    and embeds `[unpaged-auto-lock:<token>]` at the start of the initial prompt so the
+ *    `PreToolUse` hook enforces read-only + single-canvas bounds with zero race even before
+ *    `CreateConversation` returns `conversationId`.
+ * 2. Starts the conversation directly via `CreateConversation` with `prompt: [{ text }]`
+ *    (which starts an actual turn immediately instead of queuing an undelivered message on
+ *    an idle conversation), then also binds `conversationId` in `locked-sessions/`.
+ * 3. Polls `GetConversation` until `RUN_STATE_IDLE` (or timeout/abort), reading the last
+ *    `PLANNER_RESPONSE` from `transcript_full.jsonl` / `transcript.jsonl`.
+ * 4. In `finally`:
+ *    - If confirmed idle: archives the conversation and unregisters both lock records.
+ *    - If timed out, cancelled, or still running: marks BOTH lock records `cancelled`
+ *      immediately (fail-closed!), requests deletion/archival, and ONLY removes them
+ *      once the conversation is confirmed idle or deleted.
  */
 export async function runAntigravityDesktopConversation({
   stage = "stage1",
@@ -836,13 +769,12 @@ export async function runAntigravityDesktopConversation({
   timeoutMs = stage === "stage2" ? STAGE2_TIMEOUT_MS : STAGE1_TIMEOUT_MS,
   pollIntervalMs = DESKTOP_POLL_INTERVAL_MS,
   idleGraceMs = 15_000,
+  transcriptFlushGraceMs = TRANSCRIPT_FLUSH_GRACE_MS,
   fetchFn = fetch,
-  sendMessageFn = defaultSendDesktopMessage,
   readTranscriptFn = readLastAssistantResponseFromTranscript,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = () => Date.now(),
   signal = null,
-  env = process.env,
 } = {}) {
   if (!lsAddress || !csrfToken) {
     return {
@@ -853,44 +785,88 @@ export async function runAntigravityDesktopConversation({
       }),
     };
   }
+  if (typeof prompt !== "string" || !prompt.trim()) {
+    return { ok: false, error: makeTaggedError("prompt is required", { source: "worker_cli" }) };
+  }
+  if (!isDocumentId(documentId) || !worktreePath) {
+    return {
+      ok: false,
+      error: makeTaggedError("Valid documentId and worktreePath are required to enforce single-canvas lock-down", {
+        source: "worker_cli",
+      }),
+    };
+  }
 
+  const lockToken = `run-${randomBytes(16).toString("hex")}`;
+  let lockTokenRegistered = false;
   let conversationId = null;
-  let messageSent = false;
+  let createExplicitlyRejected = false;
+  let sawRunning = false;
   let confirmedIdle = false;
   try {
+    const header = formatAutoLockPromptHeader(lockToken);
+    const boundedBody = capPromptForDesktopArgv(
+      prompt,
+      Math.max(1000, DESKTOP_MAX_PROMPT_CHARS - header.length)
+    );
+    const promptWithLock = `${header}${boundedBody}`;
+
+    // Register lock-down token BEFORE CreateConversation so PreToolUse locks down the
+    // conversation from its very first tool call with zero race!
+    const tokenRecord = await registerLockedSession(
+      lockToken,
+      { documentId, worktreePath, stage, ttlMs: timeoutMs + 60_000 },
+      { homeDir, now }
+    );
+    if (!tokenRecord) {
+      return {
+        ok: false,
+        error: makeTaggedError("Failed to register locked background session record", { source: "worker_cli" }),
+      };
+    }
+    lockTokenRegistered = true;
+
     const createBody = {
       title: String(title || "Unpaged Architecture Auto-update").slice(0, 120),
       model: stage === "stage1" ? "flash" : "pro",
       tags: ["unpaged-auto-architecture"],
+      prompt: [{ text: promptWithLock }],
     };
     if (projectId) createBody.projectId = projectId;
 
-    const created = await callConversationService({
-      lsAddress,
-      csrfToken,
-      method: "CreateConversation",
-      body: createBody,
-      fetchFn,
-    });
+    let created;
+    try {
+      created = await callConversationService({
+        lsAddress,
+        csrfToken,
+        method: "CreateConversation",
+        body: createBody,
+        fetchFn,
+      });
+    } catch (err) {
+      // Only a 4xx confirms the server refused the request before starting a turn.
+      // A 5xx (Connect's internal, unknown, unavailable, deadline_exceeded) does not
+      // prove the inline turn failed to start, so fail CLOSED in finally.
+      if (Number.isFinite(err?.status) && err.status >= 400 && err.status < 500) {
+        createExplicitlyRejected = true;
+      }
+      throw err;
+    }
     conversationId = created?.conversation?.id || created?.id || null;
     if (!conversationId) {
       return { ok: false, error: makeTaggedError("CreateConversation returned no conversation id", { source: "worker_cli" }) };
     }
 
-    // Register lock-down record BEFORE sending the prompt (zero PreToolUse race!).
+    // Also bind the concrete conversationId so later turns or truncated lastUserInput stay locked.
     await registerLockedSession(
       conversationId,
       { documentId, worktreePath, stage, ttlMs: timeoutMs + 60_000 },
       { homeDir, now }
     );
-
-    const boundedPrompt = capPromptForDesktopArgv(prompt);
-    await sendMessageFn(conversationId, boundedPrompt, { projectId, env });
-    messageSent = true;
     const sendCompletedAt = now();
 
     const deadline = sendCompletedAt + timeoutMs;
-    let sawRunning = false;
+    let idleAfterRunningAt = null;
     let lastState = null;
     while (now() < deadline) {
       if (signal?.aborted) {
@@ -913,16 +889,38 @@ export async function runAntigravityDesktopConversation({
       const runState = lastState?.runState || "";
       if (runState === "RUN_STATE_RUNNING") {
         sawRunning = true;
+        idleAfterRunningAt = null;
         continue;
       }
       if (runState === "RUN_STATE_IDLE") {
         const transcriptText = await readTranscriptFn(conversationId, { appDataDir, homeDir });
-        if (sawRunning || transcriptText.trim() || now() - sendCompletedAt >= idleGraceMs) {
+        if (transcriptText.trim()) {
           confirmedIdle = true;
           return {
             ok: true,
             conversationId,
-            raw: transcriptText || String(lastState?.summary || ""),
+            raw: transcriptText,
+          };
+        }
+        if (sawRunning) {
+          if (idleAfterRunningAt === null) {
+            idleAfterRunningAt = now();
+          }
+          if (now() - idleAfterRunningAt >= transcriptFlushGraceMs) {
+            confirmedIdle = true;
+            return {
+              ok: true,
+              conversationId,
+              raw: String(lastState?.summary || ""),
+            };
+          }
+        } else if (now() - sendCompletedAt >= idleGraceMs) {
+          // Never observed RUNNING and no transcript arrived: the inline turn may still be queued.
+          // Fail CLOSED (cancel + delete in finally) instead of unregistering lock records.
+          return {
+            ok: false,
+            conversationId,
+            error: makeTaggedError("Background architecture conversation never started", { source: "worker_cli" }),
           };
         }
       }
@@ -944,7 +942,7 @@ export async function runAntigravityDesktopConversation({
     return { ok: false, conversationId, error: wrapped };
   } finally {
     if (conversationId) {
-      if (confirmedIdle || !messageSent) {
+      if (confirmedIdle) {
         await callConversationService({
           lsAddress,
           csrfToken,
@@ -953,9 +951,15 @@ export async function runAntigravityDesktopConversation({
           fetchFn,
         }).catch(() => {});
         await unregisterLockedSession(conversationId, { homeDir }).catch(() => {});
+        if (lockTokenRegistered) {
+          await unregisterLockedSession(lockToken, { homeDir }).catch(() => {});
+        }
       } else {
         // Fail CLOSED immediately before any network call: even if the runaway
         // conversation continues invoking tools, auto-lock-guard.mjs denies them.
+        if (lockTokenRegistered) {
+          await markLockedSessionCancelled(lockToken, { homeDir, now }).catch(() => {});
+        }
         await markLockedSessionCancelled(conversationId, { homeDir, now }).catch(() => {});
         await callConversationService({
           lsAddress,
@@ -983,7 +987,7 @@ export async function runAntigravityDesktopConversation({
             fetchFn,
           });
           const rs = check?.conversation?.state?.runState || check?.state?.runState || "";
-          if (rs === "RUN_STATE_IDLE") {
+          if (sawRunning && rs === "RUN_STATE_IDLE") {
             safeToUnregister = true;
           }
         } catch (err) {
@@ -994,7 +998,18 @@ export async function runAntigravityDesktopConversation({
         }
         if (safeToUnregister) {
           await unregisterLockedSession(conversationId, { homeDir }).catch(() => {});
+          if (lockTokenRegistered) {
+            await unregisterLockedSession(lockToken, { homeDir }).catch(() => {});
+          }
         }
+      }
+    } else if (lockTokenRegistered) {
+      if (createExplicitlyRejected) {
+        await unregisterLockedSession(lockToken, { homeDir }).catch(() => {});
+      } else {
+        // CreateConversation failed without an explicit 4xx rejection (e.g. network error,
+        // timeout, or 5xx): fail CLOSED in case the server still started the turn.
+        await markLockedSessionCancelled(lockToken, { homeDir, now }).catch(() => {});
       }
     }
   }
@@ -1029,7 +1044,6 @@ export function createTwoStageWorker({
   desktopConfig = {},
   execFn = defaultSpawnCli,
   fetchFn = fetch,
-  sendMessageFn = defaultSendDesktopMessage,
   readTranscriptFn = readLastAssistantResponseFromTranscript,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = () => Date.now(),
@@ -1087,12 +1101,10 @@ export function createTwoStageWorker({
         appDataDir: desktopConfig.appDataDir ?? env.ANTIGRAVITY_APP_DATA_DIR ?? "",
         homeDir,
         fetchFn,
-        sendMessageFn,
         readTranscriptFn,
         sleepFn,
         now,
         signal,
-        env,
       });
       if (!desktopRes.ok && /ConversationService unavailable/i.test(desktopRes.error?.message || "")) {
         return runAgyHeadless({

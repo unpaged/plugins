@@ -2,6 +2,21 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
 
+## [1.23.2] - 2026-11-29
+
+### Fixed
+
+- **Hardened shared background Auto-update worker and lock-down guard (`plugins/unpaged`):** Keeps shared `monitors/auto-architecture-worker*.mjs` and `monitors/auto-lock-guard.mjs` in sync with `unpaged-antigravity 0.9.2`, including case/separator-folded checking of every present file-path and MCP argument key in `auto-lock-guard.mjs`, inline `CreateConversation` turn startup with pre-registered lock tokens, fail-closed handling for never-started turns and HTTP 5xx `CreateConversation` failures, and Antigravity 2.0 `PLANNER_RESPONSE` transcript parsing.
+
+## [unpaged-antigravity 0.9.2] - 2026-11-29
+
+### Fixed
+
+- **Antigravity Desktop background Auto-update turns now start, stay locked down, and parse native transcripts (`plugins/unpaged-antigravity`):**
+  - Starts background conversations directly via `CreateConversation` with an inline prompt (replacing the `agentapi send-message` follow-up that stayed unread on empty idle conversations) while pre-registering a random per-run lock token in `~/.unpaged/architecture/locked-sessions/` and embedding `[unpaged-auto-lock:<token>]` at the start of the prompt so `PreToolUse` enforces lock-down with zero race before `conversationId` arrives; fails closed on never-started turns past `idleGraceMs` and on `CreateConversation` network or 5xx errors.
+  - Checks every present path-like and MCP argument key using case/separator-folded matching in `auto-lock-guard.mjs` (preventing multi-key or variant-cased path escapes), permits read-only single-file reads of Unpaged's own MCP schemas and the background conversation's own offloaded step outputs, and keeps `auto_approve` for allowlisted background calls while leaving normal interactive chats at `allow`.
+  - Parses Antigravity 2.0 `PLANNER_RESPONSE` entries from `transcript_full.jsonl` / `transcript.jsonl` (ignoring `GENERIC` tool outputs) with a short post-run flush grace period.
+
 ## [1.23.1] - 2026-11-29
 
 ### Changed

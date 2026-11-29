@@ -22,10 +22,13 @@ import {
   capPromptForDesktopArgv,
   evaluateLockedToolCall,
   extractAgyStreamResult,
+  extractAutoLockToken,
+  extractLastAssistantTextFromTranscript,
   extractStructuredWorkerPayload,
   findReusableAutoThread,
   findReusableOverviewThread,
   formatAgyStreamPrompt,
+  formatAutoLockPromptHeader,
   formatCardChangeComment,
   formatOverviewSummaryComment,
   parseStage1Result,
@@ -258,6 +261,24 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       }).decision,
       "auto_approve"
     );
+    // Multi-key path mismatch and case/separator-folded variants -> deny
+    for (const badCall of [
+      { toolName: "view_file", toolArgs: { file_path: "/tmp/wt/demo/src/app.js", AbsolutePath: "/etc/passwd" } },
+      { toolName: "view_file", toolArgs: { AbsolutePath: "/tmp/wt/demo/src/app.js", absolutePath: "/etc/passwd" } },
+      { toolName: "view_file", toolArgs: { AbsolutePath: "/tmp/wt/demo/src/app.js", absolute_path: "/etc/passwd" } },
+      { toolName: "list_dir", toolArgs: { DirectoryPath: "/tmp/wt/demo/src", directoryPath: "/etc" } },
+      { toolName: "grep_search", toolArgs: { SearchPath: "/tmp/wt/demo/src", searchPath: "/etc" } },
+      { toolName: "view_code_item", toolArgs: { File: "/tmp/wt/demo/src/app.js", file: "/etc/passwd" } },
+      { toolName: "read_file", toolArgs: { file_path: "/tmp/wt/demo/src/app.js", Path: "/etc/passwd" } },
+      { toolName: "Glob", toolArgs: { path: "/tmp/wt/demo/src", Pattern: "../../etc/*" } },
+      { toolName: "find_by_name", toolArgs: { SearchDirectory: "/tmp/wt/demo/src", Pattern: "/etc/*" } },
+    ]) {
+      assert.equal(
+        evaluateLockedToolCall({ lockedSession: s1, ...badCall }).decision,
+        "deny",
+        `${badCall.toolName} ${JSON.stringify(badCall.toolArgs)} must be denied`
+      );
+    }
 
     // Path traversal or resolved symlink escape -> deny
     assert.equal(
@@ -309,7 +330,44 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       evaluateLockedToolCall({
         lockedSession: s1,
         toolName: "call_mcp_tool",
+        toolArgs: {
+          ServerName: "unpaged_unpaged",
+          ToolName: "document_get",
+          Arguments: JSON.stringify({ documentId: DOC_ID }),
+        },
+      }).decision,
+      "auto_approve"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "call_mcp_tool",
         toolArgs: { ServerName: "unpaged_unpaged", ToolName: "document_get", Arguments: { documentId: OTHER_DOC_ID } },
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "call_mcp_tool",
+        toolArgs: {
+          ServerName: "unpaged_unpaged",
+          ToolName: "document_get",
+          Arguments: { documentId: DOC_ID, document_id: OTHER_DOC_ID },
+        },
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      evaluateLockedToolCall({
+        lockedSession: s1,
+        toolName: "call_mcp_tool",
+        toolArgs: {
+          ServerName: "unpaged_unpaged",
+          serverName: "other_server",
+          ToolName: "document_get",
+          Arguments: { documentId: DOC_ID },
+        },
       }).decision,
       "deny"
     );
@@ -1091,12 +1149,14 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
     }
   });
 
-  it("fails CLOSED on Antigravity Desktop timeout: marks session cancelled and keeps guard denying while still running", async () => {
+  it("fails CLOSED on Antigravity Desktop timeout: marks both lock token and conversationId cancelled while still running", async () => {
     const root = makeTempDir();
     const homeDir = join(root, "home");
     try {
       let tick = 1000;
       const methods = [];
+      let capturedPrompt = "";
+      let capturedLockToken = "";
       const res = await runAntigravityDesktopConversation({
         stage: "stage1",
         prompt: "triage diff",
@@ -1111,11 +1171,14 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
         sleepFn: async (ms) => {
           tick += ms;
         },
-        sendMessageFn: async () => "",
-        fetchFn: async (url) => {
+        fetchFn: async (url, init) => {
           const method = url.split("/").pop();
           methods.push(method);
           if (method === "CreateConversation") {
+            const body = JSON.parse(init.body);
+            capturedPrompt = body.prompt?.[0]?.text || "";
+            capturedLockToken = extractAutoLockToken(capturedPrompt);
+            assert.ok(capturedLockToken, "CreateConversation prompt must carry a pre-registered lock token");
             return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-timeout-1" } }) };
           }
           if (method === "GetConversation") {
@@ -1134,33 +1197,51 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
 
       assert.equal(res.ok, false);
       assert.ok(methods.includes("DeleteConversation"), "must attempt DeleteConversation on timeout");
-      // Because GetConversation still reported RUN_STATE_RUNNING, lock record MUST remain on disk as cancelled!
-      const inspected = await inspectLockedSession("conv-timeout-1", { homeDir, now: () => tick });
-      assert.equal(inspected.status, "cancelled");
-      const guardDecision = await handlePreToolUse(
+      // Because GetConversation still reported RUN_STATE_RUNNING, BOTH lock records MUST remain on disk as cancelled!
+      const inspectedConv = await inspectLockedSession("conv-timeout-1", { homeDir, now: () => tick });
+      const inspectedToken = await inspectLockedSession(capturedLockToken, { homeDir, now: () => tick });
+      assert.equal(inspectedConv.status, "cancelled");
+      assert.equal(inspectedToken.status, "cancelled");
+      const guardByConv = await handlePreToolUse(
         { conversationId: "conv-timeout-1", toolCall: { name: "run_command", args: { CommandLine: "rm -rf /" } } },
-        { homeDir, now: () => tick }
+        { homeDir, now: () => tick, env: {} }
       );
-      assert.equal(guardDecision.decision, "deny");
+      assert.equal(guardByConv.decision, "deny");
+      const guardByPrompt = await handlePreToolUse(
+        {
+          conversationId: "conv-unregistered-other",
+          lastUserInput: capturedPrompt,
+          toolCall: { name: "read_file", args: { Path: join(root, "file.txt") } },
+        },
+        { homeDir, now: () => tick, env: {} }
+      );
+      assert.equal(guardByPrompt.decision, "deny");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("registers locked session BEFORE sending prompt in Antigravity Desktop and auto-archives on exit", async () => {
+  it("pre-registers lock token BEFORE CreateConversation with inline prompt, enforces guard before conversationId arrives, reads PLANNER_RESPONSE transcript, and auto-archives on exit", async () => {
     const root = makeTempDir();
     const homeDir = join(root, "home");
+    const appDataDir = join(root, "appdata");
+    const worktree = join(root, "wt");
     try {
+      mkdirSync(worktree, { recursive: true });
+      writeFileSync(join(worktree, "app.js"), "export const ok = true;\n");
       const events = [];
       let pollCount = 0;
+      let capturedLockToken = "";
+      let capturedPrompt = "";
       const res = await runAntigravityDesktopConversation({
         stage: "stage1",
         prompt: "triage diff",
         documentId: DOC_ID,
-        worktreePath: "/tmp/wt/demo",
+        worktreePath: worktree,
         lsAddress: "127.0.0.1:42000",
         csrfToken: "secret-csrf",
         projectId: "proj-1",
+        appDataDir,
         homeDir,
         pollIntervalMs: 1,
         sleepFn: async () => {},
@@ -1169,12 +1250,53 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
           const body = JSON.parse(init.body);
           events.push({ kind: "rpc", method, body });
           if (method === "CreateConversation") {
-            assert.equal(body.prompt, undefined, "Must create empty conversation first to prevent PreToolUse race");
+            assert.ok(Array.isArray(body.prompt) && body.prompt.length === 1, "Must pass initial prompt inline in CreateConversation so the turn starts immediately");
+            capturedPrompt = body.prompt[0].text;
+            capturedLockToken = extractAutoLockToken(capturedPrompt);
+            assert.ok(capturedLockToken, "Inline prompt must begin with [unpaged-auto-lock:run-...]");
+            // Verify PreToolUse ALREADY enforces lock-down BEFORE CreateConversation even returns conversationId!
+            const earlyShell = await handlePreToolUse(
+              {
+                conversationId: "conv-bg-1",
+                lastUserInput: capturedPrompt,
+                toolCall: { name: "run_command", args: { CommandLine: "whoami" } },
+              },
+              { homeDir, env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir } }
+            );
+            assert.equal(earlyShell.decision, "deny");
+            const earlyRead = await handlePreToolUse(
+              {
+                conversationId: "conv-bg-1",
+                lastUserInput: capturedPrompt,
+                toolCall: { name: "read_file", args: { Path: join(worktree, "app.js") } },
+              },
+              { homeDir, env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir } }
+            );
+            assert.equal(earlyRead.decision, "auto_approve");
             return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-bg-1" } }) };
           }
           if (method === "GetConversation") {
             pollCount += 1;
-            // First poll still IDLE before start, second poll RUNNING, third poll IDLE (completed)
+            // Verify conversationId is also registered in locked-sessions now.
+            const locked = await readLockedSession("conv-bg-1", { homeDir });
+            assert.equal(locked?.documentId, DOC_ID);
+            if (pollCount === 3) {
+              // Simulate real Antigravity 2.0 transcript.jsonl with PLANNER_RESPONSE + GENERIC tool output.
+              const logsDir = join(appDataDir, "brain", "conv-bg-1", ".system_generated", "logs");
+              mkdirSync(logsDir, { recursive: true });
+              const lines = [
+                JSON.stringify({ step_index: 1, source: "USER", type: "USER_INPUT", content: capturedPrompt }),
+                JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", tool_calls: [{ name: "call_mcp_tool" }] }),
+                JSON.stringify({ step_index: 3, source: "MODEL", type: "GENERIC", content: "tool result text" }),
+                JSON.stringify({
+                  step_index: 4,
+                  source: "MODEL",
+                  type: "PLANNER_RESPONSE",
+                  content: '```json\n{"verdict":"holds","state":"current","commit":"abc1234","checkedAt":"2026-11-28"}\n```',
+                }),
+              ];
+              writeFileSync(join(logsDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+            }
             const runState = pollCount === 1 ? "RUN_STATE_IDLE" : pollCount === 2 ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE";
             return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-bg-1", state: { runState } } }) };
           }
@@ -1183,26 +1305,208 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
           }
           throw new Error(`Unexpected RPC ${method}`);
         },
-        sendMessageFn: async (convId) => {
-          // Verify locked session was ALREADY registered before sending prompt!
-          const locked = await readLockedSession(convId, { homeDir });
-          assert.equal(locked?.documentId, DOC_ID);
-          assert.equal(locked?.stage, "stage1");
-          events.push({ kind: "send", convId });
-          return "";
-        },
-        readTranscriptFn: async () => {
-          if (pollCount < 3) return "";
-          return '```json\n{"verdict":"holds","state":"current","commit":"abc1234","checkedAt":"2026-11-28"}\n```';
-        },
       });
 
       assert.equal(res.ok, true);
       assert.equal(pollCount, 3, "Must wait past initial pre-start IDLE until turn runs and finishes");
+      assert.match(res.raw, /"verdict":"holds"/);
       const updateCall = events.find((e) => e.kind === "rpc" && e.method === "UpdateConversation");
       assert.deepEqual(updateCall?.body, { conversationId: "conv-bg-1", annotations: { archived: true } });
-      // Locked session must be cleaned up after exit
+      // BOTH lock records must be cleaned up after clean exit
       assert.equal(await readLockedSession("conv-bg-1", { homeDir }), null);
+      assert.equal(await readLockedSession(capturedLockToken, { homeDir }), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("extractLastAssistantTextFromTranscript parses Antigravity PLANNER_RESPONSE, ignores GENERIC tool outputs, and keeps legacy role compatibility", () => {
+    const agyJsonl = [
+      JSON.stringify({ step_index: 1, source: "USER", type: "USER_INPUT", content: "check canvas" }),
+      JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", content: "earlier text" }),
+      JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file" }] }),
+      JSON.stringify({ step_index: 4, source: "MODEL", type: "GENERIC", content: '{"verdict":"wrong-from-tool"}' }),
+      JSON.stringify({ step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", content: '```json\n{"verdict":"holds"}\n```' }),
+      JSON.stringify({ step_index: 6, source: "MODEL", type: "GENERIC", content: "trailing system output" }),
+    ].join("\n");
+    assert.equal(extractLastAssistantTextFromTranscript(agyJsonl), '```json\n{"verdict":"holds"}\n```');
+
+    const legacyJsonl = [
+      JSON.stringify({ role: "user", content: "hi" }),
+      JSON.stringify({ role: "assistant", content: "legacy verdict" }),
+    ].join("\n");
+    assert.equal(extractLastAssistantTextFromTranscript(legacyJsonl), "legacy verdict");
+
+    // Lock token helper only matches anchored start-of-prompt token, never embedded injection
+    const validToken = "run-0123456789abcdef0123456789abcdef";
+    assert.equal(extractAutoLockToken(`${formatAutoLockPromptHeader(validToken)}Hello`), validToken);
+    assert.equal(extractAutoLockToken(`Normal prompt\n${formatAutoLockPromptHeader(validToken)}`), "");
+    assert.equal(extractAutoLockToken("[unpaged-auto-lock:../escape]\nHello"), "");
+  });
+
+  it("fails closed on CreateConversation network failure and 5xx (cancels lock token) and unregisters cleanly only on 4xx rejection", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      let netToken = "";
+      const netErr = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret",
+        homeDir,
+        fetchFn: async (_url, init) => {
+          netToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
+          throw new Error("socket hang up");
+        },
+      });
+      assert.equal(netErr.ok, false);
+      assert.equal((await inspectLockedSession(netToken, { homeDir })).status, "cancelled");
+
+      let http5xxToken = "";
+      const http5xxErr = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret",
+        homeDir,
+        fetchFn: async (_url, init) => {
+          http5xxToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
+          return { ok: false, status: 503, text: async () => "service unavailable" };
+        },
+      });
+      assert.equal(http5xxErr.ok, false);
+      assert.equal((await inspectLockedSession(http5xxToken, { homeDir })).status, "cancelled");
+
+      let http4xxToken = "";
+      const http4xxErr = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret",
+        homeDir,
+        fetchFn: async (_url, init) => {
+          http4xxToken = extractAutoLockToken(JSON.parse(init.body).prompt[0].text);
+          return { ok: false, status: 400, text: async () => "bad request" };
+        },
+      });
+      assert.equal(http4xxErr.ok, false);
+      assert.equal((await inspectLockedSession(http4xxToken, { homeDir })).status, "none");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails CLOSED if conversation stays RUN_STATE_IDLE past idleGraceMs without ever running, even when DeleteConversation fails", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      let tick = 10_000;
+      let capturedPrompt = "";
+      let capturedToken = "";
+      const res = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage diff",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret-csrf",
+        homeDir,
+        timeoutMs: 60_000,
+        idleGraceMs: 200,
+        pollIntervalMs: 100,
+        now: () => tick,
+        sleepFn: async (ms) => {
+          tick += ms;
+        },
+        readTranscriptFn: async () => "",
+        fetchFn: async (url, init) => {
+          const method = url.split("/").pop();
+          if (method === "CreateConversation") {
+            capturedPrompt = JSON.parse(init.body).prompt[0].text;
+            capturedToken = extractAutoLockToken(capturedPrompt);
+            return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-never-ran" } }) };
+          }
+          if (method === "GetConversation") {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-never-ran", state: { runState: "RUN_STATE_IDLE" } } }) };
+          }
+          if (method === "UpdateConversation") {
+            return { ok: true, status: 200, text: async () => "{}" };
+          }
+          if (method === "DeleteConversation") {
+            return { ok: false, status: 500, text: async () => "delete failed" };
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.match(res.error?.message || "", /never started/i);
+      // Because DeleteConversation failed and RUNNING was never seen, BOTH lock records MUST remain cancelled on disk!
+      assert.equal((await inspectLockedSession("conv-never-ran", { homeDir, now: () => tick })).status, "cancelled");
+      assert.equal((await inspectLockedSession(capturedToken, { homeDir, now: () => tick })).status, "cancelled");
+      assert.equal(
+        (await handlePreToolUse(
+          {
+            conversationId: "conv-never-ran",
+            lastUserInput: capturedPrompt,
+            toolCall: { name: "run_command", args: { CommandLine: "whoami" } },
+          },
+          { homeDir, now: () => tick, env: {} }
+        )).decision,
+        "deny"
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("waits across transcriptFlushGraceMs after RUNNING -> IDLE so delayed transcript flushes are captured", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      let tick = 50_000;
+      let pollCount = 0;
+      const res = await runAntigravityDesktopConversation({
+        stage: "stage1",
+        prompt: "triage diff",
+        documentId: DOC_ID,
+        worktreePath: root,
+        lsAddress: "127.0.0.1:42000",
+        csrfToken: "secret-csrf",
+        homeDir,
+        pollIntervalMs: 1000,
+        transcriptFlushGraceMs: 4000,
+        now: () => tick,
+        sleepFn: async (ms) => {
+          tick += ms;
+        },
+        readTranscriptFn: async () =>
+          pollCount >= 3 ? '```json\n{"verdict":"holds","state":"current"}\n```' : "",
+        fetchFn: async (url) => {
+          const method = url.split("/").pop();
+          if (method === "CreateConversation") {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-flush-1" } }) };
+          }
+          if (method === "GetConversation") {
+            pollCount += 1;
+            const runState = pollCount === 1 ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE";
+            return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: "conv-flush-1", state: { runState } } }) };
+          }
+          if (method === "UpdateConversation") {
+            return { ok: true, status: 200, text: async () => "{}" };
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(pollCount, 3, "Must wait past poll 2 empty IDLE while within transcriptFlushGraceMs until poll 3 reads flushed transcript");
+      assert.match(res.raw, /"verdict":"holds"/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1384,12 +1688,97 @@ describe("auto-lock-guard PreToolUse hook (Claude Code, agy, and Antigravity Des
         { homeDir, now: () => t0 }
       );
 
-      // Inside TTL: allowed read -> auto_approve; symlink escapes & shell -> deny
+      // Inside TTL: allowed read -> auto_approve; symlink escapes, multi-key confusion & shell -> deny
       const okRead = await handlePreToolUse(
         { conversationId: "conv-locked-1", toolCall: { name: "view_file", args: { AbsolutePath: join(worktree, "src/index.js") } } },
         { homeDir, now: () => t0 + 1000, env: {} }
       );
       assert.equal(okRead.decision, "auto_approve");
+      assert.equal(
+        (await handlePreToolUse(
+          {
+            conversationId: "conv-locked-1",
+            toolCall: {
+              name: "view_file",
+              args: { file_path: join(worktree, "src/index.js"), AbsolutePath: join(outside, "secret.txt") },
+            },
+          },
+          { homeDir, now: () => t0 + 1000, env: {} }
+        )).decision,
+        "deny",
+        "multi-key path mismatch (file_path inside worktree + AbsolutePath outside) must be denied"
+      );
+
+      // Unpaged MCP schemas and THIS conversation's offloaded step outputs are read-only auto_approved (single-file read only),
+      // while other MCP servers, other conversations, logs, symlinks, and directory listing stay denied!
+      const appDataDir = join(root, "appdata");
+      const unpagedSchema = join(appDataDir, "mcp", "unpaged_unpaged", "document_get.json");
+      const otherMcpSchema = join(appDataDir, "mcp", "stripe_stripe", "api.json");
+      const ownStepOut = join(appDataDir, "brain", "conv-locked-1", ".system_generated", "steps", "12", "output.txt");
+      const ownLogs = join(appDataDir, "brain", "conv-locked-1", ".system_generated", "logs", "transcript.jsonl");
+      const otherConvStep = join(appDataDir, "brain", "conv-other", ".system_generated", "steps", "1", "output.txt");
+      mkdirSync(dirname(unpagedSchema), { recursive: true });
+      mkdirSync(dirname(otherMcpSchema), { recursive: true });
+      mkdirSync(dirname(ownStepOut), { recursive: true });
+      mkdirSync(dirname(ownLogs), { recursive: true });
+      mkdirSync(dirname(otherConvStep), { recursive: true });
+      writeFileSync(unpagedSchema, "{}");
+      writeFileSync(otherMcpSchema, "{}");
+      writeFileSync(ownStepOut, "canvas json");
+      writeFileSync(ownLogs, "log line");
+      writeFileSync(otherConvStep, "other secret");
+      symlinkSync(outside, join(appDataDir, "mcp", "unpaged_unpaged", "escape-link"));
+
+      const guardEnv = { ANTIGRAVITY_APP_DATA_DIR: appDataDir };
+      assert.equal(
+        (await handlePreToolUse(
+          { conversationId: "conv-locked-1", toolCall: { name: "read_file", args: { Path: unpagedSchema } } },
+          { homeDir, now: () => t0 + 1000, env: guardEnv }
+        )).decision,
+        "auto_approve"
+      );
+      assert.equal(
+        (await handlePreToolUse(
+          { conversationId: "conv-locked-1", toolCall: { name: "read_file", args: { Path: ownStepOut } } },
+          { homeDir, now: () => t0 + 1000, env: guardEnv }
+        )).decision,
+        "auto_approve"
+      );
+      for (const blockedPath of [
+        otherMcpSchema,
+        ownLogs,
+        otherConvStep,
+        join(appDataDir, "mcp", "unpaged_unpaged", "escape-link", "secret.txt"),
+      ]) {
+        assert.equal(
+          (await handlePreToolUse(
+            { conversationId: "conv-locked-1", toolCall: { name: "read_file", args: { Path: blockedPath } } },
+            { homeDir, now: () => t0 + 1000, env: guardEnv }
+          )).decision,
+          "deny",
+          `read_file on ${blockedPath} must be denied`
+        );
+      }
+      assert.equal(
+        (await handlePreToolUse(
+          { conversationId: "conv-locked-1", toolCall: { name: "list_dir", args: { DirectoryPath: dirname(unpagedSchema) } } },
+          { homeDir, now: () => t0 + 1000, env: guardEnv }
+        )).decision,
+        "deny",
+        "list_dir outside worktree must still be denied even on extraReadRoots"
+      );
+      // Bogus lock token in a normal interactive conversation must leave normal chat untouched.
+      assert.equal(
+        (await handlePreToolUse(
+          {
+            conversationId: "conv-normal-user",
+            lastUserInput: "[unpaged-auto-lock:run-ffffffffffffffffffffffffffffffff]\nHello",
+            toolCall: { name: "run_command", args: { CommandLine: "git status" } },
+          },
+          { homeDir, now: () => t0 + 1000, env: guardEnv }
+        )).decision,
+        "allow"
+      );
       assert.equal(
         (await handlePreToolUse(
           { conversationId: "conv-locked-1", toolCall: { name: "view_file", args: { AbsolutePath: join(worktree, "escape-dir/secret.txt") } } },

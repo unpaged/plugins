@@ -3,7 +3,7 @@
   "name": "unpaged",
   "displayName": "Unpaged",
   "description": "Visual plans, architecture documents, and whiteboards on Unpaged — render plans as interactive canvases, keep repository architecture docs in step with the code via manual checks or opt-in background Auto-update from a native side panel, attach Can view invite links to GitHub PRs, receive @agent comments, keep Decision logs, and compile as-built records.",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Unpaged",

@@ -21,13 +21,46 @@ import { inspectLockedSession } from "./auto-architecture-store.mjs";
 import {
   AGY_READ_TOOLS,
   CLAUDE_READ_TOOLS,
+  UNPAGED_MCP_SERVERS,
   evaluateLockedToolCall,
-  extractFileToolPath,
+  extractAllFileToolPaths,
+  extractAutoLockToken,
 } from "./auto-architecture-worker-core.mjs";
 
 hardenWindowsCurrentDirectoryLookup();
 
 const MAX_POLICY_BYTES = 64 * 1024;
+const SAFE_BRAIN_CONV_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function buildAntigravityExtraReadRoots({
+  homeDir,
+  env = process.env,
+  conversationId = "",
+  resolvePath = resolveCanonicalPath,
+} = {}) {
+  const roots = [];
+  const baseDirs = new Set();
+  if (typeof env?.ANTIGRAVITY_APP_DATA_DIR === "string" && env.ANTIGRAVITY_APP_DATA_DIR.trim()) {
+    baseDirs.add(env.ANTIGRAVITY_APP_DATA_DIR.trim());
+  }
+  if (typeof homeDir === "string" && homeDir.trim()) {
+    baseDirs.add(join(homeDir, ".gemini", "antigravity"));
+    baseDirs.add(join(homeDir, ".gemini", "antigravity-cli"));
+  }
+  for (const baseDir of baseDirs) {
+    for (const serverName of UNPAGED_MCP_SERVERS) {
+      roots.push(resolvePath(join(baseDir, "mcp", serverName)));
+    }
+    if (
+      typeof conversationId === "string" &&
+      SAFE_BRAIN_CONV_ID.test(conversationId) &&
+      !conversationId.startsWith("run-")
+    ) {
+      roots.push(resolvePath(join(baseDir, "brain", conversationId, ".system_generated", "steps")));
+    }
+  }
+  return roots;
+}
 
 function readStdin() {
   return new Promise((resolvePromise) => {
@@ -148,27 +181,43 @@ export async function handlePreToolUse(
       return {};
     }
     const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
-    if (!conversationId) {
+    const promptLockToken = extractAutoLockToken(input.lastUserInput);
+    if (!conversationId && !promptLockToken) {
       return { decision: "allow" };
     }
-    const inspected = await inspectLockedSession(conversationId, { homeDir, now });
-    if (inspected.status === "corrupt") {
-      return formatDeny(
-        false,
-        "Locked background architecture session record is unreadable; denying tool call safely."
-      );
+    const convInspected = conversationId
+      ? await inspectLockedSession(conversationId, { homeDir, now })
+      : { status: "none", session: null };
+    const tokenInspected = promptLockToken
+      ? await inspectLockedSession(promptLockToken, { homeDir, now })
+      : { status: "none", session: null };
+
+    for (const inspected of [convInspected, tokenInspected]) {
+      if (inspected.status === "corrupt") {
+        return formatDeny(
+          false,
+          "Locked background architecture session record is unreadable; denying tool call safely."
+        );
+      }
+      if (inspected.status === "expired" || inspected.status === "cancelled") {
+        return formatDeny(
+          false,
+          "Locked background architecture session has expired or been cancelled; denying tool call safely."
+        );
+      }
     }
-    if (inspected.status === "expired" || inspected.status === "cancelled") {
-      return formatDeny(
-        false,
-        "Locked background architecture session has expired or been cancelled; denying tool call safely."
-      );
-    }
-    if (inspected.status !== "locked" || !inspected.session) {
+
+    const activeInspected =
+      convInspected.status === "locked" && convInspected.session
+        ? convInspected
+        : tokenInspected.status === "locked" && tokenInspected.session
+          ? tokenInspected
+          : null;
+    if (!activeInspected) {
       // Not a background auto-architecture conversation — leave untouched.
       return { decision: "allow" };
     }
-    lockedSession = inspected.session;
+    lockedSession = activeInspected.session;
   }
 
   const toolName = claudeMode
@@ -189,29 +238,42 @@ export async function handlePreToolUse(
     worktreePath: resolvePath(lockedSession.worktreePath),
   };
 
-  let resolvedTarget = null;
+  let resolvedTargets = null;
   if (AGY_READ_TOOLS.includes(toolName) || CLAUDE_READ_TOOLS.includes(toolName)) {
-    const rawTarget = extractFileToolPath(toolName, toolArgs);
-    if (rawTarget) {
-      // Resolve relative paths against hook cwd (or worktreePath) before canonicalizing.
+    const { paths: rawTargets, invalid } = extractAllFileToolPaths(toolName, toolArgs);
+    if (invalid) {
+      return formatDeny(claudeMode, "Locked background architecture run received a malformed file path argument.");
+    }
+    if (rawTargets.length > 0) {
+      // Resolve every present path key against hook cwd (or worktreePath) before canonicalizing
+      // so multi-key mismatches (e.g. file_path inside worktree + AbsolutePath outside) always deny.
       const baseDir = rawCwd || lockedSession.worktreePath;
-      const expanded = rawTarget.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawTarget)
-        ? rawTarget
-        : resolve(baseDir, rawTarget);
-      resolvedTarget = resolvePath(expanded);
+      resolvedTargets = rawTargets.map((rawTarget) => {
+        const expanded =
+          rawTarget.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawTarget)
+            ? rawTarget
+            : resolve(baseDir, rawTarget);
+        return resolvePath(expanded);
+      });
     } else if (toolName === "Glob" || toolName === "Grep") {
-      resolvedTarget = canonicalCwd || "";
+      resolvedTargets = canonicalCwd ? [canonicalCwd] : [];
     } else {
-      resolvedTarget = "";
+      resolvedTargets = [];
     }
   }
+
+  const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
+  const extraReadRoots = claudeMode
+    ? []
+    : buildAntigravityExtraReadRoots({ homeDir, env, conversationId, resolvePath });
 
   const evaluated = evaluateLockedToolCall({
     lockedSession: canonicalSession,
     toolName,
     toolArgs,
-    resolvedPath: resolvedTarget,
+    resolvedPaths: resolvedTargets,
     cwd: canonicalCwd || null,
+    extraReadRoots,
   });
 
   if (evaluated.decision === "deny") {
