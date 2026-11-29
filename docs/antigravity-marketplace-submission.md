@@ -38,7 +38,7 @@ Unpaged for Google Antigravity turns implementation plans and system architectur
 ## Suggested / verification prompts
 
 1. `Create a visual plan on Unpaged for adding a --json output flag to this CLI` — drafts a grounded phased plan, renders the overview, phase canvases, and Decision log on Unpaged, checks each canvas with `node_picture`, returns the edit link, and arms `@agent` comment push.
-2. `Compare this repo's architecture canvas with the code` — checks claims since the last compared commit in a clean-slate helper, updates the date note/comment thread on Unpaged, saves the local mode-0600 verdict, and updates the **Unpaged Architecture** side panel.
+2. `Compare this repo's architecture canvas with the code` — checks claims since the last compared commit in a clean-slate helper, updates the date note/comment thread on Unpaged, saves the local mode-0600 verdict, and updates the **Unpaged** side panel.
 3. On the rendered canvas in Unpaged, add a comment mentioning `@agent` asking to add a verification task to Phase 1 — the background listener wakes Antigravity, acknowledges with `"On it…"`, updates the canvas via Unpaged MCP tools, replies with a one-line summary, leaves the thread open, and re-arms.
 4. After approving and implementing the plan: `Compile the as-built record on Unpaged for this branch` — creates the nested `📐 As built · <date>` canvas and stamps the plan `✅ BUILT`.
 

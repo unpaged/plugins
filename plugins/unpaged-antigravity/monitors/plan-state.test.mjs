@@ -20,6 +20,7 @@ import {
   upsertRepoPlan,
   writeListenerBinding,
 } from "./plan-state.mjs";
+import { writeSidecarRuntime } from "./panel-listener.mjs";
 import { handlePostToolState } from "./post-tool-state.mjs";
 
 const PLANS_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "plans.mjs");
@@ -309,5 +310,41 @@ test("post-tool-state captures Unpaged status stamp edits and keys.mjs store bin
     const updatedBinding = await readListenerBinding(DOC_1, { homeDir: home });
     assert.equal(updatedBinding?.title, "Canvas Title");
     assert.equal(updatedBinding?.requested, false);
+
+    // 8. CLI sessions (`antigravity-cli` or mismatched LS address) never request Desktop sidecar binding.
+    await writeSidecarRuntime({
+      homeDir: home,
+      pid: process.pid,
+      port: 43211,
+      appDataDir: "/tmp/ag-desktop",
+      lsAddress: "127.0.0.1:49002",
+    });
+    const rCli = await handlePostToolState(
+      {
+        conversationId: "conv-cli-1",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: `node keys.mjs store ${DOC_2}` } },
+      },
+      {
+        homeDir: home,
+        env: { ANTIGRAVITY_APP_DATA_DIR: "/tmp/antigravity-cli" },
+      }
+    );
+    assert.deepEqual(rCli, { action: "noop" });
+    assert.equal(await readListenerBinding(DOC_2, { homeDir: home }), null);
+
+    const rWrongLs = await handlePostToolState(
+      {
+        conversationId: "conv-cli-2",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: `node keys.mjs store ${DOC_2}` } },
+      },
+      {
+        homeDir: home,
+        env: { ANTIGRAVITY_APP_DATA_DIR: "/tmp/ag-desktop", ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:59999" },
+      }
+    );
+    assert.deepEqual(rWrongLs, { action: "noop" });
+    assert.equal(await readListenerBinding(DOC_2, { homeDir: home }), null);
   });
 });

@@ -30,7 +30,6 @@ import { join } from "node:path";
 import {
   KEY_DIR_RELATIVE,
   LEGACY_KEY_FILE_RELATIVE,
-  SIDECAR_RUNTIME_FILE_RELATIVE,
   STATUS_DIR_RELATIVE,
   boardRow,
   extractMint,
@@ -45,12 +44,19 @@ import {
   retireKeyFile
 } from "./listen-core.mjs";
 import { probeMonitorOwnership } from "./ownership.mjs";
+import {
+  configHashFor,
+  hashLsAddress,
+  isCliAppDataDir,
+  readSidecarRuntime
+} from "./panel-listener.mjs";
+import { isConversationId } from "./plan-state-core.mjs";
+import { readListenerBinding } from "./plan-state.mjs";
 
 const home = homedir();
 const keyDir = join(home, KEY_DIR_RELATIVE);
 const statusDir = join(home, STATUS_DIR_RELATIVE);
 const legacyKeyFile = join(home, LEGACY_KEY_FILE_RELATIVE);
-const sidecarRuntimeFile = join(home, SIDECAR_RUNTIME_FILE_RELATIVE);
 
 function say(line) {
   process.stdout.write(`${line}\n`);
@@ -369,22 +375,26 @@ async function status(documentId) {
   say("written");
 }
 
-async function readLiveSidecarPid() {
-  try {
-    const parsed = JSON.parse(await readFile(sidecarRuntimeFile, "utf8"));
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      Number.isSafeInteger(parsed.pid) &&
-      parsed.pid > 0 &&
-      isAlive(parsed.pid)
-    ) {
-      return parsed.pid;
-    }
-  } catch {
-    // Sidecar not running.
+async function readMatchingSidecarRuntime() {
+  const envAppData =
+    typeof process.env.ANTIGRAVITY_APP_DATA_DIR === "string"
+      ? process.env.ANTIGRAVITY_APP_DATA_DIR.trim()
+      : "";
+  if (isCliAppDataDir(envAppData)) {
+    return null;
   }
-  return null;
+  const runtime = await readSidecarRuntime({ homeDir: home });
+  if (!runtime || !isAlive(runtime.pid)) {
+    return null;
+  }
+  const envLsHash = hashLsAddress(process.env.ANTIGRAVITY_LS_ADDRESS || "");
+  if (runtime.lsAddressHash && envLsHash !== runtime.lsAddressHash) {
+    return null;
+  }
+  if (runtime.appDataDir && envAppData && runtime.appDataDir !== envAppData) {
+    return null;
+  }
+  return runtime;
 }
 
 function sleepMs(ms) {
@@ -392,34 +402,58 @@ function sleepMs(ms) {
 }
 
 async function desktopHost(documentId) {
-  const pid = await readLiveSidecarPid();
-  if (!pid) {
+  const runtime = await readMatchingSidecarRuntime();
+  if (!runtime) {
     say("desktop-host:absent");
     return 0;
   }
+  const pid = runtime.pid;
   if (!isDocumentId(documentId)) {
     say(`desktop-host:running ${pid}`);
     return 0;
   }
-  const deadline = Date.now() + 4000;
+  const storedConfig = await loadConfig(documentId);
+  if (!storedConfig) {
+    say("desktop-host:timeout");
+    return 0;
+  }
+  const expectedConfigHash = configHashFor(storedConfig);
+  const envConv = isConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID)
+    ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+    : null;
+  const waitMsRaw = Number.parseInt(process.env.UNPAGED_DESKTOP_HOST_WAIT_MS || "", 10);
+  const waitMs = Number.isFinite(waitMsRaw) && waitMsRaw >= 0 && waitMsRaw <= 10_000 ? waitMsRaw : 4000;
+  const deadline = Date.now() + waitMs;
   let lastState = null;
   while (Date.now() <= deadline) {
     try {
-      const status = JSON.parse(await readFile(join(statusDir, `${documentId}.json`), "utf8"));
-      if (
-        status &&
-        status.documentId === documentId &&
-        status.transport === "panel-v1" &&
-        status.pid === pid
-      ) {
-        const owner = await probeMonitorOwnership({ home, documentId });
-        if (owner && owner.pid === pid && owner.ownerId === status.ownerId) {
-          if (status.state === "connected") {
-            say("desktop-host:connected");
-            return 0;
-          }
-          if (status.state === "connecting" || status.state === "reconnecting") {
-            lastState = status.state;
+      const binding = await readListenerBinding(documentId, { homeDir: home }).catch(() => null);
+      const bindingConv = binding?.conversationId || null;
+      const expectedConv = envConv || bindingConv;
+      const bindingMatches =
+        Boolean(expectedConv) &&
+        (!envConv || !bindingConv || bindingConv === envConv) &&
+        binding?.requested !== true;
+
+      if (bindingMatches) {
+        const status = JSON.parse(await readFile(join(statusDir, `${documentId}.json`), "utf8"));
+        if (
+          status &&
+          status.documentId === documentId &&
+          status.transport === "panel-v1" &&
+          status.pid === pid &&
+          status.conversationId === expectedConv &&
+          status.configHash === expectedConfigHash
+        ) {
+          const owner = await probeMonitorOwnership({ home, documentId });
+          if (owner && owner.pid === pid && owner.ownerId === status.ownerId) {
+            if (status.state === "connected") {
+              say("desktop-host:connected");
+              return 0;
+            }
+            if (status.state === "connecting" || status.state === "reconnecting") {
+              lastState = status.state;
+            }
           }
         }
       }
@@ -427,7 +461,7 @@ async function desktopHost(documentId) {
       // Wait for sidecar watcher to pick up the new binding.
     }
     if (Date.now() >= deadline) break;
-    await sleepMs(200);
+    await sleepMs(Math.min(200, Math.max(20, deadline - Date.now())));
   }
   say(lastState ? `desktop-host:${lastState}` : "desktop-host:timeout");
   return 0;

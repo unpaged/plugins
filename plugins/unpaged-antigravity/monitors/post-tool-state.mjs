@@ -15,6 +15,7 @@ import { hardenWindowsCurrentDirectoryLookup } from "./auto-architecture-git.mjs
 import { inspectLockedSession } from "./auto-architecture-store.mjs";
 import { extractAutoLockToken } from "./auto-architecture-worker-core.mjs";
 import { isDocumentId } from "./listen-core.mjs";
+import { hashLsAddress, isCliAppDataDir, readSidecarRuntime } from "./panel-listener.mjs";
 import {
   extractKeysStoreDocumentId,
   isConversationId,
@@ -145,6 +146,21 @@ export async function handlePostToolState(
     const cmd = String(toolArgs.CommandLine || toolArgs.command || "");
     const documentId = extractKeysStoreDocumentId(cmd);
     if (documentId && conversationId) {
+      // Never route terminal `agy` CLI sessions through a separately open Desktop sidecar.
+      const envAppData = typeof env?.ANTIGRAVITY_APP_DATA_DIR === "string" ? env.ANTIGRAVITY_APP_DATA_DIR.trim() : "";
+      if (isCliAppDataDir(envAppData)) {
+        return { action: "noop" };
+      }
+      const runtime = await readSidecarRuntime({ homeDir }).catch(() => null);
+      if (runtime) {
+        const envLsHash = hashLsAddress(env?.ANTIGRAVITY_LS_ADDRESS || "");
+        if (runtime.lsAddressHash && envLsHash !== runtime.lsAddressHash) {
+          return { action: "noop" };
+        }
+        if (runtime.appDataDir && envAppData && runtime.appDataDir !== envAppData) {
+          return { action: "noop" };
+        }
+      }
       const binding = await writeListenerBinding(
         {
           documentId,

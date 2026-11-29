@@ -131,7 +131,11 @@ function defaultExecAgentApi(args, { projectId } = {}) {
       { cwd: tmpdir(), encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
-          resolvePromise({ error: error.message, stderr: stderr ? String(stderr) : undefined });
+          resolvePromise({
+            error: error.message,
+            code: typeof error.code === "string" || typeof error.code === "number" ? error.code : undefined,
+            stderr: stderr ? String(stderr) : undefined,
+          });
           return;
         }
         const trimmed = stdout ? String(stdout).trim() : "";
@@ -648,9 +652,7 @@ export function createArchitectureSidecarServer({
             ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
             : null;
           await listeners.stop(documentId);
-          const prompt = listenRevokePrompt(documentId, {
-            title: typeof body.title === "string" ? body.title : "",
-          });
+          const prompt = listenRevokePrompt(documentId);
           const listening = await listeners.getSnapshot({
             commonRepoId: gitCtx?.commonRepoId ?? null,
             currentConversationId: conversationId,

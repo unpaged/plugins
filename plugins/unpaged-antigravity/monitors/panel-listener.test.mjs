@@ -8,10 +8,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
-import { KEY_DIR_RELATIVE, PANEL_PROTOCOL_PREAMBLE } from "./listen-core.mjs";
+import { KEY_DIR_RELATIVE, PANEL_PROTOCOL_PREAMBLE, STATUS_DIR_RELATIVE } from "./listen-core.mjs";
 import { acquireMonitorOwnership } from "./ownership.mjs";
 import {
   createPanelListenerManager,
+  isChatUnavailableFailure,
+  listenArmPrompt,
+  listenRevokePrompt,
   readSidecarRuntime,
   removeSidecarRuntime,
   writeSidecarRuntime,
@@ -106,11 +109,18 @@ test("panel-listener delivers batched @agent events to owning chat, passes keys.
       replyingHoldMs: 5000,
     });
 
-    await writeSidecarRuntime({ homeDir: home, pid: process.pid, port: 43210 });
+    await writeSidecarRuntime({
+      homeDir: home,
+      pid: process.pid,
+      port: 43210,
+      appDataDir: "/tmp/ag-desktop",
+      lsAddress: "127.0.0.1:49001",
+    });
     const runtime = await readSidecarRuntime({ homeDir: home });
     assert.equal(runtime?.pid, process.pid);
     assert.equal(runtime?.port, 43210);
     assert.equal(JSON.stringify(runtime).includes("token"), false);
+    assert.equal(JSON.stringify(runtime).includes("49001"), false);
 
     try {
       const started = await manager.start(DOC_1, {
@@ -130,13 +140,44 @@ test("panel-listener delivers batched @agent events to owning chat, passes keys.
       assert.ok(delivered[0].message.includes('"id":"evt-1"'));
       assert.equal(delivered[0].message.includes(KEY_1), false);
 
-      // Verify keys.mjs alive and desktop-host recognize live panel-v1 ownership.
-      const env = { ...process.env, HOME: home, USERPROFILE: home };
-      const aliveRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "alive", DOC_1], { env, encoding: "utf8" });
+      // Verify keys.mjs alive and desktop-host recognize live panel-v1 ownership for the matching conversation.
+      const baseEnv = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        ANTIGRAVITY_APP_DATA_DIR: "/tmp/ag-desktop",
+        ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:49001",
+        ANTIGRAVITY_CONVERSATION_ID: "conv-owner-1",
+        UNPAGED_DESKTOP_HOST_WAIT_MS: "250",
+      };
+      const aliveRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "alive", DOC_1], { env: baseEnv, encoding: "utf8" });
       assert.equal(aliveRes.stdout.trim(), "monitor:connected");
 
-      const hostRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], { env, encoding: "utf8" });
+      const hostRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], { env: baseEnv, encoding: "utf8" });
       assert.equal(hostRes.stdout.trim(), "desktop-host:connected");
+
+      // A different conversation must NOT be told desktop-host:connected.
+      const wrongConvRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], {
+        env: { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: "conv-other-chat" },
+        encoding: "utf8",
+      });
+      assert.equal(wrongConvRes.stdout.trim(), "desktop-host:timeout");
+
+      // Terminal `agy` CLI (antigravity-cli appDataDir or missing LS address) must fall back (desktop-host:absent).
+      const cliRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], {
+        env: { ...baseEnv, ANTIGRAVITY_APP_DATA_DIR: "/tmp/antigravity-cli", ANTIGRAVITY_LS_ADDRESS: "" },
+        encoding: "utf8",
+      });
+      assert.equal(cliRes.stdout.trim(), "desktop-host:absent");
+
+      // Different key stored on disk (mismatched configHash) must NOT report desktop-host:connected.
+      await seedStoredKey(home, DOC_1, { key: KEY_2, keyId: "key-2", title: "Live Plan", cwd: repo });
+      const wrongKeyRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.equal(wrongKeyRes.stdout.trim(), "desktop-host:timeout");
+      await seedStoredKey(home, DOC_1, { key: KEY_1, keyId: "key-1", title: "Live Plan", cwd: repo });
 
       // Snapshot contains live state and NEVER contains raw key or pollUrl.
       const snap = await manager.getSnapshot({ currentConversationId: "conv-owner-1" });
@@ -376,4 +417,239 @@ test("panel-listener clears unread and replying once replyingHoldMs passes after
       await manager.stopAll();
     }
   });
+});
+
+test("panel-listener requeues failed sends with backoff, ignores collaborator words in execFile error.message, and chunks oversized bursts", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    await seedStoredKey(home, DOC_1, { title: "Retry & Chunk Plan" });
+
+    // Unit check on failure classifier: argv echo containing collaborator words is NOT chat-unavailable.
+    assert.equal(
+      isChatUnavailableFailure({
+        error: `Command failed: agentapi send-message conv-1 ${PANEL_PROTOCOL_PREAMBLE}\n{"textPreview":"@agent the deleted-user flow still 404s"}`,
+        stderr: "",
+      }),
+      false
+    );
+    assert.equal(
+      isChatUnavailableFailure({
+        error: "Command failed: agentapi send-message conv-1 ...",
+        stderr: "Error: conversation not found",
+      }),
+      true
+    );
+    assert.equal(isChatUnavailableFailure({ code: "ENOENT", error: "spawn agentapi ENOENT" }), true);
+
+    const delivered = [];
+    let attempts = 0;
+    let pollCalls = 0;
+    const manager = createPanelListenerManager({
+      homeDir: home,
+      agentApi: {
+        async sendMessage(conversationId, message) {
+          attempts += 1;
+          if (attempts === 1) {
+            // Simulates execFile failure echoing collaborator comment containing "deleted".
+            return {
+              error: `Command failed: agentapi send-message ${conversationId} ${message}`,
+              stderr: "",
+            };
+          }
+          delivered.push(message);
+          return { success: true };
+        },
+      },
+      poll: async () => {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return {
+            events: [
+              {
+                type: "agent-inbox-event",
+                id: "evt-retry-1",
+                reason: "mention",
+                documentId: DOC_1,
+                threadId: "thr-1",
+                resolved: false,
+                authorName: "Alice",
+                authorRole: "editor",
+                textPreview: "@agent the deleted-user flow still 404s",
+              },
+              {
+                type: "agent-inbox-event",
+                id: "evt-chunk-2",
+                reason: "mention",
+                documentId: DOC_1,
+                threadId: "thr-2",
+                resolved: false,
+                authorName: "Bob",
+                authorRole: "editor",
+                textPreview: `@agent second item ${"x".repeat(420)}`,
+              },
+              {
+                type: "agent-inbox-event",
+                id: "evt-chunk-3",
+                reason: "mention",
+                documentId: DOC_1,
+                threadId: "thr-3",
+                resolved: false,
+                authorName: "Cara",
+                authorRole: "editor",
+                textPreview: `@agent third item ${"y".repeat(420)}`,
+              },
+            ],
+            nextCursor: "cur-retry-1",
+          };
+        }
+        return { events: [], nextCursor: "cur-retry-1" };
+      },
+      pollIntervalMs: 50,
+      batchFlushDelayMs: 10,
+      deliveryRetryBaseMs: 25,
+      deliveryRetryMaxMs: 50,
+      maxBatchMessageChars: PANEL_PROTOCOL_PREAMBLE.length + 700,
+      replyingHoldMs: 40,
+    });
+
+    try {
+      await manager.start(DOC_1, { conversationId: "conv-retry" });
+      assert.equal(
+        await waitFor(() => delivered.join("\n").includes("evt-chunk-3")),
+        true,
+        "expected retried first chunk and subsequent chunks to all be delivered"
+      );
+      assert.ok(attempts >= 3, "expected at least 1 retry plus chunked sends");
+      assert.ok(delivered.length >= 2, "expected burst to split across bounded messages");
+      const allDelivered = delivered.join("\n");
+      assert.ok(allDelivered.includes('"id":"evt-retry-1"'));
+      assert.ok(allDelivered.includes('"id":"evt-chunk-2"'));
+      assert.ok(allDelivered.includes('"id":"evt-chunk-3"'));
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await manager.getSnapshot();
+          const row = snap.active.find((c) => c.documentId === DOC_1);
+          return Boolean(row && row.state === "connected" && row.replying === false && row.unread === 0);
+        }),
+        true,
+        "expected listener to remain connected and clear replying/unread after retry succeeds"
+      );
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});
+
+test("panel-listener preserves cursor and seen across chat-unavailable stop and never overwrites live owner on ownership-unavailable", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    await seedStoredKey(home, DOC_1, { title: "Cursor Safety Plan" });
+
+    // Server replays old-1 and old-2 when cursor is null, and returns new-3 at cursor c1.
+    let failOnNew = true;
+    const deliveredChatA = [];
+    const pollFn = async (_cfg, { cursor }) => {
+      if (cursor === null) {
+        return {
+          events: [
+            { type: "agent-inbox-event", id: "old-1", reason: "mention", documentId: DOC_1, threadId: "t1", resolved: false, authorName: "Ilie", authorRole: "owner", textPreview: "@agent one" },
+            { type: "agent-inbox-event", id: "old-2", reason: "mention", documentId: DOC_1, threadId: "t2", resolved: false, authorName: "Ilie", authorRole: "owner", textPreview: "@agent two" },
+          ],
+          nextCursor: "c1",
+        };
+      }
+      if (cursor === "c1") {
+        return {
+          events: [
+            { type: "agent-inbox-event", id: "new-3", reason: "mention", documentId: DOC_1, threadId: "t3", resolved: false, authorName: "Ilie", authorRole: "owner", textPreview: "@agent three" },
+          ],
+          nextCursor: "c2",
+        };
+      }
+      return { events: [], nextCursor: "c2" };
+    };
+
+    const manager = createPanelListenerManager({
+      homeDir: home,
+      agentApi: {
+        async sendMessage(conversationId, message) {
+          if (conversationId === "conv-a" && failOnNew && message.includes("new-3")) {
+            return { error: "Command failed: agentapi ...", stderr: "Conversation not found" };
+          }
+          deliveredChatA.push({ conversationId, message });
+          return { success: true };
+        },
+      },
+      poll: pollFn,
+      pollIntervalMs: 50,
+      batchFlushDelayMs: 10,
+      replyingHoldMs: 5000,
+    });
+
+    try {
+      await manager.start(DOC_1, { conversationId: "conv-a" });
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await manager.getSnapshot();
+          return snap.active.some((c) => c.documentId === DOC_1 && c.reason === "chat-unavailable");
+        }),
+        true
+      );
+      const statusAfterStop = JSON.parse(
+        await readFile(join(home, STATUS_DIR_RELATIVE, `${DOC_1}.json`), "utf8")
+      );
+      assert.equal(statusAfterStop.reason, "chat-unavailable");
+      assert.equal(statusAfterStop.cursor, "c1");
+      assert.deepEqual(statusAfterStop.seen, ["old-1", "old-2"]);
+
+      // Resuming in conv-b must NOT replay old-1/old-2 and MUST deliver new-3.
+      failOnNew = false;
+      await manager.start(DOC_1, { conversationId: "conv-b" });
+      assert.equal(
+        await waitFor(() => deliveredChatA.some((d) => d.conversationId === "conv-b" && d.message.includes("new-3"))),
+        true,
+        "expected conv-b to receive undelivered new-3"
+      );
+      const convBMessages = deliveredChatA.filter((d) => d.conversationId === "conv-b").map((d) => d.message).join("\n");
+      assert.equal(convBMessages.includes("old-1"), false, "old-1 must not be replayed");
+      assert.equal(convBMessages.includes("old-2"), false, "old-2 must not be replayed");
+    } finally {
+      await manager.stopAll();
+    }
+
+    // ownership-unavailable must NOT overwrite an existing owner's status file.
+    const statusPath = join(home, STATUS_DIR_RELATIVE, `${DOC_1}.json`);
+    const sentinel = { documentId: DOC_1, pid: 999999, state: "connected", cursor: "live-owner-cursor", seen: ["live-1"] };
+    await writeFile(statusPath, JSON.stringify(sentinel), { mode: 0o600 });
+    const managerNoOwner = createPanelListenerManager({
+      homeDir: home,
+      acquireOwnership: async () => null,
+      agentApi: { async sendMessage() { return { success: true }; } },
+      poll: async () => ({ events: [], nextCursor: null }),
+    });
+    try {
+      await managerNoOwner.start(DOC_1, { conversationId: "conv-blocked" });
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await managerNoOwner.getSnapshot();
+          return snap.active.some((c) => c.documentId === DOC_1 && c.reason === "ownership-unavailable");
+        }),
+        true
+      );
+      const preserved = JSON.parse(await readFile(statusPath, "utf8"));
+      assert.equal(preserved.cursor, "live-owner-cursor");
+      assert.deepEqual(preserved.seen, ["live-1"]);
+    } finally {
+      await managerNoOwner.stopAll();
+    }
+  });
+});
+
+test("listenArmPrompt and listenRevokePrompt never include collaborator-editable canvas titles", () => {
+  const armPrompt = listenArmPrompt(DOC_1);
+  const revokePrompt = listenRevokePrompt(DOC_1);
+  assert.ok(armPrompt.includes(DOC_1));
+  assert.ok(revokePrompt.includes(DOC_1));
+  assert.equal(armPrompt.includes('"'), false);
+  assert.equal(revokePrompt.includes('"'), false);
 });

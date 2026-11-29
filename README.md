@@ -38,7 +38,7 @@ Install [Unpaged for Google Antigravity](plugins/unpaged-antigravity/README.md) 
 agy plugin install https://github.com/unpaged/plugins/tree/main/plugins/unpaged-antigravity
 ```
 
-On first use, authenticate the bundled **unpaged** MCP server in Antigravity with your Unpaged account. Then ask Antigravity to create a visual plan on Unpaged (`visual-plan`), keep your repo's architecture canvas synced from the **Unpaged Architecture** side panel or in chat (`architecture`), check or arm `@agent` comment listeners (`listen`), or compile an as-built record (`as-built`).
+On first use, authenticate the bundled **unpaged** MCP server in Antigravity with your Unpaged account. Then use the unified **Unpaged** side panel (or chat) to create and track visual plans (`visual-plan`), listen quietly for `@agent` canvas comments (`listen`), keep your repo's architecture canvas synced (`architecture`), or compile an as-built record (`as-built`).
 
 ## Install for Codex — preview
 

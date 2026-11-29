@@ -4,7 +4,7 @@ Resolve `<plugin-root>` as two levels up from `SKILL.md`. Remember: every card, 
 
 ## Compare
 
-Compare runs only when the person asks for it (in chat or via **Compare** in the **Unpaged Architecture** side panel). It **marks only**: the root date note and one open comment thread change; no card is rewritten here.
+Compare runs only when the person asks for it (in chat or via **Compare** in the **Unpaged** side panel). It **marks only**: the root date note and one open comment thread change; no card is rewritten here.
 
 1. **Read the pointer and canvas.** Read `<top level>/.unpaged/architecture.json`. If missing → report nothing, reply that the repository has no architecture document yet (point to `architecture` Create), and if started from the panel run `node "<plugin-root>/monitors/architecture.mjs" clear-run "<top level>"`, then stop. If present, validate `documentId` and call `document_get({ documentId })`.
    - If unreachable (not found, no access, permission) → save `"lost"` locally via `node "<plugin-root>/monitors/architecture.mjs" report "<top level>" <<'EOF'` (`{"documentId":"<documentId>","state":"lost","title":"<pointer title>","checkedAt":null,"commit":null,"behindSince":null}`), say this account cannot open the canvas (it may be deleted or belong to a teammate; suggest asking its owner for access or signing in with the right Unpaged account, and note that Create draws a new one only after asking), and stop.
@@ -35,7 +35,7 @@ Compare runs only when the person asks for it (in chat or via **Compare** in the
 
 5. **Save verdict locally** via `node "<plugin-root>/monitors/architecture.mjs" report "<top level>" <<'EOF' ... EOF` (`state: "current"` or `"behind"`, `checkedAt: "<today>"`, `commit: "<compared commit>"`, `behindSince` matching the root date note).
 
-6. **Reply** concisely: verdict, flagged cards by name (or that every claim holds), `https://unpaged.io/document/<documentId>/edit`, note that running `architecture update` (or clicking **Update** in the side panel) rewrites what no longer holds, and include `[Unpaged Architecture](sidecar://unpaged/architecture/)`.
+6. **Reply** concisely: verdict, flagged cards by name (or that every claim holds), `https://unpaged.io/document/<documentId>/edit`, note that running `architecture update` (or clicking **Update** in the side panel) rewrites what no longer holds, and include `[Unpaged](sidecar://unpaged/architecture/)`.
 
 ## Update
 
@@ -59,11 +59,11 @@ Brings the architecture document up to date with today's code — the whole canv
    - **Only if step 5 left unplaced `MISSING` items:** keep existing `**Behind since:** <existingDay>` or set `**Behind since:** <today>`, and reply to the open `Behind since` thread from step 1 (or create one pinned to the date note starting `Behind since <today> (update): could not add: `) listing each unplaced item, why, and its files. Leave open.
 7. **Visual check (`node_picture`):** inspect every canvas with changed cards, added cards/rows, or redrawn flows, plus any newly created nested canvas; resize modified/added cards, tables, or canvases if text overflows or crowds without disturbing unrelated human notes, and re-check at most twice per canvas.
 8. **Save verdict locally** via `node "<plugin-root>/monitors/architecture.mjs" report "<top level>" <<'EOF' ... EOF` (`state: "current"` and `behindSince: null` when step 5 left no unplaced items; `"behind"` with `behindSince` matching the root date note only if step 5 left unplaced items).
-9. **Reply** with counts and names of rewritten cards, added cards/rows/canvases, and redrawn flows, open threads answered, any `MISSING` line dropped as unsupported or left unplaced (if any), `https://unpaged.io/document/<documentId>/edit`, that every changed or added card and redrawn title carries an open comment, and `[Unpaged Architecture](sidecar://unpaged/architecture/)`.
+9. **Reply** with counts and names of rewritten cards, added cards/rows/canvases, and redrawn flows, open threads answered, any `MISSING` line dropped as unsupported or left unplaced (if any), `https://unpaged.io/document/<documentId>/edit`, that every changed or added card and redrawn title carries an open comment, and `[Unpaged](sidecar://unpaged/architecture/)`.
 
 ## Sync
 
-Read-only status sync, run in the currently open chat when the user clicks **Sync status** in the **Unpaged Architecture** side panel. Never edit the canvas, never post comments, never run `git`, and never read repository source files other than `.unpaged/architecture.json`.
+Read-only status sync, run in the currently open chat when the user clicks **Sync status** in the **Unpaged** side panel. Never edit the canvas, never post comments, never run `git`, and never read repository source files other than `.unpaged/architecture.json`.
 
 1. **Read the pointer.** Read `<top level>/.unpaged/architecture.json` and extract `documentId`. If missing or invalid (malformed JSON or invalid id), run `node "<plugin-root>/monitors/architecture.mjs" clear-run "<top level>"` (retry once with `BypassSandbox: true` if `~/.gemini/unpaged` hits `EACCES`/`EPERM`), reply in one short sentence, and stop.
 2. **Fetch the canvas (`document_get`).** Call ONLY Unpaged's `document_get` MCP tool (server `unpaged_unpaged`, or whichever connected Unpaged MCP server provides `document_get`) with `{"documentId": "<documentId>"}`.
@@ -74,4 +74,4 @@ Read-only status sync, run in the currently open chat when the user clicks **Syn
      `node "<plugin-root>/monitors/architecture.mjs" report-document "<top level>" "<outputFile>"`
      (retrying once with `BypassSandbox: true` if `~/.gemini/unpaged` hits `EACCES` or `EPERM`). Do not read or paginate through `<outputFile>` first.
    - If `document_get` returned inline JSON instead of a file path, pipe it via a quoted heredoc to `node "<plugin-root>/monitors/architecture.mjs" report-document "<top level>" <<'EOF' ... EOF` (or pass the 6-field verdict JSON to `report "<top level>"`).
-4. **Reply** in one short sentence with the synced status (or that the canvas has no architecture date note yet if `report-document` printed `no-date-note`), and include `[Unpaged Architecture](sidecar://unpaged/architecture/)` if the side panel is not already open.
+4. **Reply** in one short sentence with the synced status (or that the canvas has no architecture date note yet if `report-document` printed `no-date-note`), and include `[Unpaged](sidecar://unpaged/architecture/)` if the side panel is not already open.

@@ -50,11 +50,58 @@ const STARTUP_JITTER_MS = 5_000;
 const BATCH_FLUSH_DELAY_MS = 50;
 const DEFAULT_REPLYING_HOLD_MS = 20_000;
 const STOP_TEARDOWN_TIMEOUT_MS = 3_000;
+export const MAX_BATCH_MESSAGE_CHARS = 16_000;
+const DEFAULT_DELIVERY_RETRY_BASE_MS = 1_000;
+const DEFAULT_DELIVERY_RETRY_MAX_MS = 15_000;
+const DEFAULT_MAX_DELIVERY_FAILURES = 4;
 const CHAT_UNAVAILABLE_PATTERN =
   /\b(not found|unknown conversation|invalid conversation|deleted|archived|does not exist|unavailable|enoent)\b/i;
+const SPAWN_ENOENT_PATTERN = /^spawn\b[^\n]*\bENOENT\b/i;
 
-function hashConfig(config) {
+export function configHashFor(config) {
   return createHash("sha256").update(`${config.pollUrl}\n${config.key}`).digest("hex");
+}
+
+export function hashLsAddress(address) {
+  if (typeof address !== "string" || !address.trim()) return null;
+  return createHash("sha256").update(address.trim()).digest("hex");
+}
+
+export function isCliAppDataDir(appDataDir) {
+  if (typeof appDataDir !== "string" || !appDataDir.trim()) return false;
+  return /(?:^|[\\/])antigravity-cli[\\/]?$/i.test(appDataDir.trim());
+}
+
+/**
+ * Classifies a failed `agentApi.sendMessage` call as permanent `chat-unavailable`.
+ * Crucially NEVER scans Node `execFile`'s `"Command failed: <cmd> <argv>"` error
+ * message, because that echoes collaborator-written comment text passed as an argv.
+ */
+export function isChatUnavailableFailure(res, err = null) {
+  const code = res?.code ?? err?.code;
+  if (code === "ENOENT") return true;
+  const errText =
+    typeof res?.error === "string"
+      ? res.error
+      : err?.message
+        ? String(err.message)
+        : "";
+  if (SPAWN_ENOENT_PATTERN.test(errText)) return true;
+
+  const stderrText =
+    typeof res?.stderr === "string"
+      ? res.stderr.trim()
+      : typeof err?.stderr === "string"
+        ? err.stderr.trim()
+        : "";
+  if (stderrText) {
+    return CHAT_UNAVAILABLE_PATTERN.test(stderrText);
+  }
+  if (!errText) return false;
+  if (errText.startsWith("Command failed:") || errText.includes(PANEL_PROTOCOL_PREAMBLE)) {
+    return false;
+  }
+  return CHAT_UNAVAILABLE_PATTERN.test(errText);
 }
 
 function wait(ms, signal) {
@@ -97,13 +144,18 @@ export async function writeSidecarRuntime({
   pid = process.pid,
   port = 0,
   startedAtMs = Date.now(),
+  appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || "",
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "",
 } = {}) {
   const filePath = join(homeDir, SIDECAR_RUNTIME_FILE_RELATIVE);
+  const cleanAppDataDir = typeof appDataDir === "string" && appDataDir.trim() ? appDataDir.trim() : null;
   const payload = {
     pid,
     port,
     transport: "panel-v1",
     startedAt: new Date(startedAtMs).toISOString(),
+    appDataDir: cleanAppDataDir,
+    lsAddressHash: hashLsAddress(lsAddress),
   };
   await writeAtomicJson(filePath, payload);
   return payload;
@@ -127,6 +179,11 @@ export async function readSidecarRuntime({ homeDir = homedir() } = {}) {
       port: Number.isSafeInteger(parsed.port) ? parsed.port : 0,
       transport: parsed.transport === "panel-v1" ? "panel-v1" : "unknown",
       startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : null,
+      appDataDir: typeof parsed.appDataDir === "string" && parsed.appDataDir.trim() ? parsed.appDataDir.trim() : null,
+      lsAddressHash:
+        typeof parsed.lsAddressHash === "string" && /^[0-9a-f]{64}$/i.test(parsed.lsAddressHash)
+          ? parsed.lsAddressHash.toLowerCase()
+          : null,
     };
   } catch {
     return null;
@@ -145,22 +202,18 @@ export async function removeSidecarRuntime({ homeDir = homedir(), pid = process.
   }
 }
 
-export function listenArmPrompt(documentId, { title = "" } = {}) {
+export function listenArmPrompt(documentId) {
   if (!isDocumentId(documentId)) {
     throw new Error("listenArmPrompt requires a valid documentId");
   }
-  const cleanTitle = sanitizeText(title, 120).replace(/["`]+/g, "");
-  const namePart = cleanTitle ? ` ("${cleanTitle}")` : "";
-  return `The user clicked Listen in the Unpaged side panel for canvas ${documentId}${namePart}. Run the \`listen\` skill's \`arm ${documentId}\` workflow now so a receive-only listener key is minted and stored, letting the Unpaged side panel take over listening automatically.`;
+  return `The user clicked Listen in the Unpaged side panel for canvas ${documentId}. Run the \`listen\` skill's \`arm ${documentId}\` workflow now so a receive-only listener key is minted and stored, letting the Unpaged side panel take over listening automatically.`;
 }
 
-export function listenRevokePrompt(documentId, { title = "" } = {}) {
+export function listenRevokePrompt(documentId) {
   if (!isDocumentId(documentId)) {
     throw new Error("listenRevokePrompt requires a valid documentId");
   }
-  const cleanTitle = sanitizeText(title, 120).replace(/["`]+/g, "");
-  const namePart = cleanTitle ? ` ("${cleanTitle}")` : "";
-  return `The user clicked Revoke key in the Unpaged side panel for canvas ${documentId}${namePart}. Run the \`listen\` skill's \`revoke ${documentId}\` workflow now to revoke this machine's listener key on Unpaged and remove the retired local key file.`;
+  return `The user clicked Revoke key in the Unpaged side panel for canvas ${documentId}. Run the \`listen\` skill's \`revoke ${documentId}\` workflow now to revoke this machine's listener key on Unpaged and remove the retired local key file.`;
 }
 
 function isAttentionStopReason(reason) {
@@ -187,6 +240,10 @@ export function createPanelListenerManager({
   maxRetryMs = undefined,
   replyingHoldMs = DEFAULT_REPLYING_HOLD_MS,
   batchFlushDelayMs = BATCH_FLUSH_DELAY_MS,
+  maxBatchMessageChars = MAX_BATCH_MESSAGE_CHARS,
+  deliveryRetryBaseMs = DEFAULT_DELIVERY_RETRY_BASE_MS,
+  deliveryRetryMaxMs = DEFAULT_DELIVERY_RETRY_MAX_MS,
+  maxDeliveryFailures = DEFAULT_MAX_DELIVERY_FAILURES,
   onStateChange = null,
 } = {}) {
   const bootMs = Number.isFinite(startedAtMs) ? startedAtMs : now();
@@ -318,11 +375,11 @@ export function createPanelListenerManager({
       return {
         ok: false,
         needsMint: true,
-        prompt: listenArmPrompt(documentId, { title }),
+        prompt: listenArmPrompt(documentId),
       };
     }
     const { config, keyFile } = loaded;
-    const configHash = hashConfig(config);
+    const configHash = configHashFor(config);
     const existing = active.get(documentId);
     if (
       existing &&
@@ -392,7 +449,7 @@ export function createPanelListenerManager({
       armedAt: armedAtIso,
       lastSuccessfulPollAt: null,
       lastEventAt: initialLastEventAt ? new Date(initialLastEventAt).toISOString() : null,
-      pendingEventLines: [],
+      pendingEvents: [],
       flushTimer: null,
       flushChain: Promise.resolve(),
       replyingTimer: null,
@@ -402,17 +459,50 @@ export function createPanelListenerManager({
       done: null,
     };
 
-    const writeStatusFile = async (state, reason, metadata = {}) => {
+    let lastStatusMetadata = {
+      lastSuccessfulPollAt: null,
+      cursor: initialCursor ?? null,
+      seen: Array.isArray(initialSeen) ? [...initialSeen] : [],
+      lastEventAt: entry.lastEventAt,
+    };
+    let lastCleanCursor = initialCursor ?? null;
+
+    const persistedStatusMetadata = (incoming = null) => {
+      if (incoming && typeof incoming === "object") {
+        lastStatusMetadata = {
+          lastSuccessfulPollAt:
+            incoming.lastSuccessfulPollAt ?? lastStatusMetadata.lastSuccessfulPollAt,
+          cursor:
+            incoming.cursor !== undefined ? incoming.cursor : lastStatusMetadata.cursor,
+          seen: Array.isArray(incoming.seen) ? [...incoming.seen] : lastStatusMetadata.seen,
+          lastEventAt: incoming.lastEventAt ?? lastStatusMetadata.lastEventAt,
+        };
+      }
+      if (entry.pendingEvents.length === 0) {
+        lastCleanCursor = lastStatusMetadata.cursor;
+        return { ...lastStatusMetadata };
+      }
+      const pendingIds = new Set(entry.pendingEvents.map((ev) => ev.id).filter(Boolean));
+      return {
+        ...lastStatusMetadata,
+        cursor: lastCleanCursor,
+        seen: lastStatusMetadata.seen.filter((id) => !pendingIds.has(id)),
+      };
+    };
+
+    const writeStatusFile = async (state, reason, metadata = null) => {
+      if (!entry.ownership) return;
       try {
+        const persisted = persistedStatusMetadata(metadata);
         await writeAtomicJson(statusFile, {
           ...monitorStatus(state, reason, scriptPath, documentId, process.pid),
           transport: "panel-v1",
-          ownerId: entry.ownership?.ownerId ?? null,
+          ownerId: entry.ownership.ownerId ?? null,
           configHash,
           conversationId: entry.conversationId,
           unread: entry.unread,
           replying: entry.replying,
-          ...metadata,
+          ...persisted,
         });
       } catch {
         // Advisory status file never interrupts polling.
@@ -429,6 +519,7 @@ export function createPanelListenerManager({
       }
       entry.replyingTimer = setTimeout(() => {
         entry.replyingTimer = null;
+        if (entry.pendingEvents.length > 0) return;
         if (entry.replying || entry.unread > 0) {
           entry.replying = false;
           entry.unread = 0;
@@ -438,41 +529,80 @@ export function createPanelListenerManager({
       if (typeof entry.replyingTimer.unref === "function") entry.replyingTimer.unref();
     };
 
+    const nextChunkFromPending = () => {
+      if (entry.pendingEvents.length === 0) return [];
+      const limit = Math.max(PANEL_PROTOCOL_PREAMBLE.length + 512, maxBatchMessageChars);
+      let count = 0;
+      let used = PANEL_PROTOCOL_PREAMBLE.length;
+      while (count < entry.pendingEvents.length) {
+        const nextLen = entry.pendingEvents[count].line.length + 1;
+        if (count > 0 && used + nextLen > limit) break;
+        used += nextLen;
+        count += 1;
+      }
+      return entry.pendingEvents.splice(0, count);
+    };
+
+    const scheduleRetryFlush = () => {
+      if (entry.flushTimer || controller.signal.aborted) return;
+      const delay = Math.min(
+        deliveryRetryMaxMs,
+        Math.max(1, deliveryRetryBaseMs * 2 ** Math.max(0, entry.consecutiveDeliveryFailures - 1))
+      );
+      entry.flushTimer = setTimeout(() => {
+        entry.flushTimer = null;
+        void flushBatch();
+      }, delay);
+      if (typeof entry.flushTimer.unref === "function") entry.flushTimer.unref();
+    };
+
     const runFlushStep = async () => {
       if (entry.flushTimer) {
         clearTimeout(entry.flushTimer);
         entry.flushTimer = null;
       }
-      if (entry.pendingEventLines.length === 0 || controller.signal.aborted) return;
-      const lines = entry.pendingEventLines.splice(0, entry.pendingEventLines.length);
-      const message = [PANEL_PROTOCOL_PREAMBLE, ...lines].join("\n");
-      if (!agentApi || typeof agentApi.sendMessage !== "function") {
-        entry.consecutiveDeliveryFailures += 1;
-        entry.reason = "chat-unavailable";
-        controller.abort("chat-unavailable");
-        return;
-      }
-      try {
-        const res = await agentApi.sendMessage(entry.conversationId, message);
-        if (res && typeof res === "object" && res.error) {
-          const detail = `${String(res.error)} ${String(res.stderr || "")}`;
+      while (entry.pendingEvents.length > 0 && !controller.signal.aborted) {
+        const chunk = nextChunkFromPending();
+        const message = [PANEL_PROTOCOL_PREAMBLE, ...chunk.map((ev) => ev.line)].join("\n");
+        if (!agentApi || typeof agentApi.sendMessage !== "function") {
+          entry.pendingEvents.unshift(...chunk);
           entry.consecutiveDeliveryFailures += 1;
-          if (CHAT_UNAVAILABLE_PATTERN.test(detail) || entry.consecutiveDeliveryFailures >= 2) {
-            entry.reason = "chat-unavailable";
-            controller.abort("chat-unavailable");
-            return;
-          }
-        } else {
-          entry.consecutiveDeliveryFailures = 0;
-          scheduleReplyingClear();
-        }
-      } catch (err) {
-        const detail = err?.message ? String(err.message) : "";
-        entry.consecutiveDeliveryFailures += 1;
-        if (CHAT_UNAVAILABLE_PATTERN.test(detail) || entry.consecutiveDeliveryFailures >= 2) {
           entry.reason = "chat-unavailable";
           controller.abort("chat-unavailable");
+          return;
         }
+        let res = null;
+        let caughtErr = null;
+        try {
+          res = await agentApi.sendMessage(entry.conversationId, message);
+        } catch (err) {
+          caughtErr = err;
+        }
+        const failed = Boolean(caughtErr || (res && typeof res === "object" && res.error));
+        if (!failed) {
+          entry.consecutiveDeliveryFailures = 0;
+          if (entry.pendingEvents.length === 0) {
+            lastCleanCursor = lastStatusMetadata.cursor;
+            scheduleReplyingClear();
+            if (entry.state === "connected") {
+              await writeStatusFile(entry.state, entry.reason);
+            }
+          }
+          continue;
+        }
+        // Re-queue undelivered events at the front so a transient failure never loses comments.
+        entry.pendingEvents.unshift(...chunk);
+        entry.consecutiveDeliveryFailures += 1;
+        if (
+          isChatUnavailableFailure(res, caughtErr) ||
+          entry.consecutiveDeliveryFailures >= maxDeliveryFailures
+        ) {
+          entry.reason = "chat-unavailable";
+          controller.abort("chat-unavailable");
+          return;
+        }
+        scheduleRetryFlush();
+        return;
       }
     };
 
@@ -496,10 +626,14 @@ export function createPanelListenerManager({
       entry.unread += 1;
       entry.replying = true;
       entry.lastEventAt = new Date(now()).toISOString();
-      entry.pendingEventLines.push(line);
+      entry.pendingEvents.push({
+        id: typeof parsed.id === "string" ? parsed.id : "",
+        line,
+      });
       notifyChange();
       if (!entry.flushTimer) {
         entry.flushTimer = setTimeout(() => {
+          entry.flushTimer = null;
           void flushBatch();
         }, batchFlushDelayMs);
         if (typeof entry.flushTimer.unref === "function") entry.flushTimer.unref();
@@ -524,10 +658,10 @@ export function createPanelListenerManager({
           onTakeover,
         });
         if (!ownership) {
+          // Never write over the live owner's status file when ownership was not acquired.
           finalReason = "ownership-unavailable";
           entry.state = "stopped";
           entry.reason = finalReason;
-          await writeStatusFile("stopped", finalReason);
           return { reason: finalReason };
         }
         entry.ownership = ownership;
@@ -589,7 +723,9 @@ export function createPanelListenerManager({
             : "poll-failed";
         entry.state = "stopped";
         entry.reason = finalReason;
-        await writeStatusFile("stopped", finalReason);
+        if (ownership) {
+          await writeStatusFile("stopped", finalReason);
+        }
         return { reason: finalReason };
       } finally {
         if (entry.flushTimer) {
