@@ -9,9 +9,9 @@
 
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   MAX_PATCH_PREVIEW_CHARS,
   WORKTREE_MAX_AGE_MS,
@@ -322,11 +322,24 @@ export async function quietRemoteFetch(
 
   if (!skipRemote && info?.hasOrigin && info.branchName) {
     const refspec = `+refs/heads/${info.branchName}:refs/remotes/origin/${info.branchName}`;
-    const fetchRes = await gitRunner(
+    // Use --no-write-fetch-head (Git 2.29+) so background checks never overwrite
+    // the engineer's .git/FETCH_HEAD (e.g. between `git fetch origin pull/N/head`
+    // and `git checkout FETCH_HEAD`). Fall back once on Git < 2.29 (exit 129).
+    let fetchRes = await gitRunner(
       repoRoot,
-      ["fetch", "--quiet", "--no-tags", "origin", refspec],
+      ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", refspec],
       { timeoutMs }
     );
+    if (
+      !fetchRes.ok &&
+      (fetchRes.code === 129 || /unknown option|no-write-fetch-head/i.test(fetchRes.stderr || ""))
+    ) {
+      fetchRes = await gitRunner(
+        repoRoot,
+        ["fetch", "--quiet", "--no-tags", "origin", refspec],
+        { timeoutMs }
+      );
+    }
     if (fetchRes.ok) {
       fetched = true;
       // Refresh resolution in case origin/HEAD or origin/<branch> just appeared.
@@ -650,13 +663,92 @@ export async function computeDeterministicDiff(
   };
 }
 
+function isPathStrictlyInside(parentDir, candidatePath) {
+  const rel = relative(parentDir, candidatePath);
+  return Boolean(rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function canonicalizePathWithMissingLeaf(targetPath) {
+  const abs = resolve(targetPath);
+  try {
+    return await realpath(abs);
+  } catch {
+    try {
+      const parentReal = await realpath(dirname(abs));
+      return join(parentReal, basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+/**
+ * Removes ONLY this plugin's own `<git-common-dir>/worktrees/<id>` metadata
+ * directory when `git worktree remove --force` fails (for example if the
+ * temporary worktree directory was already deleted on disk). Never runs a
+ * repository-wide `git worktree prune`, which would erase an engineer's own
+ * linked worktrees whose folders are temporarily missing (e.g. unmounted drive).
+ */
+async function removeOwnedWorktreeAdminEntry(
+  repoRoot,
+  targetWorktreePath,
+  worktreesDir,
+  { gitRunner = runGit } = {}
+) {
+  if (!repoRoot || !targetWorktreePath || !worktreesDir) return false;
+  const commonRes = await gitRunner(repoRoot, ["rev-parse", "--git-common-dir"]).catch(() => ({ ok: false }));
+  if (!commonRes?.ok) return false;
+  const rawCommon = (commonRes.stdout || "").trim();
+  if (!rawCommon) return false;
+  const adminWorktreesDir = join(resolve(repoRoot, rawCommon), "worktrees");
+
+  let entries;
+  try {
+    entries = await readdir(adminWorktreesDir);
+  } catch {
+    return false;
+  }
+
+  const rawRoot = resolve(worktreesDir);
+  const canonRoot = await realpath(rawRoot).catch(() => rawRoot);
+  const rawTarget = resolve(targetWorktreePath);
+  const canonTarget = await canonicalizePathWithMissingLeaf(rawTarget);
+  const targetMatches = new Set([rawTarget, canonTarget]);
+
+  let removedAny = false;
+  for (const id of entries) {
+    const entryDir = join(adminWorktreesDir, id);
+    let rawGitdir;
+    try {
+      rawGitdir = (await readFile(join(entryDir, "gitdir"), "utf8")).trim();
+    } catch {
+      continue;
+    }
+    if (!rawGitdir) continue;
+    const resolvedGitdir = resolve(entryDir, rawGitdir);
+    const adminWtPath = basename(resolvedGitdir) === ".git" ? dirname(resolvedGitdir) : resolvedGitdir;
+    const canonAdminWtPath = await canonicalizePathWithMissingLeaf(adminWtPath);
+
+    const ownedByPlugin =
+      isPathStrictlyInside(rawRoot, adminWtPath) || isPathStrictlyInside(canonRoot, canonAdminWtPath);
+    if (!ownedByPlugin) continue;
+
+    if (targetMatches.has(adminWtPath) || targetMatches.has(canonAdminWtPath)) {
+      await rm(entryDir, { recursive: true, force: true }).catch(() => {});
+      removedAny = true;
+    }
+  }
+  return removedAny;
+}
+
 /**
  * Prepares a clean snapshot at `targetCommit`. Always creates a detached
  * temporary worktree inside ~/.unpaged/architecture/worktrees/ (mode 0700,
- * outside the repository) with hooks disabled, so gitignored files such as
- * `.env` and concurrent edits in the user's live checkout are never exposed
- * to the background worker. Returns a cleanup function guaranteed to remove
- * the worktree and prune git metadata.
+ * outside the repository) with hooks and LFS/submodule filters disabled, so
+ * gitignored files such as `.env` and concurrent edits in the user's live
+ * checkout are never exposed to the background worker. Returns a cleanup
+ * function guaranteed to remove only this temporary worktree's files and
+ * git admin entry without pruning any of the engineer's own linked worktrees.
  */
 export async function createCleanCheckout(
   repoRoot,
@@ -675,7 +767,6 @@ export async function createCleanCheckout(
     err.source = "git";
     throw err;
   }
-  const workspaceState = await inspectWorkspaceState(repoRoot, fullTarget, { gitRunner });
 
   const { worktreesDir, emptyHooksDir } = sharedArchitecturePaths(homeDir);
   await mkdir(worktreesDir, { recursive: true, mode: 0o700 });
@@ -720,6 +811,7 @@ export async function createCleanCheckout(
   ]);
   if (!addRes.ok) {
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+    await removeOwnedWorktreeAdminEntry(repoRoot, worktreePath, worktreesDir, { gitRunner }).catch(() => {});
     await rm(metaPath, { force: true }).catch(() => {});
     const err = new Error(`git worktree add failed: ${addRes.stderr.trim() || addRes.code}`);
     err.source = "git";
@@ -730,9 +822,11 @@ export async function createCleanCheckout(
   async function cleanup() {
     if (cleaned) return;
     cleaned = true;
-    await gitRunner(repoRoot, ["worktree", "remove", "--force", worktreePath]).catch(() => {});
+    const rmRes = await gitRunner(repoRoot, ["worktree", "remove", "--force", worktreePath]).catch(() => ({ ok: false }));
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
-    await gitRunner(repoRoot, ["worktree", "prune"]).catch(() => {});
+    if (!rmRes?.ok) {
+      await removeOwnedWorktreeAdminEntry(repoRoot, worktreePath, worktreesDir, { gitRunner }).catch(() => {});
+    }
     await rm(metaPath, { force: true }).catch(() => {});
   }
 
@@ -740,14 +834,14 @@ export async function createCleanCheckout(
     path: worktreePath,
     isTemp: true,
     metaPath,
-    workspaceState,
     cleanup,
   };
 }
 
 /**
  * Startup orphan sweep: removes temporary worktrees left behind by crashed or
- * force-killed background runs and prunes git's worktree registry.
+ * force-killed background runs and cleans only this plugin's own git worktree
+ * admin entries (never running a repository-wide `git worktree prune`).
  */
 export async function sweepOrphanWorktrees({
   homeDir = homedir(),
@@ -786,9 +880,11 @@ export async function sweepOrphanWorktrees({
 
     const wtPath = join(worktreesDir, dirName);
     if (typeof meta?.repoRoot === "string" && meta.repoRoot.trim()) {
-      await gitRunner(meta.repoRoot, ["worktree", "remove", "--force", wtPath]).catch(() => {});
+      const rmRes = await gitRunner(meta.repoRoot, ["worktree", "remove", "--force", wtPath]).catch(() => ({ ok: false }));
       await rm(wtPath, { recursive: true, force: true }).catch(() => {});
-      await gitRunner(meta.repoRoot, ["worktree", "prune"]).catch(() => {});
+      if (!rmRes?.ok) {
+        await removeOwnedWorktreeAdminEntry(meta.repoRoot, wtPath, worktreesDir, { gitRunner }).catch(() => {});
+      }
     } else {
       await rm(wtPath, { recursive: true, force: true }).catch(() => {});
     }

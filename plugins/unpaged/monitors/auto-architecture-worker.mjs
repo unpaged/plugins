@@ -874,6 +874,20 @@ export function createTwoStageWorker({
     let activeDiff = ctx.diff;
     let stage1Reason = "";
 
+    async function isOptedOut() {
+      if (typeof ctx.isOptedIn === "function" && !(await ctx.isOptedIn())) return true;
+      return false;
+    }
+
+    const stoppedOutcome = {
+      outcome: "stopped",
+      summary: "Stopped · Auto-update turned off",
+    };
+
+    if (await isOptedOut()) {
+      return stoppedOutcome;
+    }
+
     // When no local baseCommit was cached yet and live canvas wasn't pre-fetched,
     // use lightweight Stage 1 to inspect the canvas commit note first before
     // deciding whether a diff or whole-canvas Stage 2 is even needed.
@@ -900,8 +914,10 @@ export function createTwoStageWorker({
         signal: ctx.signal,
       });
       if (!discoverRun.ok) {
+        if (await isOptedOut()) return stoppedOutcome;
         return { error: discoverRun.error };
       }
+      if (await isOptedOut()) return stoppedOutcome;
       const parsedDiscover = parseStage1Result(discoverRun.raw, {
         fallbackCommit: ctx.shortTargetCommit,
         fallbackDay: today,
@@ -969,6 +985,7 @@ export function createTwoStageWorker({
         // Missing date note or unresolved base -> fall back to whole-canvas Stage 2.
         stage1Reason = parsedDiscover.reason || "Canvas has no prior compared commit note";
         activeStrategy = "stage2_full_fallback";
+        if (await isOptedOut()) return stoppedOutcome;
         if (typeof ctx.updateStage === "function") {
           await ctx.updateStage("stage2");
         }
@@ -976,6 +993,7 @@ export function createTwoStageWorker({
     }
 
     if (activeStrategy === "stage1_diff") {
+      if (await isOptedOut()) return stoppedOutcome;
       const s1Prompt = buildStage1Prompt({
         documentId: ctx.documentId,
         worktreePath: ctx.worktreePath,
@@ -998,8 +1016,10 @@ export function createTwoStageWorker({
         signal: ctx.signal,
       });
       if (!s1Run.ok) {
+        if (await isOptedOut()) return stoppedOutcome;
         return { error: s1Run.error };
       }
+      if (await isOptedOut()) return stoppedOutcome;
       const parsed1 = parseStage1Result(s1Run.raw, {
         fallbackCommit: ctx.shortTargetCommit,
         fallbackDay: today,
@@ -1048,13 +1068,15 @@ export function createTwoStageWorker({
         };
       }
 
-      // verdict === "needs_update": escalate to Stage 2.
+      // verdict === "needs_update": re-check opt-in before escalating to Stage 2.
+      if (await isOptedOut()) return stoppedOutcome;
       stage1Reason = parsed1.reason || parsed1.summary || "Architectural claims shifted";
       if (typeof ctx.updateStage === "function") {
         await ctx.updateStage("stage2");
       }
     }
 
+    if (await isOptedOut()) return stoppedOutcome;
     const s2Mode = activeStrategy === "stage2_full_fallback" ? "whole_canvas" : "incremental";
     const s2Prompt = buildStage2Prompt({
       documentId: ctx.documentId,
@@ -1080,6 +1102,7 @@ export function createTwoStageWorker({
       signal: ctx.signal,
     });
     if (!s2Run.ok) {
+      if (await isOptedOut()) return stoppedOutcome;
       return { error: s2Run.error };
     }
 

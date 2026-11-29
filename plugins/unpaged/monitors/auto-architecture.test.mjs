@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1644,6 +1644,168 @@ test("createCleanCheckout skips Git LFS smudge/process filters and keeps committ
     } finally {
       await checkout.cleanup();
     }
+  });
+});
+
+test("quietRemoteFetch preserves engineer FETCH_HEAD and falls back cleanly on Git < 2.29", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+
+    // Create a PR branch on origin and fetch it into the engineer's clone so FETCH_HEAD points to it.
+    git(seedDir, "checkout", "-b", "pr-42");
+    await writeFile(join(seedDir, "src", "pr42.ts"), "export const pr = 42;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: pr 42");
+    git(seedDir, "push", "--quiet", "origin", "pr-42");
+    const prHead = git(seedDir, "rev-parse", "HEAD");
+
+    git(cloneDir, "fetch", "--quiet", "origin", "refs/heads/pr-42");
+    const fetchHeadBefore = await readFile(join(cloneDir, ".git", "FETCH_HEAD"), "utf8");
+    assert.ok(fetchHeadBefore.includes(prHead), "FETCH_HEAD must start on the engineer's fetched PR commit");
+
+    // Teammate pushes a new commit to main.
+    git(seedDir, "checkout", "main");
+    await writeFile(join(seedDir, "src", "main-new.ts"), "export const mainNew = true;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: new commit on main");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const newMain = git(seedDir, "rev-parse", "HEAD");
+    assert.notEqual(newMain, baseCommit);
+
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+
+    const checkRes = await runAutoArchitectureSync(cloneDir, { homeDir, immediate: true });
+    assert.equal(checkRes.outcome, "prepared");
+    assert.equal(checkRes.targetCommit, newMain);
+    assert.equal(git(cloneDir, "rev-parse", "refs/remotes/origin/main"), newMain);
+    const fetchHeadAfter = await readFile(join(cloneDir, ".git", "FETCH_HEAD"), "utf8");
+    assert.equal(fetchHeadAfter, fetchHeadBefore, "background check must NOT overwrite engineer FETCH_HEAD");
+
+    // Verify Git < 2.29 fallback when --no-write-fetch-head exits 129.
+    const fetchArgsSeen = [];
+    const fallbackRes = await quietRemoteFetch(cloneDir, {
+      gitRunner: async (_cwd, args) => {
+        if (args[0] === "symbolic-ref") return { ok: true, code: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+        if (args[0] === "remote") return { ok: true, code: 0, stdout: "origin\n", stderr: "" };
+        if (args[0] === "fetch") {
+          fetchArgsSeen.push(args);
+          if (args.includes("--no-write-fetch-head")) {
+            return { ok: false, code: 129, stdout: "", stderr: "error: unknown option `no-write-fetch-head'" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args.includes("--short")) {
+          return { ok: true, code: 0, stdout: `${newMain.slice(0, 7)}\n`, stderr: "" };
+        }
+        if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${newMain}\n`, stderr: "" };
+        return { ok: false, code: 1, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.fetched, true);
+    assert.equal(fetchArgsSeen.length, 2);
+    assert.equal(fetchArgsSeen[0].includes("--no-write-fetch-head"), true);
+    assert.equal(fetchArgsSeen[1].includes("--no-write-fetch-head"), false);
+  });
+});
+
+test("worktree cleanup and orphan sweep never prune an engineer's missing/unmounted linked worktree", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+
+    // Create an engineer's own linked worktree with a staged file, then move its folder away ("unplugged drive").
+    const usbWorktree = join(dir, "feature-usb");
+    const usbUnplugged = join(dir, "feature-usb-unplugged");
+    git(cloneDir, "worktree", "add", "-b", "feature-usb", usbWorktree, "HEAD");
+    await writeFile(join(usbWorktree, "src", "staged-usb.ts"), "export const staged = true;\n", "utf8");
+    git(usbWorktree, "add", "src/staged-usb.ts");
+    await rename(usbWorktree, usbUnplugged);
+
+    // 1. Normal createCleanCheckout + cleanup() must remove only the plugin's own worktree.
+    const checkout1 = await createCleanCheckout(cloneDir, baseCommit, { homeDir, documentId: DOC_1 });
+    await checkout1.cleanup();
+
+    // 2. Crashed orphan whose folder is gone (so `git worktree remove --force` fails and falls back to
+    //    removeOwnedWorktreeAdminEntry) must remove ONLY the plugin's admin entry, never feature-usb's!
+    const checkout2 = await createCleanCheckout(cloneDir, baseCommit, {
+      homeDir,
+      documentId: DOC_1,
+      pid: 999999,
+      now: () => Date.now() - 2 * 60 * 60 * 1000,
+    });
+    const orphanPath = checkout2.path;
+    await rm(orphanPath, { recursive: true, force: true });
+    const swept = await sweepOrphanWorktrees({ homeDir, isPidAlive: () => false });
+    assert.equal(swept.swept, 1);
+
+    // Plug the engineer's linked worktree back in: registration and staged changes must still be intact!
+    await rename(usbUnplugged, usbWorktree);
+    const worktreeList = git(cloneDir, "worktree", "list", "--porcelain");
+    assert.ok(worktreeList.includes("branch refs/heads/feature-usb"), "engineer linked worktree must stay registered");
+    assert.equal(worktreeList.includes(checkout1.path), false, "cleaned plugin worktree must be gone");
+    assert.equal(worktreeList.includes(orphanPath), false, "swept plugin worktree admin entry must be gone");
+    const usbStatus = git(usbWorktree, "status", "--porcelain");
+    assert.ok(usbStatus.includes("A  src/staged-usb.ts"), "engineer staged changes in linked worktree must survive");
+  });
+});
+
+test("turning Auto-update off aborts an in-progress run cleanly without recording a transient error", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+
+    await writeFile(join(seedDir, "src", "service.ts"), "export const service = 1;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add service");
+    git(seedDir, "push", "--quiet", "origin", "main");
+
+    let abortedInsideWorker = false;
+    const syncRes = await runAutoArchitectureSync(cloneDir, {
+      homeDir,
+      immediate: true,
+      optOutCheckIntervalMs: 30,
+      runWorker: async (ctx) => {
+        await setAutoUpdatePreference(DOC_1, { enabled: false, title: "demo-app" }, { homeDir });
+        await new Promise((resolvePromise) => {
+          if (ctx.signal?.aborted) {
+            abortedInsideWorker = true;
+            resolvePromise();
+            return;
+          }
+          ctx.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedInsideWorker = true;
+              resolvePromise();
+            },
+            { once: true }
+          );
+          setTimeout(resolvePromise, 1500);
+        });
+        return { error: new Error("aborted") };
+      },
+    });
+
+    assert.equal(abortedInsideWorker, true, "turning Auto-update off must abort the worker signal");
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.outcome, "stopped");
+    const finalState = await readSharedState(DOC_1, { homeDir });
+    assert.equal(finalState?.autoUpdate, false);
+    assert.equal(finalState?.lastOutcome, "stopped");
+    assert.equal(finalState?.error, null, "stopping on opt-out must NOT write a transient error record");
+    const lockAfter = await readCanvasLock(DOC_1, { homeDir });
+    assert.equal(lockAfter.locked, false, "lock must be released immediately");
   });
 });
 

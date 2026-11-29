@@ -138,6 +138,8 @@ export async function runAutoArchitectureSync(
     fetchLiveCanvas = null,
     runWorker = null,
     signal = null,
+    heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+    optOutCheckIntervalMs = 2_000,
     _followUpDepth = 0,
   } = {}
 ) {
@@ -302,23 +304,76 @@ export async function runAutoArchitectureSync(
 
   const lockToken = lockAttempt.lock.token;
   let heartbeatTimer = null;
+  let optOutTimer = null;
+  const runAbortController = new AbortController();
+  const workerSignal = signal ? AbortSignal.any([signal, runAbortController.signal]) : runAbortController.signal;
+  let stoppedByOptOut = false;
   let result;
+
+  async function checkStillOptedIn() {
+    if (ignoreOptIn) return true;
+    const latest = await readSharedState(documentId, { homeDir }).catch(() => null);
+    if (latest && latest.autoUpdate === false) {
+      stoppedByOptOut = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort(new Error("Auto-update turned off"));
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function recordStoppedByOptOut() {
+    const stoppedSummary = "Stopped · Auto-update turned off";
+    await updateSharedState(
+      documentId,
+      (cur) => ({
+        ...cur,
+        lastOutcome: "stopped",
+        lastSummary: stoppedSummary,
+        pending: cur.autoUpdate ? cur.pending : null,
+      }),
+      { homeDir, now, pid }
+    ).catch(() => {});
+    return {
+      ok: true,
+      outcome: "stopped",
+      documentId,
+      repoRoot,
+      targetCommit,
+      summary: stoppedSummary,
+    };
+  }
 
   try {
     heartbeatTimer = setInterval(() => {
-      void refreshCanvasLock(documentId, lockToken, {}, { homeDir, now, pid }).catch(() => {});
-    }, HEARTBEAT_INTERVAL_MS);
+      void (async () => {
+        if (!(await checkStillOptedIn())) return;
+        await refreshCanvasLock(documentId, lockToken, {}, { homeDir, now, pid });
+      })().catch(() => {});
+    }, heartbeatIntervalMs);
     if (typeof heartbeatTimer.unref === "function") {
       heartbeatTimer.unref();
     }
+    if (!ignoreOptIn && optOutCheckIntervalMs > 0 && optOutCheckIntervalMs < heartbeatIntervalMs) {
+      optOutTimer = setInterval(() => {
+        void checkStillOptedIn().catch(() => {});
+      }, optOutCheckIntervalMs);
+      if (typeof optOutTimer.unref === "function") {
+        optOutTimer.unref();
+      }
+    }
 
-    // Re-read shared state after acquiring lock in case another process finished right before us.
+    // Re-read shared state after acquiring lock in case another process finished or turned Auto-update off right before us.
     const freshState =
       (await readSharedState(documentId, { homeDir })) ??
       defaultSharedState(documentId, { title: pointer.title || basename(repoRoot) });
     const machineId = await getOrCreateMachineId({ homeDir });
 
-    if (
+    if (!ignoreOptIn && !freshState.autoUpdate) {
+      stoppedByOptOut = true;
+      result = await recordStoppedByOptOut();
+    } else if (
       (await isCommitAlreadyCovered(repoRoot, freshState.lastCheckedDefaultCommit, targetCommit, { gitRunner })) ||
       (await isCommitAlreadyCovered(repoRoot, freshState.verdict?.commit, targetCommit, { gitRunner }))
     ) {
@@ -539,6 +594,8 @@ export async function runAutoArchitectureSync(
                 usedTempWorktree: checkout.isTemp,
                 diff,
               };
+            } else if (!(await checkStillOptedIn())) {
+              result = await recordStoppedByOptOut();
             } else {
               const workerResult = await runWorker({
                 documentId,
@@ -555,7 +612,8 @@ export async function runAutoArchitectureSync(
                 strategyReason: strategyDecision.reason,
                 liveCanvasDoc,
                 liveVerdict,
-                signal,
+                signal: workerSignal,
+                isOptedIn: checkStillOptedIn,
                 computeDiffFromBase: async (discoveredBase, discoveredMergeBase = null) => {
                   const alreadyCovered = await isCommitAlreadyCovered(repoRoot, discoveredBase, targetCommit, {
                     gitRunner,
@@ -597,11 +655,11 @@ export async function runAutoArchitectureSync(
                 },
               });
 
-              if (workerResult?.error) {
+              if (workerResult?.outcome === "stopped" || stoppedByOptOut) {
+                result = await recordStoppedByOptOut();
+              } else if (workerResult?.error) {
                 throw workerResult.error;
-              }
-
-              if (workerResult?.outcome === "peer_updating") {
+              } else if (workerResult?.outcome === "peer_updating") {
                 const peerSummary =
                   workerResult.summary || "Another machine is currently updating this canvas · will re-check later";
                 await updateSharedState(
@@ -691,39 +749,44 @@ export async function runAutoArchitectureSync(
       }
     }
   } catch (err) {
-    const classified = classifyBackgroundError(err);
-    const prevFailures = state.error?.kind === "transient" ? state.error.consecutiveFailures : 0;
-    const consecutiveFailures = classified.kind === "transient" ? prevFailures + 1 : 1;
-    const errorRecord = {
-      kind: classified.kind,
-      code: classified.code,
-      message: classified.message,
-      at: new Date(now()).toISOString(),
-      retryAfter: classified.kind === "transient" ? computeTransientRetryAt(consecutiveFailures, now()) : null,
-      consecutiveFailures,
-    };
-    await updateSharedState(
-      documentId,
-      (cur) => ({
-        ...cur,
-        lastOutcome: classified.kind === "actionable" ? "attention_needed" : "transient_retry",
-        lastSummary: classified.message,
-        error: errorRecord,
-        pending: classified.kind === "actionable" ? null : cur.pending,
-      }),
-      { homeDir, now, pid }
-    ).catch(() => {});
+    if (stoppedByOptOut || !(await checkStillOptedIn())) {
+      result = await recordStoppedByOptOut();
+    } else {
+      const classified = classifyBackgroundError(err);
+      const prevFailures = state.error?.kind === "transient" ? state.error.consecutiveFailures : 0;
+      const consecutiveFailures = classified.kind === "transient" ? prevFailures + 1 : 1;
+      const errorRecord = {
+        kind: classified.kind,
+        code: classified.code,
+        message: classified.message,
+        at: new Date(now()).toISOString(),
+        retryAfter: classified.kind === "transient" ? computeTransientRetryAt(consecutiveFailures, now()) : null,
+        consecutiveFailures,
+      };
+      await updateSharedState(
+        documentId,
+        (cur) => ({
+          ...cur,
+          lastOutcome: classified.kind === "actionable" ? "attention_needed" : "transient_retry",
+          lastSummary: classified.message,
+          error: errorRecord,
+          pending: classified.kind === "actionable" ? null : cur.pending,
+        }),
+        { homeDir, now, pid }
+      ).catch(() => {});
 
-    result = {
-      ok: false,
-      outcome: classified.kind === "actionable" ? "actionable_error" : "transient_error",
-      documentId,
-      repoRoot,
-      targetCommit,
-      error: errorRecord,
-    };
+      result = {
+        ok: false,
+        outcome: classified.kind === "actionable" ? "actionable_error" : "transient_error",
+        documentId,
+        repoRoot,
+        targetCommit,
+        error: errorRecord,
+      };
+    }
   } finally {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (optOutTimer) clearInterval(optOutTimer);
     await releaseCanvasLock(documentId, lockToken, { homeDir }).catch(() => {});
   }
 
@@ -734,7 +797,8 @@ export async function runAutoArchitectureSync(
     followUp.targetCommit !== targetCommit &&
     _followUpDepth < MAX_FOLLOW_UPS &&
     result?.outcome !== "actionable_error" &&
-    result?.outcome !== "peer_updating"
+    result?.outcome !== "peer_updating" &&
+    result?.outcome !== "stopped"
   ) {
     const followUpResult = await runAutoArchitectureSync(followUp.repoRoot || repoRoot, {
       homeDir,

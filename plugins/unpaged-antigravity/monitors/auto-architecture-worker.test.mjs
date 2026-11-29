@@ -710,6 +710,166 @@ describe("auto-architecture-worker two-stage execution & runners", () => {
     }
   });
 
+  it("stops before Stage 2 when Auto-update is turned off during Stage 1 and leaves no error record", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      const { repoDir, c1 } = createRepoWithPointer(root);
+      await setAutoUpdatePreference(DOC_ID, { enabled: true, title: "Demo App" }, { homeDir });
+      await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        fetchLiveCanvas: async () => ({
+          id: DOC_ID,
+          rootNodeId: "root",
+          nodes: [
+            {
+              id: "root",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-27" } },
+                { properties: { text: `compared at ${c1.slice(0, 7)} (base ${c1.slice(0, 7)}) on 2026-11-27` } },
+              ],
+            },
+          ],
+        }),
+      });
+
+      writeFileSync(join(repoDir, "src/scheduler.js"), "export function schedule() {}\n");
+      git(repoDir, ["add", "."]);
+      git(repoDir, ["commit", "-m", "feat: add scheduler"]);
+      git(repoDir, ["push", "origin", "main"]);
+      const c2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+      let calls = 0;
+      const worker = createTwoStageWorker({
+        runtime: "claude",
+        homeDir,
+        execFn: async () => {
+          calls += 1;
+          // User turns Auto-update off while Stage 1 is still running.
+          await setAutoUpdatePreference(DOC_ID, { enabled: false, title: "Demo App" }, { homeDir });
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              is_error: false,
+              result: `\`\`\`json\n{"verdict":"needs_update","state":"behind","commit":"${c2.slice(0, 7)}","checkedAt":"2026-11-29","reason":"New scheduler service"}\n\`\`\``,
+            }),
+            stderr: "",
+          };
+        },
+      });
+
+      const res = await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        runWorker: worker,
+      });
+
+      assert.equal(calls, 1, "Stage 2 must NEVER start once Auto-update is turned off during Stage 1");
+      assert.equal(res.ok, true);
+      assert.equal(res.outcome, "stopped");
+      const finalState = await readSharedState(DOC_ID, { homeDir });
+      assert.equal(finalState?.autoUpdate, false);
+      assert.equal(finalState?.lastOutcome, "stopped");
+      assert.equal(finalState?.error, null);
+      assert.equal((await readCanvasLock(DOC_ID, { homeDir })).locked, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts an in-flight Stage 2 cleanly when Auto-update is turned off mid-edit", async () => {
+    const root = makeTempDir();
+    const homeDir = join(root, "home");
+    try {
+      const { repoDir, c1 } = createRepoWithPointer(root);
+      await setAutoUpdatePreference(DOC_ID, { enabled: true, title: "Demo App" }, { homeDir });
+      await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        fetchLiveCanvas: async () => ({
+          id: DOC_ID,
+          rootNodeId: "root",
+          nodes: [
+            {
+              id: "root",
+              elements: [
+                { properties: { text: "**Checked:** 2026-11-27" } },
+                { properties: { text: `compared at ${c1.slice(0, 7)} (base ${c1.slice(0, 7)}) on 2026-11-27` } },
+              ],
+            },
+          ],
+        }),
+      });
+
+      writeFileSync(join(repoDir, "src/metrics.js"), "export function track() {}\n");
+      git(repoDir, ["add", "."]);
+      git(repoDir, ["commit", "-m", "feat: add metrics"]);
+      git(repoDir, ["push", "origin", "main"]);
+      const c2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+      let calls = 0;
+      let stage2Aborted = false;
+      const worker = createTwoStageWorker({
+        runtime: "claude",
+        homeDir,
+        execFn: async (_file, _args, opts) => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              ok: true,
+              code: 0,
+              stdout: JSON.stringify({
+                is_error: false,
+                result: `\`\`\`json\n{"verdict":"needs_update","state":"behind","commit":"${c2.slice(0, 7)}","checkedAt":"2026-11-29","reason":"New metrics service"}\n\`\`\``,
+              }),
+              stderr: "",
+            };
+          }
+          // Stage 2 starts, then user toggles Auto-update off; the opt-out poller must abort Stage 2's signal.
+          await setAutoUpdatePreference(DOC_ID, { enabled: false, title: "Demo App" }, { homeDir });
+          await new Promise((resolvePromise) => {
+            if (opts.signal?.aborted) {
+              stage2Aborted = true;
+              resolvePromise();
+              return;
+            }
+            opts.signal?.addEventListener(
+              "abort",
+              () => {
+                stage2Aborted = true;
+                resolvePromise();
+              },
+              { once: true }
+            );
+            setTimeout(resolvePromise, 1500);
+          });
+          return { ok: false, code: 1, aborted: true, stdout: "", stderr: "aborted" };
+        },
+      });
+
+      const res = await runAutoArchitectureSync(repoDir, {
+        homeDir,
+        immediate: true,
+        optOutCheckIntervalMs: 30,
+        runWorker: worker,
+      });
+
+      assert.equal(calls, 2);
+      assert.equal(stage2Aborted, true, "Stage 2 runner signal must abort promptly when Auto-update is turned off");
+      assert.equal(res.ok, true);
+      assert.equal(res.outcome, "stopped");
+      const finalState = await readSharedState(DOC_ID, { homeDir });
+      assert.equal(finalState?.autoUpdate, false);
+      assert.equal(finalState?.lastOutcome, "stopped");
+      assert.equal(finalState?.error, null);
+      assert.equal((await readCanvasLock(DOC_ID, { homeDir })).locked, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("uses cheap Stage 1 discovery when local base is missing and skips Stage 2 when canvas is already synced", async () => {
     const root = makeTempDir();
     const homeDir = join(root, "home");
