@@ -342,12 +342,17 @@ export function createConversationLivenessChecker({
         signal: controller.signal,
       });
       if (!res.ok) {
-        return { ok: false, status: res.status, data: null };
+        const errBody = await res.json().catch(() => null);
+        const errorCode =
+          errBody && typeof errBody === "object" && typeof errBody.code === "string"
+            ? errBody.code.trim().toLowerCase()
+            : "";
+        return { ok: false, status: res.status, errorCode, data: null };
       }
       const data = await res.json().catch(() => null);
-      return { ok: true, status: res.status, data };
+      return { ok: true, status: res.status, errorCode: "", data };
     } catch {
-      return { ok: false, status: 0, data: null };
+      return { ok: false, status: 0, errorCode: "", data: null };
     } finally {
       clearTimeout(timer);
     }
@@ -362,7 +367,7 @@ export function createConversationLivenessChecker({
   async function probe(runRecord, convId, cacheKey) {
     const nowMs = now();
     const got = await callConversationMethod("GetConversation", { conversationId: convId });
-    if (got.status === 404) {
+    if (got.status === 404 && got.errorCode === "not_found") {
       return setCache(cacheKey, "ended");
     }
     if (!got.ok || !got.data || typeof got.data !== "object") {
@@ -428,11 +433,13 @@ export function createConversationLivenessChecker({
     }
     const existing = inflight.get(cacheKey);
     if (existing) return existing;
-    const p = probe(runRecord, convId, cacheKey).finally(() => {
+    const p = probe(runRecord, convId, cacheKey);
+    const cleanup = () => {
       if (inflight.get(cacheKey) === p) {
         inflight.delete(cacheKey);
       }
-    });
+    };
+    p.then(cleanup, cleanup);
     inflight.set(cacheKey, p);
     return p;
   };
@@ -467,11 +474,12 @@ export function createArchitectureSidecarServer({
     const prev = startRunQueues.get(lockKey) || Promise.resolve();
     const next = prev.catch(() => {}).then(task);
     startRunQueues.set(lockKey, next);
-    next.finally(() => {
+    const cleanup = () => {
       if (startRunQueues.get(lockKey) === next) {
         startRunQueues.delete(lockKey);
       }
-    });
+    };
+    next.then(cleanup, cleanup);
     return next;
   }
 

@@ -691,7 +691,10 @@ test("createConversationLivenessChecker tracks parent and subagent runState with
       return {
         ok: target.ok,
         status: target.status,
-        json: async () => target.body,
+        json: async () => {
+          if (target.rawError) throw new SyntaxError("Unexpected token 4");
+          return target.body;
+        },
       };
     },
   });
@@ -735,14 +738,73 @@ test("createConversationLivenessChecker tracks parent and subagent runState with
   nowMs += 15_000;
   assert.equal(await checker(runRecord), "ended");
 
-  // 6. Deleted conversation (404) -> ended even within startup grace.
-  getResp = { ok: false, status: 404, body: {} };
+  // 6. Deleted conversation (Connect 404 with code "not_found") -> ended even within startup grace.
+  getResp = { ok: false, status: 404, body: { code: "not_found", message: "conversation not found" } };
   assert.equal(
     await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
     "ended"
   );
 
-  // 7. Server 500 error -> null (unknown; falls back to RUN_TIMEOUT_MS).
+  // 7. Plain-text / unknown-procedure 404 (no Connect "not_found" code) -> null (keeps 15m fallback).
+  getResp = { ok: false, status: 404, body: null, rawError: true };
+  assert.equal(
+    await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
+    null
+  );
+  getResp = { ok: false, status: 404, body: { code: "unimplemented", message: "unknown procedure" } };
+  assert.equal(
+    await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
+    null
+  );
+
+  // 8. Server 500 error -> null (unknown; falls back to RUN_TIMEOUT_MS).
   getResp = { ok: false, status: 500, body: {} };
   assert.equal(await checker(runRecord), null);
+});
+
+test("sidecar returns HTTP 500 without crashing when /api/start-run cannot write the run file", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(homeDir, { recursive: true });
+    // Block ~/.gemini with a regular file so writeAtomicJson fails with ENOTDIR/EEXIST.
+    await writeFile(join(homeDir, ".gemini"), "not-a-directory", "utf8");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "secret-token",
+      preloadJs: "// preload\n",
+      homeDir,
+      enableScheduler: false,
+      checkRunLiveness: null,
+    });
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" };
+    const workspaceUris = [pathToFileURL(repo).href];
+    try {
+      const startRes = await fetch(`${base}/api/start-run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: repo, action: "update", workspaceUris, conversationId: "conv-1" }),
+      });
+      assert.equal(startRes.status, 500);
+
+      // Server must stay healthy and continue serving /api/status after the failed start-run.
+      const statusRes = await fetch(`${base}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+      });
+      assert.equal(statusRes.status, 200);
+      const statusData = await statusRes.json();
+      assert.equal(statusData.repos.length, 1);
+      assert.equal(statusData.repos[0].shown, "unknown");
+    } finally {
+      await app.close();
+    }
+  });
 });
