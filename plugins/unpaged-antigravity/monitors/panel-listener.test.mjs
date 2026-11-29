@@ -164,6 +164,28 @@ test("panel-listener delivers batched @agent events to owning chat, passes keys.
       });
       assert.equal(wrongConvRes.stdout.trim(), "desktop-host:timeout");
 
+      // Strict --this-chat mode fails closed (desktop-host:unverified) when ANTIGRAVITY_CONVERSATION_ID is unset
+      // or mismatches, and prints desktop-host:connected only for the matching conversation.
+      const envWithoutConv = { ...baseEnv };
+      delete envWithoutConv.ANTIGRAVITY_CONVERSATION_ID;
+      const strictUnsetRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1, "--this-chat"], {
+        env: envWithoutConv,
+        encoding: "utf8",
+      });
+      assert.equal(strictUnsetRes.stdout.trim(), "desktop-host:unverified");
+
+      const strictOtherRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1, "--this-chat"], {
+        env: { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: "conv-other-chat" },
+        encoding: "utf8",
+      });
+      assert.equal(strictOtherRes.stdout.trim(), "desktop-host:unverified");
+
+      const strictMatchRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1, "--this-chat"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.equal(strictMatchRes.stdout.trim(), "desktop-host:connected");
+
       // Terminal `agy` CLI (antigravity-cli appDataDir or missing LS address) must fall back (desktop-host:absent).
       const cliRes = await execFileAsync(process.execPath, [KEYS_SCRIPT, "desktop-host", DOC_1], {
         env: { ...baseEnv, ANTIGRAVITY_APP_DATA_DIR: "/tmp/antigravity-cli", ANTIGRAVITY_LS_ADDRESS: "" },

@@ -401,7 +401,16 @@ function sleepMs(ms) {
   return new Promise((resolveWait) => setTimeout(resolveWait, ms));
 }
 
-async function desktopHost(documentId) {
+async function desktopHost(args = []) {
+  let thisChat = false;
+  let documentId = null;
+  for (const arg of args) {
+    if (arg === "--this-chat") {
+      thisChat = true;
+    } else if (!documentId && typeof arg === "string" && arg) {
+      documentId = arg;
+    }
+  }
   const runtime = await readMatchingSidecarRuntime();
   if (!runtime) {
     say("desktop-host:absent");
@@ -412,24 +421,29 @@ async function desktopHost(documentId) {
     say(`desktop-host:running ${pid}`);
     return 0;
   }
-  const storedConfig = await loadConfig(documentId);
-  if (!storedConfig) {
-    say("desktop-host:timeout");
-    return 0;
-  }
-  const expectedConfigHash = configHashFor(storedConfig);
   const envConv = isConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID)
     ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
     : null;
+  if (thisChat && !envConv) {
+    say("desktop-host:unverified");
+    return 0;
+  }
+  const storedConfig = await loadConfig(documentId);
+  if (!storedConfig) {
+    say(thisChat ? "desktop-host:unverified" : "desktop-host:timeout");
+    return 0;
+  }
+  const expectedConfigHash = configHashFor(storedConfig);
   const waitMsRaw = Number.parseInt(process.env.UNPAGED_DESKTOP_HOST_WAIT_MS || "", 10);
-  const waitMs = Number.isFinite(waitMsRaw) && waitMsRaw >= 0 && waitMsRaw <= 10_000 ? waitMsRaw : 4000;
+  const defaultWaitMs = thisChat ? 0 : 4000;
+  const waitMs = Number.isFinite(waitMsRaw) && waitMsRaw >= 0 && waitMsRaw <= 10_000 ? waitMsRaw : defaultWaitMs;
   const deadline = Date.now() + waitMs;
   let lastState = null;
   while (Date.now() <= deadline) {
     try {
       const binding = await readListenerBinding(documentId, { homeDir: home }).catch(() => null);
       const bindingConv = binding?.conversationId || null;
-      const expectedConv = envConv || bindingConv;
+      const expectedConv = thisChat ? envConv : envConv || bindingConv;
       const bindingMatches =
         Boolean(expectedConv) &&
         (!envConv || !bindingConv || bindingConv === envConv) &&
@@ -463,7 +477,7 @@ async function desktopHost(documentId) {
     if (Date.now() >= deadline) break;
     await sleepMs(Math.min(200, Math.max(20, deadline - Date.now())));
   }
-  say(lastState ? `desktop-host:${lastState}` : "desktop-host:timeout");
+  say(lastState ? `desktop-host:${lastState}` : thisChat ? "desktop-host:unverified" : "desktop-host:timeout");
   return 0;
 }
 
@@ -483,7 +497,7 @@ async function main() {
       await alive(first);
       return 0;
     case "desktop-host":
-      return desktopHost(first);
+      return desktopHost(process.argv.slice(3));
     case "arm-desktop":
       if (!isDocumentId(first)) {
         say("error not a document id");
@@ -513,7 +527,7 @@ async function main() {
       await forget(first);
       return 0;
     default:
-      say("usage: keys.mjs check <documentId> | hook | store <documentId> | arm-desktop <documentId> | list | alive <documentId> | desktop-host [documentId] | forget <documentId>|all");
+      say("usage: keys.mjs check <documentId> | hook | store <documentId> | arm-desktop <documentId> | list | alive <documentId> | desktop-host [documentId] [--this-chat] | forget <documentId>|all");
       return 1;
   }
 }
