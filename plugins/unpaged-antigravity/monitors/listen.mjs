@@ -87,7 +87,11 @@ export async function runMonitor(documentId, options = {}) {
   let ownership;
   try {
     ownership = await (options.acquireOwnership ?? acquireMonitorOwnership)({
-      home, documentId, signal: controller.signal, onTakeover
+      home,
+      documentId,
+      signal: controller.signal,
+      onTakeover,
+      timeoutMs: options.ownershipTimeoutMs ?? 20_000,
     });
     if (!ownership) return { reason: "ownership-unavailable" };
     // A new key may have been stored while the previous monitor drained.

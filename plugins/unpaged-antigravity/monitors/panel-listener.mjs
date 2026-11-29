@@ -50,6 +50,8 @@ const STARTUP_JITTER_MS = 5_000;
 const BATCH_FLUSH_DELAY_MS = 50;
 const DEFAULT_REPLYING_HOLD_MS = 20_000;
 const STOP_TEARDOWN_TIMEOUT_MS = 3_000;
+// Must exceed app.mjs AGENTAPI_TIMEOUT_MS (15 s) so a replacement listener waits out a hung send drain.
+export const OWNERSHIP_ACQUIRE_TIMEOUT_MS = 20_000;
 export const MAX_BATCH_MESSAGE_CHARS = 16_000;
 const DEFAULT_DELIVERY_RETRY_BASE_MS = 1_000;
 const DEFAULT_DELIVERY_RETRY_MAX_MS = 15_000;
@@ -245,6 +247,7 @@ export function createPanelListenerManager({
   deliveryRetryMaxMs = DEFAULT_DELIVERY_RETRY_MAX_MS,
   maxDeliveryFailures = DEFAULT_MAX_DELIVERY_FAILURES,
   stopTeardownTimeoutMs = STOP_TEARDOWN_TIMEOUT_MS,
+  ownershipTimeoutMs = OWNERSHIP_ACQUIRE_TIMEOUT_MS,
   onStateChange = null,
 } = {}) {
   const bootMs = Number.isFinite(startedAtMs) ? startedAtMs : now();
@@ -655,6 +658,7 @@ export function createPanelListenerManager({
           documentId,
           signal: controller.signal,
           onTakeover,
+          timeoutMs: ownershipTimeoutMs,
         });
         if (!ownership) {
           // Never write over the live owner's status file when ownership was not acquired.

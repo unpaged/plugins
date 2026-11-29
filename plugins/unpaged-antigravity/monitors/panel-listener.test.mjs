@@ -688,6 +688,7 @@ test("panel-listener preserves pre-event cursor when a slow send overlaps a poll
 
     const delivered = [];
     let failMode = "hang-fail";
+    let convBStarted = false;
     const manager = createPanelListenerManager({
       homeDir: home,
       agentApi: {
@@ -697,6 +698,7 @@ test("panel-listener preserves pre-event cursor when a slow send overlaps a poll
             return { error: "Command failed: agentapi timeout", stderr: "" };
           }
           if (failMode === "hang-succeed") {
+            if (conversationId === "conv-slow-b") convBStarted = true;
             await new Promise((r) => setTimeout(r, 120));
             delivered.push({ conversationId, message });
             return { success: true };
@@ -734,7 +736,7 @@ test("panel-listener preserves pre-event cursor when a slow send overlaps a poll
       // e-slow-1 must be delivered once and persisted so a third chat never replays it.
       failMode = "hang-succeed";
       await manager.start(DOC_1, { conversationId: "conv-slow-b" });
-      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(await waitFor(() => convBStarted), true, "expected conv-slow-b send to start");
       await manager.stop(DOC_1);
 
       assert.equal(
@@ -792,11 +794,18 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
       return { events: [], nextCursor: "c-h1" };
     };
 
+    let chatASendStarted = false;
+    const observedTimeouts = [];
     const manager1 = createPanelListenerManager({
       homeDir: home,
+      acquireOwnership: (opts) => {
+        observedTimeouts.push(opts.timeoutMs);
+        return acquireMonitorOwnership(opts);
+      },
       agentApi: {
         async sendMessage(conversationId, message) {
           if (conversationId === "conv-handoff-a") {
+            chatASendStarted = true;
             await new Promise((r) => setTimeout(r, 200));
           }
           deliveredReListen.push({ conversationId, message });
@@ -811,7 +820,7 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
 
     try {
       await manager1.start(DOC_1, { conversationId: "conv-handoff-a" });
-      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(await waitFor(() => chatASendStarted), true, "expected chat A send to start");
       // Replace chat A with chat B while chat A's 200 ms send is still in flight (> 50 ms stopTeardownTimeoutMs).
       await manager1.start(DOC_1, { conversationId: "conv-handoff-b" });
       assert.equal(
@@ -820,7 +829,20 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
         ),
         true
       );
-      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await manager1.getSnapshot();
+          return snap.active.some(
+            (c) => c.documentId === DOC_1 && c.conversationId === "conv-handoff-b" && c.state === "connected"
+          );
+        }),
+        true,
+        "expected chat B to acquire ownership and connect once chat A finishes draining"
+      );
+      assert.ok(
+        observedTimeouts.length >= 2 && observedTimeouts.every((ms) => ms >= 20_000),
+        "panel ownership acquire timeout must exceed AGENTAPI_TIMEOUT_MS (15 s)"
+      );
       assert.equal(
         deliveredReListen.filter((d) => d.message.includes("e-handoff-1")).length,
         1,
@@ -856,10 +878,12 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
       return { events: [], nextCursor: "c-tk1" };
     };
 
+    let panelTakeoverSendStarted = false;
     const manager2 = createPanelListenerManager({
       homeDir: home,
       agentApi: {
         async sendMessage(conversationId, message) {
+          panelTakeoverSendStarted = true;
           await new Promise((r) => setTimeout(r, 220));
           panelDelivered.push({ conversationId, message });
           return { success: true };
@@ -872,15 +896,20 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
 
     const cliController = new AbortController();
     let cliPollCount = 0;
+    let cliObservedTimeout = null;
     try {
       await manager2.start(DOC_2, { conversationId: "conv-tk-panel" });
-      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await waitFor(() => panelTakeoverSendStarted), true, "expected panel takeover send to start");
 
       const monitorPromise = runMonitor(DOC_2, {
         home,
         once: true,
         signal: cliController.signal,
         pollIntervalMs: 50,
+        acquireOwnership: (opts) => {
+          cliObservedTimeout = opts.timeoutMs;
+          return acquireMonitorOwnership(opts);
+        },
         poll: async (cfg, opts) => {
           cliPollCount += 1;
           const res = await pollForTakeover(cfg, opts);
@@ -895,6 +924,10 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
       });
 
       await monitorPromise;
+      assert.ok(
+        cliObservedTimeout >= 20_000,
+        "listen.mjs ownership acquire timeout must exceed AGENTAPI_TIMEOUT_MS (15 s)"
+      );
       assert.equal(
         panelDelivered.filter((d) => d.message.includes("e-takeover-1")).length,
         1,
