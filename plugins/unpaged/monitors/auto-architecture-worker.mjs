@@ -801,6 +801,7 @@ export async function runAntigravityDesktopConversation({
   let lockTokenRegistered = false;
   let conversationId = null;
   let createExplicitlyRejected = false;
+  let sawRunning = false;
   let confirmedIdle = false;
   try {
     const header = formatAutoLockPromptHeader(lockToken);
@@ -862,7 +863,6 @@ export async function runAntigravityDesktopConversation({
     const sendCompletedAt = now();
 
     const deadline = sendCompletedAt + timeoutMs;
-    let sawRunning = false;
     let idleAfterRunningAt = null;
     let lastState = null;
     while (now() < deadline) {
@@ -912,11 +912,12 @@ export async function runAntigravityDesktopConversation({
             };
           }
         } else if (now() - sendCompletedAt >= idleGraceMs) {
-          confirmedIdle = true;
+          // Never observed RUNNING and no transcript arrived: the inline turn may still be queued.
+          // Fail CLOSED (cancel + delete in finally) instead of unregistering lock records.
           return {
-            ok: true,
+            ok: false,
             conversationId,
-            raw: String(lastState?.summary || ""),
+            error: makeTaggedError("Background architecture conversation never started", { source: "worker_cli" }),
           };
         }
       }
@@ -983,7 +984,7 @@ export async function runAntigravityDesktopConversation({
             fetchFn,
           });
           const rs = check?.conversation?.state?.runState || check?.state?.runState || "";
-          if (rs === "RUN_STATE_IDLE") {
+          if (sawRunning && rs === "RUN_STATE_IDLE") {
             safeToUnregister = true;
           }
         } catch (err) {

@@ -23,8 +23,8 @@ import {
   CLAUDE_READ_TOOLS,
   UNPAGED_MCP_SERVERS,
   evaluateLockedToolCall,
+  extractAllFileToolPaths,
   extractAutoLockToken,
-  extractFileToolPath,
 } from "./auto-architecture-worker-core.mjs";
 
 hardenWindowsCurrentDirectoryLookup();
@@ -238,20 +238,27 @@ export async function handlePreToolUse(
     worktreePath: resolvePath(lockedSession.worktreePath),
   };
 
-  let resolvedTarget = null;
+  let resolvedTargets = null;
   if (AGY_READ_TOOLS.includes(toolName) || CLAUDE_READ_TOOLS.includes(toolName)) {
-    const rawTarget = extractFileToolPath(toolName, toolArgs);
-    if (rawTarget) {
-      // Resolve relative paths against hook cwd (or worktreePath) before canonicalizing.
+    const { paths: rawTargets, invalid } = extractAllFileToolPaths(toolName, toolArgs);
+    if (invalid) {
+      return formatDeny(claudeMode, "Locked background architecture run received a malformed file path argument.");
+    }
+    if (rawTargets.length > 0) {
+      // Resolve every present path key against hook cwd (or worktreePath) before canonicalizing
+      // so multi-key mismatches (e.g. file_path inside worktree + AbsolutePath outside) always deny.
       const baseDir = rawCwd || lockedSession.worktreePath;
-      const expanded = rawTarget.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawTarget)
-        ? rawTarget
-        : resolve(baseDir, rawTarget);
-      resolvedTarget = resolvePath(expanded);
+      resolvedTargets = rawTargets.map((rawTarget) => {
+        const expanded =
+          rawTarget.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawTarget)
+            ? rawTarget
+            : resolve(baseDir, rawTarget);
+        return resolvePath(expanded);
+      });
     } else if (toolName === "Glob" || toolName === "Grep") {
-      resolvedTarget = canonicalCwd || "";
+      resolvedTargets = canonicalCwd ? [canonicalCwd] : [];
     } else {
-      resolvedTarget = "";
+      resolvedTargets = [];
     }
   }
 
@@ -264,7 +271,7 @@ export async function handlePreToolUse(
     lockedSession: canonicalSession,
     toolName,
     toolArgs,
-    resolvedPath: resolvedTarget,
+    resolvedPaths: resolvedTargets,
     cwd: canonicalCwd || null,
     extraReadRoots,
   });

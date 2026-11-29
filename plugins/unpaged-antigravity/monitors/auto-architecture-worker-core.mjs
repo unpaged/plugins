@@ -391,27 +391,39 @@ export function isPathInsideRoot(candidatePath, rootPath) {
   return cleanTarget.startsWith(rootWithSlash);
 }
 
+const FILE_TOOL_PATH_KEYS = Object.freeze([
+  "file_path",
+  "AbsolutePath",
+  "Path",
+  "File",
+  "path",
+  "DirectoryPath",
+  "SearchDirectory",
+  "SearchPath",
+  "TargetFile",
+]);
+
+export function extractAllFileToolPaths(_toolName, toolArgs) {
+  if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) {
+    return { paths: [], invalid: false };
+  }
+  const paths = [];
+  for (const key of FILE_TOOL_PATH_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(toolArgs, key)) continue;
+    const val = toolArgs[key];
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string") {
+      return { paths: [], invalid: true };
+    }
+    const trimmed = val.trim();
+    if (trimmed) paths.push(trimmed);
+  }
+  return { paths, invalid: false };
+}
+
 export function extractFileToolPath(toolName, toolArgs) {
-  if (!toolArgs || typeof toolArgs !== "object") return "";
-  if (
-    toolName === "view_file" ||
-    toolName === "view_file_outline" ||
-    toolName === "view_code_item" ||
-    toolName === "read_file" ||
-    toolName === "Read"
-  ) {
-    return String(toolArgs.file_path || toolArgs.AbsolutePath || toolArgs.Path || toolArgs.File || toolArgs.path || "");
-  }
-  if (toolName === "list_dir") {
-    return String(toolArgs.DirectoryPath || toolArgs.path || "");
-  }
-  if (toolName === "find_by_name" || toolName === "Glob") {
-    return String(toolArgs.SearchDirectory || toolArgs.path || "");
-  }
-  if (toolName === "grep_search" || toolName === "Grep") {
-    return String(toolArgs.SearchPath || toolArgs.path || "");
-  }
-  return "";
+  const { paths } = extractAllFileToolPaths(toolName, toolArgs);
+  return paths[0] || "";
 }
 
 function hasUnsafeGlobPattern(pattern) {
@@ -459,6 +471,7 @@ export function evaluateLockedToolCall({
   toolName,
   toolArgs,
   resolvedPath = null,
+  resolvedPaths = null,
   cwd = null,
   extraReadRoots = [],
 } = {}) {
@@ -477,25 +490,52 @@ export function evaluateLockedToolCall({
         reason: "Locked background architecture run may only glob paths inside the clean default-branch checkout.",
       };
     }
-    const rawPath = extractFileToolPath(cleanTool, toolArgs);
+    const { paths: rawPaths, invalid } = extractAllFileToolPaths(cleanTool, toolArgs);
+    if (invalid) {
+      return {
+        decision: "deny",
+        reason: "Locked background architecture run received a malformed file path argument.",
+      };
+    }
     const optionalPathTool = cleanTool === "Glob" || cleanTool === "Grep";
-    const hasResolved = typeof resolvedPath === "string" && resolvedPath.trim().length > 0;
-    const effectiveRaw = rawPath || (optionalPathTool ? String(cwd || "") : "");
-    const pathToCheck = hasResolved ? resolvedPath : effectiveRaw;
-    const insideWorktree = Boolean(effectiveRaw) && isPathInsideRoot(pathToCheck, lockedSession.worktreePath);
-    const insideExtraReadRoot =
-      !insideWorktree &&
-      Boolean(rawPath) &&
-      SINGLE_FILE_READ_TOOLS.has(cleanTool) &&
-      Array.isArray(extraReadRoots) &&
-      extraReadRoots.some((root) => typeof root === "string" && root.trim() && isPathInsideRoot(pathToCheck, root));
-    if (!insideWorktree && !insideExtraReadRoot) {
+    let candidates;
+    if (Array.isArray(resolvedPaths) && resolvedPaths.length > 0) {
+      candidates = resolvedPaths;
+    } else if (typeof resolvedPath === "string" && resolvedPath.trim().length > 0) {
+      candidates = [resolvedPath];
+    } else if (rawPaths.length > 0) {
+      candidates = rawPaths;
+    } else if (optionalPathTool && typeof cwd === "string" && cwd.trim().length > 0) {
+      candidates = [cwd];
+    } else {
+      candidates = [];
+    }
+    if (candidates.length === 0) {
       return {
         decision: "deny",
         reason: "Locked background architecture run may only read files inside the clean default-branch checkout.",
       };
     }
-    return { decision: "allow" };
+    const allowExtraRoots =
+      rawPaths.length > 0 &&
+      SINGLE_FILE_READ_TOOLS.has(cleanTool) &&
+      Array.isArray(extraReadRoots) &&
+      extraReadRoots.length > 0;
+    const allAllowed = candidates.every((candidate) => {
+      if (typeof candidate !== "string" || !candidate.trim()) return false;
+      if (isPathInsideRoot(candidate, lockedSession.worktreePath)) return true;
+      if (allowExtraRoots) {
+        return extraReadRoots.some((root) => typeof root === "string" && root.trim() && isPathInsideRoot(candidate, root));
+      }
+      return false;
+    });
+    if (!allAllowed) {
+      return {
+        decision: "deny",
+        reason: "Locked background architecture run may only read files inside the clean default-branch checkout.",
+      };
+    }
+    return { decision: "auto_approve" };
   }
 
   const mcp = extractMcpCall(cleanTool, toolArgs);
@@ -518,7 +558,7 @@ export function evaluateLockedToolCall({
         reason: "Locked background architecture run may only access the repository's configured architecture canvas.",
       };
     }
-    return { decision: "allow" };
+    return { decision: "auto_approve" };
   }
 
   return {
