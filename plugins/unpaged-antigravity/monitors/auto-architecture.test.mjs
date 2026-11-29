@@ -1614,6 +1614,39 @@ test("cross-machine updating claim keeps commit note parseable, prevents duplica
   });
 });
 
+test("createCleanCheckout skips Git LFS smudge/process filters and keeps committed pointer files", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repoDir = join(dir, "lfs-repo");
+    await mkdir(join(repoDir, "assets"), { recursive: true });
+    git(repoDir, "init", "--initial-branch=main");
+    const pointerText = "version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nsize 1073741824\n";
+    await writeFile(join(repoDir, ".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n", "utf8");
+    await writeFile(join(repoDir, "assets", "weights.bin"), pointerText, "utf8");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "feat: add lfs pointer fixture");
+    const headSha = git(repoDir, "rev-parse", "HEAD");
+
+    // Configure failing repository-level LFS filters (simulating git-lfs smudge/process without requiring git-lfs installed).
+    const failCmd = `"${process.execPath.replace(/\\/g, "/")}" -e "process.exit(1)"`;
+    git(repoDir, "config", "filter.lfs.smudge", failCmd);
+    git(repoDir, "config", "filter.lfs.process", failCmd);
+    git(repoDir, "config", "filter.lfs.required", "true");
+
+    const checkout = await createCleanCheckout(repoDir, headSha, {
+      homeDir,
+      documentId: DOC_1,
+    });
+    try {
+      assert.equal(checkout.isTemp, true);
+      const checkedOut = await readFile(join(checkout.path, "assets", "weights.bin"), "utf8");
+      assert.equal(checkedOut, pointerText, "temporary worktree must retain the committed LFS pointer text");
+    } finally {
+      await checkout.cleanup();
+    }
+  });
+});
+
 test("shared auto-architecture modules stay byte-for-byte identical between Antigravity and Claude plugins", async () => {
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [
