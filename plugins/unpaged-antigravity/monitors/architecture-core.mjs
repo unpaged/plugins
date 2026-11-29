@@ -202,9 +202,11 @@ export function verdictFromDocument(documentId, value) {
   };
 }
 
-export function shownState(pointer, verdict, runRecord, nowMs = Date.now()) {
+export function shownState(pointer, verdict, runRecord, nowMs = Date.now(), autoState = null) {
   if (isRunActive(runRecord, verdict, nowMs)) return "comparing";
+  if (pointer && autoState?.running) return "comparing";
   if (!pointer) return "none";
+  if (autoState?.autoUpdate && autoState?.error?.kind === "actionable") return "attention";
   if (!verdict) return "unknown";
   if (verdict.state === "lost") return "lost";
   const checked = dayMs(verdict.checkedAt);
@@ -218,7 +220,7 @@ export function shownState(pointer, verdict, runRecord, nowMs = Date.now()) {
 export function lightColor(shown) {
   if (shown === "current") return "green";
   if (shown === "behind" || shown === "comparing") return "yellow";
-  if (shown === "lost" || shown === "stale") return "red";
+  if (shown === "lost" || shown === "stale" || shown === "attention") return "red";
   return "gray";
 }
 
@@ -266,6 +268,23 @@ export function describeStatus(status, nowMs = Date.now()) {
     };
   }
   if (shown === "comparing") {
+    if (!activeRun && status?.auto?.running) {
+      const branch = status.auto.defaultBranch || "main";
+      const ownerLabel =
+        status.auto.owner === "claude"
+          ? "Claude Code"
+          : status.auto.owner === "antigravity"
+            ? "Antigravity"
+            : "background worker";
+      const headline =
+        status.auto.stage === "stage2"
+          ? `Updating ${branch} in background…`
+          : `Checking ${branch} in background…`;
+      return {
+        headline,
+        detail: `Quiet locked-down run (${ownerLabel}) · Active chat stays untouched.`,
+      };
+    }
     if (activeRun?.action === "sync") {
       return {
         headline: "Checking canvas status…",
@@ -287,6 +306,12 @@ export function describeStatus(status, nowMs = Date.now()) {
     return {
       headline: "Comparing with code…",
       detail: "Running a clean-slate check in your open chat.",
+    };
+  }
+  if (shown === "attention") {
+    return {
+      headline: "Auto-update needs attention",
+      detail: "Automatic background updates are paused until this is resolved.",
     };
   }
   if (shown === "unknown") {
@@ -340,9 +365,12 @@ export function describeStatus(status, nowMs = Date.now()) {
   const checked = dayLabel(checkedDay, nowMs);
   const days = elapsedDays(checkedDay, nowMs);
   const duration = durationLabel(days);
+  const auto = status?.auto ?? null;
   const headline =
     days === 0
-      ? "Checked today"
+      ? auto?.lastOutcome === "updated"
+        ? "Updated today"
+        : "Checked today"
       : days === 1
         ? "Checked yesterday"
         : duration
@@ -350,22 +378,25 @@ export function describeStatus(status, nowMs = Date.now()) {
           : checked
             ? `Checked ${checked}`
             : "Up to date when last compared";
-  const detail = verdict?.commit
-    ? `${checked ? `Up to date on ${checked}` : "Up to date"} at commit ${verdict.commit}`
-    : checked
-      ? `All checked claims held on ${checked}.`
-      : "All checked claims held on last check.";
+  const detail =
+    auto?.autoUpdate && auto?.lastSummary
+      ? auto.lastSummary
+      : verdict?.commit
+        ? `${checked ? `Up to date on ${checked}` : "Up to date"} at commit ${verdict.commit}`
+        : checked
+          ? `All checked claims held on ${checked}.`
+          : "All checked claims held on last check.";
   return { headline, detail };
 }
 
 export function needsAttention(shown) {
-  return shown === "behind" || shown === "stale" || shown === "lost";
+  return shown === "behind" || shown === "stale" || shown === "lost" || shown === "attention";
 }
 
 export function availableActions(shown) {
   if (shown === "comparing") return [];
   if (shown === "none" || shown === "lost") return ["create"];
-  if (shown === "behind" || shown === "stale") return ["update", "compare"];
+  if (shown === "behind" || shown === "stale" || shown === "attention") return ["update", "compare"];
   return ["compare", "update"];
 }
 

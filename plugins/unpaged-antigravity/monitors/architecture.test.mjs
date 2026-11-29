@@ -41,6 +41,14 @@ import {
   saveVerdictFromDocumentForRepo,
 } from "./architecture.mjs";
 import { buildSessionStartOutput } from "./session-start.mjs";
+import { handlePostCommandHook, spawnDetachedAutoCheck } from "./post-command-check.mjs";
+import {
+  acquireCanvasLock,
+  readSharedState,
+  releaseCanvasLock,
+  setAutoUpdatePreference,
+  updateSharedState,
+} from "./auto-architecture-store.mjs";
 
 // Fixtures use fixed noon-UTC instants; pin the zone so local-date counts match on every machine.
 // The time-zone test below sets its own TZ in child processes.
@@ -736,4 +744,239 @@ test("sync runs time out after SYNC_TIMEOUT_MS, name unpaged_unpaged, and suppor
     assert.equal(stdinCli.status, 0);
     assert.equal(stdinCli.stdout.trim(), `reported current ${DOC_1}`);
   });
+});
+
+test("Phase 3 Auto-update opt-in on Create, shared cross-tool lock, quiet transient retries, and PostToolUse trigger", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "auto-repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "auto-repo" }), "utf8");
+
+    const t0 = Date.parse("2026-11-28T12:00:00Z");
+    // Normal report (Compare/Update) keeps autoUpdate OFF for existing team repos.
+    await saveVerdictForRepo(
+      repo,
+      { documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "1234567" },
+      { homeDir, now: () => t0 }
+    );
+    const beforeOptIn = await readRepositoryStatus(repo, { homeDir, now: () => t0 });
+    assert.equal(beforeOptIn.auto?.autoUpdate, false);
+    assert.equal(beforeOptIn.shown, "current");
+
+    // PostToolUse hook does NOTHING when autoUpdate is off.
+    let spawned = [];
+    const skippedHook = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "git pull origin main" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(skippedHook.triggered, false);
+    assert.equal(spawned.length, 0);
+
+    // Create report with --enable-auto turns Auto-update ON automatically.
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const createReport = spawnSync(process.execPath, [CLI_PATH, "report", "--enable-auto", repo], {
+      env,
+      input: JSON.stringify({ documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "abcdef1" }),
+      encoding: "utf8",
+    });
+    assert.equal(createReport.status, 0, createReport.stderr);
+    assert.equal(createReport.stdout.trim(), `reported current ${DOC_1} · auto on`);
+    const sharedAfterCreate = await readSharedState(DOC_1, { homeDir });
+    assert.equal(sharedAfterCreate?.autoUpdate, true);
+    assert.equal(sharedAfterCreate?.consentedBy, "create");
+
+    // PostToolUse triggers on git/PR commands now, ignores non-git commands.
+    const nonGit = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "npm test" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(nonGit.triggered, false);
+    const gitPush = await handlePostCommandHook(
+      { cwd: repo, toolCall: { args: { CommandLine: "gh pr merge 42 --squash" } } },
+      { homeDir, now: () => t0, spawnCheck: (r) => { spawned.push(r); return true; } }
+    );
+    assert.equal(gitPush.triggered, true);
+    assert.equal(spawned.length, 1);
+
+    // Shared lock held by Claude Code shows pulsing yellow in Antigravity!
+    const lock = await acquireCanvasLock(DOC_1, {
+      owner: "claude",
+      repoRoot: repo,
+      targetCommit: "abcdef1",
+      stage: "stage2",
+      homeDir,
+      now: () => t0,
+    });
+    assert.equal(lock.acquired, true);
+    const whileLocked = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 1000 });
+    assert.equal(whileLocked.shown, "comparing");
+    assert.equal(whileLocked.color, "yellow");
+    assert.equal(whileLocked.auto?.running, true);
+    assert.equal(whileLocked.auto?.owner, "claude");
+    assert.match(whileLocked.headline, /Updating main in background/);
+    await releaseCanvasLock(DOC_1, lock.lock.token, { homeDir });
+
+    // Transient errors stay completely silent (green, zero SessionStart banner).
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: { kind: "transient", code: "rate_limited", message: "429 rate limit", at: new Date(t0).toISOString(), retryAfter: null, consecutiveFailures: 1 },
+      }),
+      { homeDir, now: () => t0 }
+    );
+    const transientStatus = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 2000 });
+    assert.equal(transientStatus.shown, "current");
+    assert.equal(transientStatus.color, "green");
+    assert.equal(transientStatus.auto?.error, null);
+    const optedInSeen = [];
+    const silentStart = await buildSessionStartOutput(
+      { workspacePaths: [repo], cwd: repo },
+      { homeDir, now: () => t0 + 2000, onOptedInRepo: (r) => optedInSeen.push(r) }
+    );
+    assert.deepEqual(silentStart, {});
+    assert.equal(optedInSeen.length, 1);
+
+    // Actionable error (auth_expired) turns red and surfaces a zero-token SessionStart notice.
+    await setAutoUpdatePreference(DOC_1, { enabled: true }, { homeDir, now: () => t0 });
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        error: { kind: "actionable", code: "auth_expired", message: "Sign in to Unpaged to resume auto-update.", at: new Date(t0).toISOString(), retryAfter: null, consecutiveFailures: 1 },
+      }),
+      { homeDir, now: () => t0 }
+    );
+    const attentionStatus = await readRepositoryStatus(repo, { homeDir, now: () => t0 + 3000 });
+    assert.equal(attentionStatus.shown, "attention");
+    assert.equal(attentionStatus.color, "red");
+    assert.equal(attentionStatus.needsAttention, true);
+    const noticeStart = await buildSessionStartOutput(
+      { workspacePaths: [repo], cwd: repo },
+      { homeDir, now: () => t0 + 3000 }
+    );
+    assert.equal(noticeStart.injectSteps.length, 1);
+    assert.match(noticeStart.injectSteps[0].systemMessage.metadata.user_markdown, /Auto-update needs attention/);
+
+    // Read-only report-document sync preserves actionable error AND preserves (base <sha>) mergeBase!
+    const docSync = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_1,
+        title: "auto-repo",
+        rootNodeId: "root",
+        nodes: [
+          {
+            id: "root",
+            elements: [
+              { properties: { text: "**Checked:** 2026-11-28" } },
+              { properties: { text: "compared at fedcba9 (base 0123456) on 2026-11-28" } },
+            ],
+          },
+        ],
+      },
+      { homeDir, now: () => t0 + 4000 }
+    );
+    assert.equal(docSync.ok, true);
+    const afterDocSync = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterDocSync?.error?.kind, "actionable", "report-document sync must NOT wipe actionable error");
+    assert.equal(afterDocSync?.verdict?.mergeBase, "0123456", "report-document sync must preserve mergeBase");
+
+    // Manual report DOES clear actionable error.
+    await saveVerdictForRepo(
+      repo,
+      { documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: "fedcba9" },
+      { homeDir, now: () => t0 + 5000 }
+    );
+    const afterManualReport = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterManualReport?.error, null);
+
+    // Detached Antigravity background check spawn sets windowsHide: true.
+    let capturedSpawnOpts = null;
+    const okSpawn = spawnDetachedAutoCheck(repo, {
+      spawnFn: (_file, _args, opts) => {
+        capturedSpawnOpts = opts;
+        return { unref() {} };
+      },
+    });
+    assert.equal(okSpawn, true);
+    assert.equal(capturedSpawnOpts?.detached, true);
+    assert.equal(capturedSpawnOpts?.windowsHide, true);
+  });
+});
+
+test("report --enable-auto keeps Auto-update off and prints auto off notice in a blobless sparse clone", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    const sparseRepo = join(dir, "blobless-sparse");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedDir, { recursive: true });
+
+    const runGit = (cwd, ...args) => {
+      const res = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+      }
+      return res.stdout.trim();
+    };
+
+    runGit(originDir, "init", "--bare", "--initial-branch=main");
+    runGit(dir, "--git-dir", originDir, "config", "uploadpack.allowFilter", "true");
+    runGit(seedDir, "init", "--initial-branch=main");
+    runGit(seedDir, "remote", "add", "origin", originDir);
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "services", "api"), { recursive: true });
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "mono" }), "utf8");
+    await writeFile(join(seedDir, "services", "api", "index.ts"), "export const api = 1;\n", "utf8");
+    runGit(seedDir, "add", ".");
+    runGit(seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "chore: init");
+    runGit(seedDir, "push", "--quiet", "-u", "origin", "main");
+    const headShort = runGit(seedDir, "rev-parse", "--short", "HEAD");
+
+    const fileUrl = `file://${originDir.replace(/\\/g, "/")}`;
+    runGit(dir, "clone", "--quiet", "--filter=blob:none", "--sparse", fileUrl, sparseRepo);
+    runGit(sparseRepo, "sparse-checkout", "set", "services/api", ".unpaged");
+
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const reportRes = spawnSync(process.execPath, [CLI_PATH, "report", "--enable-auto", sparseRepo], {
+      env,
+      input: JSON.stringify({ documentId: DOC_1, state: "current", checkedAt: "2026-11-28", commit: headShort }),
+      encoding: "utf8",
+    });
+    assert.equal(reportRes.status, 0, reportRes.stderr);
+    assert.equal(
+      reportRes.stdout.trim(),
+      `reported current ${DOC_1} · auto off (Auto-update needs a full clone; blobless sparse clones are not supported)`
+    );
+    const shared = await readSharedState(DOC_1, { homeDir });
+    assert.equal(shared?.autoUpdate, false);
+  });
+});
+
+test("every Antigravity architecture skill, reference, and rule stays strictly under the 24,000-byte loader limit", async () => {
+  const root = new URL("../", import.meta.url);
+  for (const rel of [
+    "skills/architecture/SKILL.md",
+    "skills/architecture/references/create.md",
+    "skills/architecture/references/compare-and-update.md",
+    "rules/AGENTS.md",
+  ]) {
+    const content = await readFile(new URL(rel, root), "utf8");
+    const bytes = Buffer.byteLength(content, "utf8");
+    assert.ok(bytes < 24_000, `${rel} is ${bytes} bytes (must be < 24,000)`);
+  }
 });

@@ -11,14 +11,48 @@ const RUNNING_POLL_MS = 1500;
 const WORKSPACE_TIMEOUT_MS = 2000;
 
 const appEl = document.getElementById("app");
+const consentDialog = document.getElementById("consent-dialog");
+const consentEyebrow = document.getElementById("consent-eyebrow");
 
 let workspaceUris = [];
 let repos = [];
 let selectedRepoRoot = null;
 let lastError = null;
 let pendingAction = null;
+let pendingAutoToggle = false;
+let consentTargetRepo = null;
 let pollTimer = null;
 let refreshInFlight = false;
+
+const supportsNativeSwitch = "switch" in HTMLInputElement.prototype;
+
+if (consentDialog && !("closedBy" in HTMLDialogElement.prototype)) {
+  const outside = (event, dialog) => {
+    const r = dialog.getBoundingClientRect();
+    return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  consentDialog.addEventListener("pointerdown", (event) => {
+    pressedOutside = outside(event, consentDialog);
+  });
+  consentDialog.addEventListener("pointerup", (event) => {
+    if (pressedOutside && outside(event, consentDialog)) {
+      consentDialog.close("cancel");
+    }
+  });
+}
+
+if (consentDialog) {
+  consentDialog.addEventListener("close", () => {
+    const target = consentTargetRepo;
+    consentTargetRepo = null;
+    if (consentDialog.returnValue === "enable" && target) {
+      void toggleAutoUpdate(target, true);
+    } else {
+      renderPanel();
+    }
+  });
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -45,10 +79,24 @@ function buttonLabel(action) {
 }
 
 function secondaryButtonLabel(action, shown) {
-  if (action === "compare" && (shown === "behind" || shown === "stale")) {
+  if (action === "compare" && (shown === "behind" || shown === "stale" || shown === "attention")) {
     return "Compare again";
   }
   return buttonLabel(action);
+}
+
+function autoSubLabel(repo) {
+  const auto = repo.auto || {};
+  if (auto.running) {
+    return "Running quiet background check…";
+  }
+  if (auto.error) {
+    return "Paused — action needed";
+  }
+  if (auto.autoUpdate) {
+    return "On · updates silently in background";
+  }
+  return "Off · turn on for silent background updates";
 }
 
 function currentRepo() {
@@ -138,7 +186,58 @@ function renderPanel() {
     card.appendChild(canvasRow);
   }
 
-  // Action buttons
+  // Auto-update on default branch switch row
+  if (repo.documentId && repo.shown !== "none") {
+    const auto = repo.auto || {};
+    const branch = auto.defaultBranch || "main";
+    const autoRow = el("div", "auto-row");
+    const label = el("label", "auto-label");
+    label.htmlFor = "auto-update-switch";
+    label.appendChild(el("span", "auto-title", `Auto-update on ${branch}`));
+    label.appendChild(el("span", "auto-sub", autoSubLabel(repo)));
+
+    const toggle = document.createElement("input");
+    toggle.id = "auto-update-switch";
+    toggle.type = "checkbox";
+    toggle.setAttribute("switch", "");
+    if (!supportsNativeSwitch) {
+      toggle.className = "switch-fallback";
+      toggle.setAttribute("role", "switch");
+    }
+    toggle.checked = Boolean(auto.autoUpdate);
+    toggle.disabled = pendingAutoToggle;
+    toggle.addEventListener("change", () => {
+      if (toggle.checked && !auto.consented && consentDialog?.showModal) {
+        toggle.checked = false;
+        consentTargetRepo = repo;
+        if (consentEyebrow) {
+          consentEyebrow.textContent = `ONE-TIME SETUP · ${repo.repoName}`;
+        }
+        consentDialog.returnValue = "";
+        consentDialog.showModal();
+        return;
+      }
+      void toggleAutoUpdate(repo, toggle.checked);
+    });
+
+    autoRow.appendChild(label);
+    autoRow.appendChild(toggle);
+    card.appendChild(autoRow);
+  }
+
+  // Actionable attention banner (only for auth/access/deleted failures)
+  if (repo.shown === "attention" && repo.auto?.error) {
+    const banner = el("div", "attention-banner");
+    banner.appendChild(el("p", "attention-text", repo.auto.error.message || "Auto-update needs attention."));
+    const retryBtn = el("button", "btn btn-attention", pendingAction === "retry-auto" ? "Retrying…" : "Retry auto-update");
+    retryBtn.type = "button";
+    retryBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    retryBtn.addEventListener("click", () => handleRetryAuto(repo));
+    banner.appendChild(retryBtn);
+    card.appendChild(banner);
+  }
+
+  // Action buttons (manual Compare and Update stay available alongside Auto-update)
   const actionsWrap = el("div", "actions");
   if (repo.shown === "comparing") {
     const busyBtn = el("button", "btn btn-disabled", repo.headline);
@@ -157,7 +256,7 @@ function renderPanel() {
             : "btn btn-secondary";
       const btn = el("button", toneClass, pendingAction === action ? "Starting…" : label);
       btn.type = "button";
-      btn.disabled = pendingAction !== null;
+      btn.disabled = pendingAction !== null || pendingAutoToggle;
       btn.addEventListener("click", () => handleAction(repo, action));
       actionsWrap.appendChild(btn);
     });
@@ -179,11 +278,15 @@ function renderPanel() {
   }
 
   const footerText =
-    repo.shown === "comparing"
-      ? "Settles automatically once the open chat finishes."
-      : repo.shown === "none"
-        ? "Reads the code and draws a new canvas in your open chat."
-        : "Runs in your currently open chat.";
+    repo.shown === "comparing" && repo.auto?.running && !repo.activeRun
+      ? "Running quietly in the background without touching your active chat."
+      : repo.shown === "comparing"
+        ? "Settles automatically once the open chat finishes."
+        : repo.shown === "none"
+          ? "Reads the code and draws a new canvas in your open chat. Auto-update turns on automatically."
+          : repo.auto?.autoUpdate
+            ? "Background updates track the default branch silently. Manual actions run in your open chat."
+            : "Runs in your currently open chat.";
   const footer = el("footer", "panel-footer", footerText);
   card.appendChild(footer);
   appEl.appendChild(card);
@@ -226,6 +329,51 @@ async function refreshStatus() {
     renderPanel();
   } finally {
     refreshInFlight = false;
+  }
+}
+
+async function toggleAutoUpdate(repo, enabled) {
+  if (pendingAutoToggle) return;
+  pendingAutoToggle = true;
+  lastError = null;
+  renderPanel();
+  try {
+    const res = await sidecarFetch("/api/auto-update", {
+      repoRoot: repo.repoRoot,
+      enabled: Boolean(enabled),
+      workspaceUris,
+    });
+    if (res?.status) {
+      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? res.status : item));
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not update Auto-update preference.";
+  } finally {
+    pendingAutoToggle = false;
+    renderPanel();
+  }
+}
+
+async function handleRetryAuto(repo) {
+  if (pendingAction) return;
+  pendingAction = "retry-auto";
+  lastError = null;
+  renderPanel();
+  try {
+    const res = await sidecarFetch("/api/retry-auto", {
+      repoRoot: repo.repoRoot,
+      workspaceUris,
+    });
+    if (res?.status) {
+      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? res.status : item));
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not retry Auto-update.";
+  } finally {
+    pendingAction = null;
+    renderPanel();
   }
 }
 

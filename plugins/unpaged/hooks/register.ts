@@ -66,6 +66,8 @@ import {
   BLINK_MS,
   COMPARE_PROMPT,
   CREATE_PROMPT,
+  DEFAULT_AUTO,
+  GITHUB_PR_MERGE_TOOL,
   NONE,
   POINTER_PATH,
   STATES,
@@ -80,11 +82,20 @@ import {
   lightFrom,
   parsePointer,
   shownState,
+  storedAutoFor,
   storedVerdictFor,
   text,
   verdictFromDocument,
 } from './architecture-core'
-import type { Pointer, Verdict } from './architecture-core'
+import type { AutoSnapshot, Pointer, Verdict } from './architecture-core'
+import {
+  PERIODIC_CHECK_MS,
+  SHARED_ARCH_DIR_RELATIVE,
+  isLockStale,
+  normalizeLockRecord,
+  normalizeSharedState,
+  shouldTriggerCheckForCommand,
+} from '../monitors/auto-architecture-core.mjs'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>
@@ -116,6 +127,7 @@ type Loop = {
 
 const MCP_SERVER = 'unpaged'
 const PANE = 'unpaged-listening'
+const AUTO_CONSENT_PANE = 'unpaged-auto-consent'
 const FIRST_POLL_WAIT_MS = 8000
 const FLUSH_DELAY_MS = 50
 /** How long a turn waits for its "On it…" replies before it starts without them. */
@@ -831,11 +843,18 @@ async function restoreAfterReload($: Api) {
 
 const light = atom({ plugin: 'unpaged', key: 'architecture' } as const, null as ArchitectureLight | null)
 
-// Module records: the pointer the working folder holds and the last verdict,
-// and the comparison under way. The atom is the line's view of them.
+// Module records: the pointer the working folder holds, the last verdict,
+// the Auto-update snapshot, and the comparison under way. The atom is the line's view of them.
+const AUTO_WATCH_MS = 3000
+let isWorkerProcess: boolean | null = null
 let pointer: Pointer | null = null
 let verdict: Verdict | null = null
+let currentAuto: AutoSnapshot = { ...DEFAULT_AUTO }
 let blink: { cancel: () => void } | null = null
+let autoScheduler: { cancel: () => void } | null = null
+let autoWatch: { cancel: () => void } | null = null
+let autoWatchGraceTicks = 0
+let backgroundChecking = false
 /**
  * The comparison under way: what the line showed before, whether the turn
  * that runs it has started, and the agents the session already had when it
@@ -1063,6 +1082,16 @@ async function prPreviewContextForResult(
   )
 }
 
+async function inAutoArchWorker($: Api): Promise<boolean> {
+  if (isWorkerProcess !== null) return isWorkerProcess
+  try {
+    isWorkerProcess = (await $.env.get('UNPAGED_AUTO_ARCH_WORKER')) === '1'
+  } catch {
+    isWorkerProcess = false
+  }
+  return isWorkerProcess
+}
+
 async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> {
   const stored = (await $.store.get(storedVerdictFor(documentId))) as Partial<Verdict> | undefined
   if (!stored || stored.documentId !== documentId || !isVerdictState(stored.state)) return null
@@ -1072,9 +1101,386 @@ async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> 
     title: text(stored.title) || null,
     checkedAt: day(stored.checkedAt),
     commit: isCommit(stored.commit) ? stored.commit : null,
+    ...(isCommit(stored.mergeBase) ? { mergeBase: stored.mergeBase } : {}),
     behindSince: day(stored.behindSince),
     reportedAt: text(stored.reportedAt),
   }
+}
+
+async function resolveHomeDir($: Api): Promise<string | null> {
+  try {
+    const osName = await $.env.get('OS')
+    const isWindows = typeof osName === 'string' && osName.trim().toLowerCase() === 'windows_nt'
+    const home = isWindows
+      ? (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+      : (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+    return typeof home === 'string' && home.trim() ? home.trim().replace(/[\\/]+$/, '') : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reads local Auto-update opt-in, shared cross-tool lock (Claude Code +
+ * Antigravity), actionable attention state, and any fresher verdict written by
+ * a background worker or Antigravity — without spawning Node.
+ */
+async function loadAutoSnapshot(
+  $: Api,
+  documentId: string,
+): Promise<{ auto: AutoSnapshot; sharedVerdict: Verdict | null }> {
+  const stored = (await $.store.get(storedAutoFor(documentId))) as Partial<AutoSnapshot> | undefined
+  let auto: AutoSnapshot = {
+    autoUpdate: Boolean(stored?.autoUpdate),
+    autoConsented: Boolean(stored?.autoConsented),
+    defaultBranch: text(stored?.defaultBranch) || 'main',
+    running: backgroundChecking,
+    owner: backgroundChecking ? 'claude' : null,
+    stage: backgroundChecking ? 'preparing' : null,
+    attentionMessage: text(stored?.attentionMessage) || null,
+  }
+  let sharedVerdict: Verdict | null = null
+
+  const home = await resolveHomeDir($)
+  if (!home) return { auto, sharedVerdict }
+
+  const sharedBase = `${home}/${SHARED_ARCH_DIR_RELATIVE}`
+  const statePath = `${sharedBase}/repos/${documentId}.json`
+  const lockPath = `${sharedBase}/locks/${documentId}.json`
+
+  try {
+    if (await $.fs.exists(statePath)) {
+      const parsed = normalizeSharedState(await $.fs.read(statePath), documentId) as {
+        autoUpdate?: boolean
+        consentedAt?: string | null
+        defaultBranch?: string
+        verdict?: {
+          documentId?: string
+          state?: string
+          title?: string | null
+          checkedAt?: string | null
+          commit?: string | null
+          mergeBase?: string | null
+          behindSince?: string | null
+          reportedAt?: string
+        } | null
+        error?: { kind?: string; message?: string } | null
+      } | null
+      if (parsed) {
+        auto = {
+          ...auto,
+          autoUpdate: Boolean(parsed.autoUpdate),
+          autoConsented: Boolean(parsed.consentedAt) || auto.autoConsented,
+          defaultBranch: text(parsed.defaultBranch) || auto.defaultBranch,
+          attentionMessage:
+            parsed.autoUpdate && parsed.error?.kind === 'actionable' ? text(parsed.error.message) || null : null,
+        }
+        if (parsed.verdict && isVerdictState(parsed.verdict.state)) {
+          sharedVerdict = {
+            documentId,
+            state: parsed.verdict.state,
+            title: text(parsed.verdict.title) || null,
+            checkedAt: day(parsed.verdict.checkedAt),
+            commit: isCommit(parsed.verdict.commit) ? parsed.verdict.commit : null,
+            ...(isCommit(parsed.verdict.mergeBase) ? { mergeBase: parsed.verdict.mergeBase } : {}),
+            behindSince: day(parsed.verdict.behindSince),
+            reportedAt: text(parsed.verdict.reportedAt),
+          }
+        }
+      }
+    }
+  } catch {
+    // Shared state file may not exist yet.
+  }
+
+  try {
+    if (await $.fs.exists(lockPath)) {
+      const lock = normalizeLockRecord(await $.fs.read(lockPath), documentId) as {
+        owner?: string
+        stage?: string
+        pid?: number
+        startedAt?: string
+        heartbeatAt?: string
+      } | null
+      if (lock && !isLockStale(lock, { nowMs: await $.clock.now(), isPidAlive: () => true })) {
+        auto = {
+          ...auto,
+          running: true,
+          owner: text(lock.owner) || 'plugin',
+          stage: text(lock.stage) || 'preparing',
+        }
+      }
+    }
+  } catch {
+    // Lock file absent or unreadable.
+  }
+
+  return { auto, sharedVerdict }
+}
+
+function pickNewerVerdict(local: Verdict | null, shared: Verdict | null): Verdict | null {
+  if (!shared) return local
+  if (!local) return shared
+  const localMs = Date.parse(local.reportedAt)
+  const sharedMs = Date.parse(shared.reportedAt)
+  if (Number.isFinite(sharedMs) && (!Number.isFinite(localMs) || sharedMs >= localMs)) return shared
+  return local
+}
+
+function verdictCliArgs(v: Verdict | null): string[] {
+  if (!v) return []
+  const args: string[] = ['--state', v.state]
+  if (v.commit) args.push('--commit', v.commit)
+  if (v.mergeBase) args.push('--merge-base', v.mergeBase)
+  if (v.checkedAt) args.push('--checked-at', v.checkedAt)
+  if (v.behindSince) args.push('--behind-since', v.behindSince)
+  if (v.title) args.push('--title', v.title)
+  return args
+}
+
+async function mirrorVerdictToShared($: Api, reported: Verdict, { clearError = false } = {}) {
+  if (!currentAuto.autoUpdate) return
+  const home = await resolveHomeDir($)
+  const root = await repositoryRoot($)
+  if (!home || !root) return
+  const extra = verdictCliArgs(reported)
+  if (clearError) extra.push('--clear-error')
+  await $.process
+    .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'record-verdict', root, ...extra], {
+      timeoutMs: 10000,
+    })
+    .catch(() => undefined)
+}
+
+async function setAutoUpdate(
+  $: Api,
+  found: Pointer,
+  enabled: boolean,
+  consentedBy: string,
+  { triggerImmediate = false, seedVerdict = null }: { triggerImmediate?: boolean; seedVerdict?: Verdict | null } = {},
+): Promise<boolean> {
+  const home = await resolveHomeDir($)
+  const root = await repositoryRoot($)
+  if (enabled) {
+    const baseVerdict = seedVerdict ?? verdict
+    const ran =
+      home && root
+        ? await $.process
+            .run(
+              [
+                'node',
+                `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                'enable',
+                root,
+                '--by',
+                consentedBy,
+                ...verdictCliArgs(baseVerdict),
+              ],
+              { timeoutMs: 10000 },
+            )
+            .catch(() => null)
+        : null
+    if (!ran || ran.exitCode !== 0) {
+      const detail = text(ran?.stderr).replace(/[\r\n]+/g, ' ').trim()
+      const reason =
+        ran?.exitCode === 127
+          ? 'Could not turn on Auto-update: Node.js 22 or newer is required on PATH.'
+          : !home || !root
+            ? 'Could not turn on Auto-update: repository root or home directory is unavailable.'
+            : detail
+              ? `Could not turn on Auto-update: ${detail}`
+              : 'Could not turn on Auto-update: background sync script failed.'
+      currentAuto = { ...currentAuto, autoUpdate: false, running: false }
+      if (!comparing) {
+        await update($, light, () => lightFrom(found, verdict, currentAuto))
+      }
+      $.ui.toast(reason, { timeoutMs: 10000 })
+      return false
+    }
+  } else if (home && root) {
+    const ran = await $.process
+      .run(['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'disable', root], {
+        timeoutMs: 10000,
+      })
+      .catch(() => null)
+    if (!ran || ran.exitCode !== 0) {
+      $.ui.toast('Turned Auto-update off in this session, but could not update shared state on disk.', { timeoutMs: 8000 })
+    }
+  }
+
+  const nextAuto: AutoSnapshot = {
+    ...currentAuto,
+    autoUpdate: enabled,
+    autoConsented: enabled ? true : currentAuto.autoConsented,
+    attentionMessage: null,
+  }
+  currentAuto = nextAuto
+  await $.store
+    .set(storedAutoFor(found.documentId), {
+      autoUpdate: nextAuto.autoUpdate,
+      autoConsented: nextAuto.autoConsented,
+      defaultBranch: nextAuto.defaultBranch,
+      attentionMessage: nextAuto.attentionMessage,
+    })
+    .catch(() => undefined)
+  if (!comparing) {
+    await update($, light, () => lightFrom(found, verdict, currentAuto))
+  }
+
+  if (enabled) {
+    startAutoScheduler($)
+    if (triggerImmediate) {
+      void triggerQuietBackgroundCheck($, { immediate: true, retryActionable: true, repoRootOverride: root })
+    }
+  }
+  return true
+}
+
+function stopAutoWatch() {
+  autoWatch?.cancel()
+  autoWatch = null
+  autoWatchGraceTicks = 0
+}
+
+function startAutoWatch($: Api, graceTicks = 0) {
+  if (graceTicks > autoWatchGraceTicks) autoWatchGraceTicks = graceTicks
+  if (autoWatch) return
+  autoWatch = $.clock.every(AUTO_WATCH_MS, () => {
+    if (!pointer || comparing) {
+      stopAutoWatch()
+      return
+    }
+    void refreshLocal($)
+      .then(() => {
+        if (currentAuto.running) {
+          autoWatchGraceTicks = 0
+        } else if (autoWatchGraceTicks > 0) {
+          autoWatchGraceTicks -= 1
+        } else {
+          stopAutoWatch()
+        }
+      })
+      .catch(() => undefined)
+  })
+}
+
+/**
+ * Spawns a detached, locked-down background architecture check on the default
+ * branch (`check-detached` exits in <50 ms so the host's 600 s process ceiling
+ * and `session.end` never kill a long-running worker mid-edit). Never injects
+ * a prompt into the active coding chat and stays completely silent on success
+ * or transient retries.
+ */
+async function triggerQuietBackgroundCheck(
+  $: Api,
+  {
+    immediate = false,
+    retryActionable = false,
+    repoRootOverride = null,
+  }: { immediate?: boolean; retryActionable?: boolean; repoRootOverride?: string | null } = {},
+) {
+  if (backgroundChecking || comparing || !pointer || !currentAuto.autoUpdate) return
+  if (!retryActionable && currentAuto.attentionMessage) return
+  const root = repoRootOverride || (await repositoryRoot($))
+  if (!root) return
+  const found = pointer
+  backgroundChecking = true
+  currentAuto = { ...currentAuto, running: true, owner: 'claude', stage: 'preparing' }
+  if (retryActionable) {
+    currentAuto = { ...currentAuto, attentionMessage: null }
+  }
+  await update($, light, () => lightFrom(found, verdict, currentAuto)).catch(() => undefined)
+  startBlinking($)
+  let spawnedOk = false
+  let exitCode: number | null = null
+  let spawnStderr = ''
+  try {
+    const ran =
+      immediate && retryActionable
+        ? await $.process
+            .run(
+              [
+                'node',
+                `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                'check-detached',
+                root,
+                '--owner',
+                'claude',
+                '--runner',
+                'claude',
+                '--immediate',
+                '--retry',
+              ],
+              { timeoutMs: 10_000 },
+            )
+            .catch(() => null)
+        : immediate
+          ? await $.process
+              .run(
+                [
+                  'node',
+                  `${$.plugin.root}/monitors/auto-architecture-sync.mjs`,
+                  'check-detached',
+                  root,
+                  '--owner',
+                  'claude',
+                  '--runner',
+                  'claude',
+                  '--immediate',
+                ],
+                { timeoutMs: 10_000 },
+              )
+              .catch(() => null)
+          : await $.process
+              .run(
+                ['node', `${$.plugin.root}/monitors/auto-architecture-sync.mjs`, 'check-detached', root, '--owner', 'claude', '--runner', 'claude'],
+                { timeoutMs: 10_000 },
+              )
+              .catch(() => null)
+    exitCode = ran?.exitCode ?? null
+    spawnStderr = text(ran?.stderr).replace(/[\r\n]+/g, ' ').trim()
+    spawnedOk = exitCode === 0
+  } finally {
+    backgroundChecking = false
+    if (!comparing) {
+      if (!spawnedOk) {
+        const message =
+          exitCode === 127
+            ? 'Auto-update needs Node.js 22 or newer on PATH.'
+            : spawnStderr || 'Could not launch the background Auto-update check.'
+        currentAuto = { ...currentAuto, running: false, attentionMessage: message }
+        stopBlinking()
+        stopAutoWatch()
+        await update($, light, () => lightFrom(found, verdict, currentAuto)).catch(() => undefined)
+      } else {
+        await refreshLocal($).catch(() => undefined)
+        // Watch for a few ticks even if the detached child is still finishing
+        // git fetch before writing its lock file, so the line starts blinking
+        // as soon as the lock appears and settles as soon as it clears.
+        startAutoWatch($, currentAuto.running ? 0 : 4)
+        if (!currentAuto.running) stopBlinking()
+      }
+    }
+  }
+}
+
+function stopAutoScheduler() {
+  autoScheduler?.cancel()
+  autoScheduler = null
+}
+
+function startAutoScheduler($: Api) {
+  if (autoScheduler) return
+  autoScheduler = $.clock.every(PERIODIC_CHECK_MS, () => {
+    if (!pointer || comparing) return
+    void refreshLocal($)
+      .then(() => {
+        if (pointer && currentAuto.autoUpdate && !currentAuto.running && !currentAuto.attentionMessage) {
+          return triggerQuietBackgroundCheck($)
+        }
+      })
+      .catch(() => undefined)
+  })
 }
 
 /**
@@ -1106,27 +1512,58 @@ async function probe($: Api, found: Pointer): Promise<Verdict | null> {
 }
 
 /**
- * Reads the pointer and the verdict stored on this machine again and draws
- * the line from them, at once; then, where the rules allow it, reads the date
- * note off the canvas and draws again from that. A comparison under way is
- * left as it is.
+ * Pure local refresh from the pointer file, plugin store, and shared
+ * `~/.unpaged/architecture/` JSON files — zero MCP calls and zero Node spawns.
+ * Used by the 3-second active-run watch, the 5-minute scheduler, and post-spawn
+ * status updates.
  */
-async function refresh($: Api) {
+async function refreshLocal($: Api): Promise<Pointer | null> {
   pointer = await readPointer($)
   if (!pointer) {
     verdict = null
+    currentAuto = { ...DEFAULT_AUTO }
     const repository = await isRepository($)
-    if (!comparing) await update($, light, () => (repository ? NONE : null))
-    return
+    if (!comparing) {
+      stopBlinking()
+      stopAutoWatch()
+      await update($, light, () => (repository ? NONE : null))
+    }
+    return null
   }
   const found = pointer
-  verdict = await loadVerdict($, found.documentId)
-  if (!comparing) await update($, light, () => lightFrom(found, verdict))
+  const [storedVerdict, autoLoaded] = await Promise.all([
+    loadVerdict($, found.documentId),
+    loadAutoSnapshot($, found.documentId),
+  ])
+  verdict = pickNewerVerdict(storedVerdict, autoLoaded.sharedVerdict)
+  currentAuto = autoLoaded.auto
+  if (!comparing) {
+    await update($, light, () => lightFrom(found, verdict, currentAuto))
+    if (currentAuto.running) {
+      startBlinking($)
+      startAutoWatch($)
+    } else {
+      stopBlinking()
+      if (autoWatchGraceTicks === 0) stopAutoWatch()
+    }
+  }
+  return found
+}
+
+/**
+ * Reads the pointer and local verdict/Auto-update files at once; when
+ * `allowProbe` is true (session start and `/clear`/`/resume` redraws only) and
+ * permission rules allow `document_get`, also reads the live canvas date note
+ * without touching shared error state or spawning Node.
+ */
+async function refresh($: Api, { allowProbe = false } = {}) {
+  const found = await refreshLocal($)
+  if (!allowProbe || !found) return
   const probed = await probe($, found)
   if (!probed || pointer?.documentId !== found.documentId) return
   verdict = probed
   await $.store.set(storedVerdictFor(found.documentId), probed).catch(() => undefined)
-  if (!comparing) await update($, light, () => lightFrom(found, probed))
+  if (!comparing) await update($, light, () => lightFrom(found, probed, currentAuto))
 }
 
 function stopBlinking() {
@@ -1161,7 +1598,7 @@ async function startComparison($: Api, source: 'compare' | 'update') {
 async function beginComparison($: Api, source: 'compare' | 'update') {
   if (!pointer) pointer = await readPointer($)
   if (!pointer) return false
-  const current = (await read($, light)) ?? lightFrom(pointer, verdict)
+  const current = (await read($, light)) ?? lightFrom(pointer, verdict, currentAuto)
   if (current.state === 'none') return false
   comparing = { previous: current, source, started: false, earlier: new Set() }
   await update($, light, () => ({ ...current, state: 'comparing' as const, source, on: true }))
@@ -1194,12 +1631,26 @@ async function giveUp($: Api, why: string) {
 }
 
 /** A verdict the command reported: kept on this machine, drawn, and said. */
-async function settleVerdict($: Api, found: Pointer, reported: Verdict) {
+async function settleVerdict($: Api, found: Pointer, reported: Verdict, { skipSharedMirror = false } = {}) {
   verdict = reported
   comparing = null
+  if (reported.state !== 'lost' && currentAuto.attentionMessage) {
+    currentAuto = { ...currentAuto, attentionMessage: null }
+    await $.store
+      .set(storedAutoFor(found.documentId), {
+        autoUpdate: currentAuto.autoUpdate,
+        autoConsented: currentAuto.autoConsented,
+        defaultBranch: currentAuto.defaultBranch,
+        attentionMessage: null,
+      })
+      .catch(() => undefined)
+  }
   stopBlinking()
   await $.store.set(storedVerdictFor(reported.documentId), reported).catch(() => undefined)
-  await update($, light, () => lightFrom(found, reported))
+  if (!skipSharedMirror && currentAuto.autoUpdate) {
+    await mirrorVerdictToShared($, reported, { clearError: true })
+  }
+  await update($, light, () => lightFrom(found, reported, currentAuto))
 }
 
 /** The architecture line's link press: the canvas address as a toast (Claude Code opens the link in the title itself). */
@@ -1222,6 +1673,26 @@ function updateArchitecture($: Api) {
   void startComparison($, 'update').catch(() => undefined)
 }
 
+/** The architecture line's auto-update press: turns off directly, or asks one-time safety consent before turning on. */
+function toggleAutoArchitecture($: Api, l: ArchitectureLight) {
+  if (!pointer || !l.documentId) return
+  const found = pointer
+  if (l.autoUpdate) {
+    void setAutoUpdate($, found, false, 'claude-band').catch(() => undefined)
+    return
+  }
+  if (l.autoConsented) {
+    void setAutoUpdate($, found, true, 'claude-band', { triggerImmediate: true }).catch(() => undefined)
+    return
+  }
+  void $.ui.open({ id: AUTO_CONSENT_PANE, title: 'Auto-update Architecture', focus: true, closeOnEscape: true })
+}
+
+/** Retries an actionable Auto-update failure immediately. */
+function retryAutoArchitecture($: Api) {
+  void triggerQuietBackgroundCheck($, { immediate: true, retryActionable: true }).catch(() => undefined)
+}
+
 type ArchitectureButton = { key: string; label: string; hotkey: string; onPress: () => void }
 
 /**
@@ -1239,22 +1710,32 @@ async function architectureLine($: Api) {
   // hotkey, and this line stays for the whole session: a digit would take the
   // leading 3 of any prompt. Every key is a letter, which fires only once the
   // line has the focus (ctrl+x tab, or a click). Each letter keeps one meaning
-  // in every state, so compare is `p`: `c` is create's.
+  // in every state, so compare is `p`: `c` is create's, `a` is auto-update's.
   const create: ArchitectureButton = { key: 'arch-create', label: 'create', hotkey: 'c', onPress: () => createArchitecture($) }
+  const autoBtn: ArchitectureButton = {
+    key: 'arch-auto',
+    label: l.autoUpdate ? 'auto off' : 'auto on',
+    hotkey: 'a',
+    onPress: () => toggleAutoArchitecture($, l),
+  }
+  const retryBtn: ArchitectureButton = { key: 'arch-retry', label: 'retry', hotkey: 'r', onPress: () => retryAutoArchitecture($) }
   const link: ArchitectureButton = { key: 'arch-link', label: 'link', hotkey: 'l', onPress: () => showArchitectureLink($, l.boardUrl) }
   const compareNow: ArchitectureButton = { key: 'arch-compare', label: 'compare', hotkey: 'p', onPress: () => compareArchitecture($) }
   const updateNow: ArchitectureButton = { key: 'arch-update', label: 'update', hotkey: 'u', onPress: () => updateArchitecture($) }
-  // Nothing compares on its own: compare is on the line in every state but none, lost and a comparison under way.
   const buttons =
     shown === 'none'
       ? [create]
       : shown === 'lost'
         ? [create, link]
         : shown === 'comparing'
-          ? [link]
-          : shown === 'current'
-            ? [compareNow, link]
-            : [updateNow, compareNow, link]
+          ? l.source === 'auto'
+            ? [autoBtn, link]
+            : [link]
+          : shown === 'attention'
+            ? [retryBtn, autoBtn, updateNow, compareNow, link]
+            : shown === 'current'
+              ? [autoBtn, compareNow, link]
+              : [autoBtn, updateNow, compareNow, link]
   return {
     dot: shown === 'comparing' && !l.on ? '○' : '●',
     color: lightColor(shown),
@@ -1284,6 +1765,7 @@ async function registerArchitectureTool($: Api) {
           commit: { type: 'string' },
           behindSince: { type: 'string', description: 'YYYY-MM-DD' },
           title: { type: 'string' },
+          autoEnable: { type: 'boolean', description: 'Turn Auto-update on automatically when creating a new canvas' },
         },
         required: ['documentId', 'state'],
       },
@@ -1295,7 +1777,13 @@ async function registerArchitectureTool($: Api) {
 
 /** Once the session has started: the line from the pointer file and the last verdict, and the canvas's date note after it, where it may be read. */
 async function startArchitecture($: Api) {
-  await refresh($).catch(() => undefined)
+  await refresh($, { allowProbe: true }).catch(() => undefined)
+  if (pointer && currentAuto.autoUpdate) {
+    startAutoScheduler($)
+    if (!currentAuto.running && !currentAuto.attentionMessage) {
+      void triggerQuietBackgroundCheck($)
+    }
+  }
 }
 
 /**
@@ -1306,7 +1794,7 @@ async function startArchitecture($: Api) {
  */
 async function redrawArchitecture($: Api, source: string) {
   const under = comparing
-  if (!under) return refresh($).catch(() => undefined)
+  if (!under) return refresh($, { allowProbe: true }).catch(() => undefined)
   if (source === 'clear' && !under.started) return giveUp($, 'the conversation was cleared before its turn started').catch(() => undefined)
   await update($, light, () => ({ ...under.previous, state: 'comparing' as const, source: under.source, on: true })).catch(() => undefined)
   startBlinking($)
@@ -1343,12 +1831,22 @@ async function helperRunning($: Api) {
 
 function stopArchitecture() {
   stopBlinking()
+  stopAutoScheduler()
+  stopAutoWatch()
 }
 
 export const register: Register = on => {
-  // The architecture line's own hook: its report tool. No other tool's call starts a comparison.
+  // The architecture line's own hook: its report tool.
   on('tool.call', { tool: 'mcp__unpaged__architecture_report' }, async ($, e) => {
-    const input = e as unknown as { documentId?: unknown; state?: unknown; checkedAt?: unknown; commit?: unknown; behindSince?: unknown; title?: unknown }
+    const input = e as unknown as {
+      documentId?: unknown
+      state?: unknown
+      checkedAt?: unknown
+      commit?: unknown
+      behindSince?: unknown
+      title?: unknown
+      autoEnable?: unknown
+    }
     const documentId = text(input.documentId)
     if (!isDocumentId(documentId)) return { result: 'architecture_report: documentId must be the canvas id the pointer file names.' }
     if (!isVerdictState(input.state)) return { result: 'architecture_report: state must be current, behind or lost.' }
@@ -1367,12 +1865,20 @@ export const register: Register = on => {
       behindSince: input.state === 'behind' ? (day(input.behindSince) ?? checkedAt) : null,
       reportedAt: new Date(await $.clock.now()).toISOString(),
     }
-    await settleVerdict($, pointer, reported)
-    const l = lightFrom(pointer, reported)
+    const willAutoEnable = input.autoEnable === true && input.state === 'current'
+    await settleVerdict($, pointer, reported, { skipSharedMirror: willAutoEnable })
+    // Only explicit Create (`autoEnable: true`) turns Auto-update on automatically;
+    // reporting a newly-discovered teammate pointer must stay opted out until confirmed.
+    if (willAutoEnable) {
+      await setAutoUpdate($, pointer, true, 'create', { triggerImmediate: false, seedVerdict: reported })
+    }
+    const l = lightFrom(pointer, reported, currentAuto)
     return { result: `Reported. The line above the prompt now shows the architecture document as: ${describeLight(l, await $.clock.now())}.` }
   })
 
   on('session.start', async ($, e, next) => {
+    isWorkerProcess = null
+    if (await inAutoArchWorker($)) return next(e)
     await registerArchitectureTool($)
     try {
       await $.tool.register({
@@ -1419,6 +1925,7 @@ export const register: Register = on => {
 
   // /clear and /resume reset the atoms but not this module: rebuild the view.
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (e.source === 'clear' || e.source === 'resume') currentSessionPlan = null
     await sync($)
     await redrawArchitecture($, String(e.source))
@@ -1508,6 +2015,7 @@ export const register: Register = on => {
   // to FIRST_POLL_WAIT_MS for the first poll. Where the rules do not, the
   // answer carries one line for the agent, once per canvas: offer listening.
   on('tool.call', { tool: unpagedTool([...CREATES, ...EDITS]) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     const input = e as unknown as Record<string, unknown>
@@ -1538,6 +2046,7 @@ export const register: Register = on => {
   // answering its polls until the session ends. The stop runs beside the
   // delete's answer, since its revoke can wait on a permission decision.
   on('tool.call', { tool: unpagedTool(['document_delete']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const documentId = text((e as unknown as Record<string, unknown>).documentId)
     if (ran.deny === undefined && ran.isError !== true) {
@@ -1555,17 +2064,32 @@ export const register: Register = on => {
 
   // When a pull request is opened on a branch that has a visual plan recorded
   // in the plugin's store, add one context line so the agent attaches its Can
-  // view join link and preview in the same turn. Submits no prompt and starts
-  // no comparison turn.
+  // view join link and preview in the same turn. When Auto-update is enabled
+  // for this repository and a git/PR command finishes cleanly, trigger a quiet
+  // locked-down background check (never injects a turn into the active chat).
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const command = text((e as unknown as { command?: unknown }).command)
+    if (ran.deny === undefined && ran.isError !== true && pointer && currentAuto.autoUpdate && shouldTriggerCheckForCommand(command)) {
+      void triggerQuietBackgroundCheck($)
+    }
     if (!PR_CREATE_COMMAND.test(command)) return ran
     const line = await prPreviewContextForResult($, 'Bash', command, { owner: '', repo: '', head: '' }, ran).catch(() => null)
     return line ? { ...ran, context: [...(ran.context ?? []), line] } : ran
   })
 
+  on('tool.call', { tool: GITHUB_PR_MERGE_TOOL }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
+    const ran = await next(e)
+    if (ran.deny === undefined && ran.isError !== true && pointer && currentAuto.autoUpdate) {
+      void triggerQuietBackgroundCheck($)
+    }
+    return ran
+  })
+
   on('tool.call', { tool: GITHUB_PR_CREATE_TOOL }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const ran = await next(e)
     const input = e as unknown as Record<string, unknown>
     const toolArgs = { owner: text(input.owner), repo: text(input.repo), head: text(input.head) }
@@ -1581,6 +2105,7 @@ export const register: Register = on => {
   // mod's own mint is a tool call these hooks see too, raised under this
   // plugin's name; it goes on to the server.
   on('tool.call', { tool: unpagedTool(['agent_listener_key_create']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (next.origin.plugin === $.plugin.name) return next(e)
     const input = e as unknown as Record<string, unknown>
     const documentId = text(input.documentId)
@@ -1604,6 +2129,7 @@ export const register: Register = on => {
   // The mod's own revokes are tool calls these hooks see too, raised under
   // this plugin's name; the stop or arm that made them forgets the key itself.
   on('tool.call', { tool: unpagedTool(['agent_listener_key_revoke']) }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (next.origin.plugin === $.plugin.name) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
@@ -1615,6 +2141,7 @@ export const register: Register = on => {
   // The reply turn is over: the comments it answered are no longer new, on the
   // canvases it covered. A comparison turn over without a report is put back.
   on('turn.complete', async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     const covered = await read($, replying)
     if (covered.length > 0) {
       for (const documentId of covered) record(documentId, { unread: 0 })
@@ -1628,6 +2155,7 @@ export const register: Register = on => {
   // The band above the prompt: one line while this session listens, and one
   // for the repository's architecture document while there is something to say.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (await inAutoArchWorker($)) return next(e)
     if (e.props.hasSurvey) return next(e)
     const list = await read($, armed)
     const line = await architectureLine($)
@@ -1720,7 +2248,60 @@ export const register: Register = on => {
     })
   })
 
+  // One-time per-repository safety consent pane for turning on Auto-update.
+  on('ui.render', { component: 'Pane', requestId: AUTO_CONSENT_PANE }, async ($, e) => {
+    const l = await read($, light)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const repoTitle = l?.title || pointer?.title || 'this repository'
+    const branch = l?.defaultBranch || currentAuto.defaultBranch || 'main'
+    return Box({
+      flexDirection: 'column',
+      rowGap: 1,
+      children: [
+        Text({ bold: true, children: [`Turn on Auto-update on ${branch} for ${repoTitle}?`] }),
+        Text({
+          dimColor: true,
+          children: ['Keeps this repository’s Unpaged architecture canvas current in a quiet background run whenever new commits land on the default branch.'],
+        }),
+        Text({ bold: true, children: ['Strict background safety boundary:'] }),
+        Text({ children: ['1. Reads only files from a clean snapshot of the default branch.'] }),
+        Text({ children: ['2. Edits only this repository’s Unpaged architecture canvas and comments.'] }),
+        Text({ children: ['3. Never runs terminal commands and never edits local repository files.'] }),
+        Text({ children: ['4. Never interrupts your active coding chat and skips trivial commits at zero usage.'] }),
+        Box({
+          flexDirection: 'row',
+          columnGap: 2,
+          children: [
+            Button({
+              key: 'confirm-auto',
+              label: 'Turn on Auto-update',
+              onPress: () => {
+                const found = pointer
+                if (found) {
+                  void setAutoUpdate($, found, true, 'claude-consent', { triggerImmediate: true })
+                    .finally(() => $.ui.close({ id: AUTO_CONSENT_PANE }))
+                    .catch(() => undefined)
+                } else {
+                  void $.ui.close({ id: AUTO_CONSENT_PANE })
+                }
+              },
+            }),
+            Button({
+              key: 'cancel-auto',
+              label: 'Cancel',
+              onPress: () => void $.ui.close({ id: AUTO_CONSENT_PANE }),
+            }),
+          ],
+        }),
+      ],
+    })
+  })
+
   on('session.end', async ($, e, next) => {
+    if (await inAutoArchWorker($)) {
+      isWorkerProcess = null
+      return next(e)
+    }
     if (ENDING_REASONS.has(e.reason)) {
       currentSessionPlan = null
       for (const loop of loops.values()) loop.controller.abort()

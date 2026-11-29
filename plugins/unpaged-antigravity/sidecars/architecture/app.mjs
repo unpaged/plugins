@@ -9,7 +9,7 @@ import { execFile } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RUN_ACTIONS } from "../../monitors/architecture-core.mjs";
@@ -20,6 +20,24 @@ import {
   readRepositoryStatus,
   recordRunStart,
 } from "../../monitors/architecture.mjs";
+import { PERIODIC_CHECK_MS } from "../../monitors/auto-architecture-core.mjs";
+import {
+  hardenWindowsCurrentDirectoryLookup,
+  isPartialSparseClone,
+  resolveWindowsExecutable,
+  withSafeWindowsSpawnEnv,
+} from "../../monitors/auto-architecture-git.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
+import {
+  setAutoUpdatePreference,
+  updateSharedState,
+} from "../../monitors/auto-architecture-store.mjs";
+import {
+  readRepoPointer,
+  runAutoArchitectureSync,
+} from "../../monitors/auto-architecture-sync.mjs";
+import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = "127.0.0.1";
@@ -76,19 +94,24 @@ export function loadPreloadScript({ appDataDir = process.env.ANTIGRAVITY_APP_DAT
 
 function defaultExecAgentApi(args, { projectId } = {}) {
   return new Promise((resolvePromise) => {
-    const env = { ...process.env };
+    const env = withSafeWindowsSpawnEnv(process.env);
     if (typeof projectId === "string" && projectId.trim()) {
       env.ANTIGRAVITY_PROJECT_ID = projectId.trim();
     }
     const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
-    const file = exe || "agentapi";
+    const rawFile = exe || "agentapi";
+    const resolved = resolveWindowsExecutable(rawFile, env);
+    if (process.platform === "win32" && !resolved.found && resolved.isBareName) {
+      resolvePromise({ error: `spawn ${rawFile} ENOENT` });
+      return;
+    }
     const isDirectAgentApi = !exe || basename(exe).toLowerCase().startsWith("agentapi");
     const execArgs = isDirectAgentApi ? args : ["agentapi", ...args];
 
     execFile(
-      file,
+      resolved.file,
       execArgs,
-      { encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER },
+      { cwd: tmpdir(), encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
           resolvePromise({ error: error.message, stderr: stderr ? String(stderr) : undefined });
@@ -283,10 +306,52 @@ export function createArchitectureSidecarServer({
   now = () => Date.now(),
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   assetDir = __dirname,
+  enableScheduler = true,
+  schedulerIntervalMs = PERIODIC_CHECK_MS,
+  triggerAutoSync = null,
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
   const panelJs = readFileSync(join(assetDir, "panel.js"), "utf8");
+
+  const activeBackgroundRuns = new Set();
+  const knownWorkspaceRoots = new Set();
+
+  function launchBackgroundSync(repoRoot, { immediate = false, retryActionable = false } = {}) {
+    const key = canonicalPath(repoRoot);
+    if (activeBackgroundRuns.has(key)) return;
+    activeBackgroundRuns.add(key);
+    const runner =
+      typeof triggerAutoSync === "function"
+        ? () => triggerAutoSync(repoRoot, { immediate, retryActionable, homeDir })
+        : () =>
+            runAutoArchitectureSync(repoRoot, {
+              homeDir,
+              owner: "antigravity",
+              immediate,
+              retryActionable,
+              now,
+              runWorker: createTwoStageWorker({ runtime: "antigravity-desktop", homeDir }),
+            });
+    Promise.resolve()
+      .then(runner)
+      .catch(() => {})
+      .finally(() => {
+        activeBackgroundRuns.delete(key);
+      });
+  }
+
+  let schedulerTimer = null;
+  if (enableScheduler && schedulerIntervalMs > 0) {
+    schedulerTimer = setInterval(() => {
+      for (const root of [...knownWorkspaceRoots]) {
+        launchBackgroundSync(root, { immediate: false });
+      }
+    }, schedulerIntervalMs);
+    if (typeof schedulerTimer.unref === "function") {
+      schedulerTimer.unref();
+    }
+  }
 
   const staticPages = new Map([
     ["/", { body: panelHtml, contentType: "text/html; charset=utf-8" }],
@@ -403,10 +468,71 @@ export function createArchitectureSidecarServer({
         }
         case "/api/status": {
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          for (const root of roots) knownWorkspaceRoots.add(root);
           const repos = await Promise.all(
             roots.map((repoRoot) => readRepositoryStatus(repoRoot, { homeDir, now }))
           );
           sendJson(res, 200, { repos, now: now() });
+          return;
+        }
+        case "/api/auto-update": {
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
+          if (!authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const pointer = await readRepoPointer(authorizedRoot);
+          if (!pointer) {
+            sendJson(res, 400, { error: "Create an architecture canvas before enabling Auto-update." });
+            return;
+          }
+          const enabled = Boolean(body.enabled);
+          if (enabled && (await isPartialSparseClone(authorizedRoot).catch(() => false))) {
+            sendJson(res, 400, {
+              error:
+                "Auto-update needs a full clone (blobless sparse clones such as scalar clone or git clone --filter=blob:none --sparse are not supported).",
+            });
+            return;
+          }
+          await setAutoUpdatePreference(
+            pointer.documentId,
+            {
+              enabled,
+              consentedBy: "antigravity-panel",
+              title: pointer.title || basename(authorizedRoot),
+              clearError: enabled,
+            },
+            { homeDir, now }
+          );
+          knownWorkspaceRoots.add(authorizedRoot);
+          if (enabled) {
+            launchBackgroundSync(authorizedRoot, { immediate: true, retryActionable: true });
+          }
+          const status = await readRepositoryStatus(authorizedRoot, { homeDir, now });
+          sendJson(res, 200, { ok: true, status });
+          return;
+        }
+        case "/api/retry-auto": {
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
+          if (!authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const pointer = await readRepoPointer(authorizedRoot);
+          if (!pointer) {
+            sendJson(res, 400, { error: "Missing architecture pointer file." });
+            return;
+          }
+          await updateSharedState(
+            pointer.documentId,
+            (cur) => ({ ...cur, error: null }),
+            { homeDir, now }
+          );
+          launchBackgroundSync(authorizedRoot, { immediate: true, retryActionable: true });
+          const status = await readRepositoryStatus(authorizedRoot, { homeDir, now });
+          sendJson(res, 200, { ok: true, status });
           return;
         }
         case "/api/start-run": {
@@ -462,6 +588,10 @@ export function createArchitectureSidecarServer({
       });
     },
     close() {
+      if (schedulerTimer) {
+        clearInterval(schedulerTimer);
+        schedulerTimer = null;
+      }
       return new Promise((resolvePromise) => {
         server.close(() => resolvePromise());
       });

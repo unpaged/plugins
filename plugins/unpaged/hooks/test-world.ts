@@ -48,6 +48,10 @@ export function world(
     revokeRule?: 'allow' | 'ask' | 'deny'
     /** No `hostname` program, as on some Linux images: `uname -n` answers instead. */
     noHostname?: boolean
+    /** Simulate Node.js missing from PATH (auto-architecture-sync exits 127). */
+    noNode?: boolean
+    /** Simulate auto-architecture-sync `enable` failing with exit 1 and this stderr message. */
+    enableError?: string
     /** The rules on document_get: allowed lets the plugin read the architecture canvas's date note at session start; `ask` (the default) leaves it unread. */
     docRule?: 'allow' | 'ask' | 'deny'
     /** What document_get answers: the whiteboard, or an error saying it is not found. */
@@ -61,10 +65,12 @@ export function world(
     dropPrompt?: string
     /** The session's agents, as `$.agent.list()` answers: none unless the test says otherwise. */
     agents?: Array<{ id: string; status: string; type?: string; description?: string; teammateId?: string }>
+    /** Optional environment variables (e.g. HOME) exposed to `$.env`. */
+    env?: Record<string, string>
   } = {},
 ) {
   const clock = mock.clock(on, { now: settings.now ?? 1_000_000 })
-  mock.env(on, {})
+  mock.env(on, settings.env ?? {})
   const files = new Map<string, string>()
   // The plugin's own store, as the engine keeps it between sessions.
   const store = new Map<string, unknown>()
@@ -95,6 +101,10 @@ export function world(
     architecture: null as Record<string, unknown> | null,
     /** The paths the plugin asked the file system about, as the engine passed them. */
     fs: [] as string[],
+    /** Panes opened or closed through $.ui.open / $.ui.close. */
+    panes: [] as Array<{ action: 'open' | 'close'; id: string }>,
+    /** Tools registered by the plugin via $.tool.register. */
+    registeredTools: [] as string[],
   }
   // The band's view of the armed set and of the architecture line, as the plugin writes them.
   on('state.set', (_$, e, next) => {
@@ -108,7 +118,11 @@ export function world(
   on('turn.complete', () => ({ text: '', reason: 'answer' }) as never)
   // The session's start beneath the plugin: what it registers there is taken, and the session goes on.
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('tool.register', (_$, e) => ({ value: { tool: `mcp__unpaged__${(e as { name?: string }).name ?? ''}` } }))
+  on('tool.register', (_$, e) => {
+    const name = (e as { name?: string }).name ?? ''
+    calls.registeredTools.push(name)
+    return { value: { tool: `mcp__unpaged__${name}` } }
+  })
   on('command.register', (_$, e) => ({ value: { command: (e as { name?: string }).name ?? '' } }))
   on('ui.log', () => ({ value: undefined }))
   // The engine's own drawing beneath the plugin: an empty box where the band would be.
@@ -136,9 +150,16 @@ export function world(
   on('process.run', (_$, e) => {
     const argv = [...e.argv]
     calls.process.push({ argv, stdin: e.init?.stdin })
-    const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    const ok = (stdout: string, exitCode = 0, stderr = '') => ({
+      value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+    })
     if (argv[0] === 'hostname') return settings.noHostname ? ok('', 127) : ok('testbox.local\n')
     if (argv[0] === 'uname' && argv[1] === '-n') return ok('linuxbox\n')
+    if (argv[0] === 'node' && argv[1]?.endsWith('auto-architecture-sync.mjs')) {
+      if (settings.noNode) return ok('', 127)
+      if (settings.enableError && argv.includes('enable')) return ok('', 1, settings.enableError)
+      return ok('{"ok":true}\n', 0)
+    }
     return ok('', 127)
   })
   on('mcp.connect', () => ({ value: { isConnected: true, server: 'unpaged' } }))
@@ -211,6 +232,14 @@ export function world(
   }
   on('ui.toast', (_$, e) => {
     calls.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.open', (_$, e) => {
+    calls.panes.push({ action: 'open', id: String((e as { id?: unknown }).id ?? '') })
+    return { value: undefined }
+  })
+  on('ui.close', (_$, e) => {
+    calls.panes.push({ action: 'close', id: String((e as { id?: unknown }).id ?? '') })
     return { value: undefined }
   })
   return { clock, calls, files, store, startTurn, releaseMint: () => releaseMint() }

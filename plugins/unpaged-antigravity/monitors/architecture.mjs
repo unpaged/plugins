@@ -36,6 +36,22 @@ import {
   shownState,
   verdictFromDocument,
 } from "./architecture-core.mjs";
+import {
+  extractDocumentVerdict,
+  validCommit,
+} from "./auto-architecture-core.mjs";
+import {
+  hardenWindowsCurrentDirectoryLookup,
+  isPartialSparseClone,
+  resolveMergeBaseWithDefault,
+} from "./auto-architecture-git.mjs";
+import {
+  readCanvasLock,
+  readSharedState,
+  updateSharedState,
+} from "./auto-architecture-store.mjs";
+
+hardenWindowsCurrentDirectoryLookup();
 
 const MAX_POINTER_BYTES = 256 * 1024;
 const MAX_VERDICT_BYTES = 64 * 1024;
@@ -124,6 +140,7 @@ export async function readRepositoryStatus(
       pointerInvalid: false,
       verdict: null,
       activeRun: null,
+      auto: null,
       shown: "none",
       color: "gray",
       headline: "Not a git repository",
@@ -153,6 +170,7 @@ export async function readRepositoryStatus(
   }
 
   let verdict = null;
+  let auto = null;
   if (pointer) {
     try {
       const rawVerdict = await fs.readFile(join(verdictDir, `${pointer.documentId}.json`), "utf8");
@@ -162,6 +180,36 @@ export async function readRepositoryStatus(
     } catch {
       verdict = null;
     }
+
+    const [sharedState, lockState] = await Promise.all([
+      readSharedState(pointer.documentId, { homeDir }).catch(() => null),
+      readCanvasLock(pointer.documentId, { homeDir, now }).catch(() => ({ locked: false, lock: null })),
+    ]);
+
+    if (sharedState?.verdict) {
+      const sharedVerdict = normalizeVerdict(sharedState.verdict, pointer.documentId);
+      if (sharedVerdict) {
+        const legacyMs = verdict?.reportedAt ? Date.parse(verdict.reportedAt) : -1;
+        const sharedMs = sharedVerdict.reportedAt ? Date.parse(sharedVerdict.reportedAt) : -1;
+        if (!verdict || sharedMs >= legacyMs) {
+          verdict = sharedVerdict;
+        }
+      }
+    }
+
+    auto = {
+      autoUpdate: Boolean(sharedState?.autoUpdate),
+      consented: Boolean(sharedState?.consentedAt),
+      consentedAt: sharedState?.consentedAt ?? null,
+      defaultBranch: sharedState?.defaultBranch || "main",
+      running: Boolean(lockState?.locked),
+      owner: lockState?.locked ? (lockState.lock?.owner ?? null) : null,
+      stage: lockState?.locked ? (lockState.lock?.stage ?? null) : null,
+      lastCheckedAt: sharedState?.lastCheckedAt ?? null,
+      lastOutcome: sharedState?.lastOutcome ?? null,
+      lastSummary: sharedState?.lastSummary ?? null,
+      error: sharedState?.error?.kind === "actionable" ? sharedState.error : null,
+    };
   }
 
   let activeRun = null;
@@ -176,7 +224,7 @@ export async function readRepositoryStatus(
     activeRun = null;
   }
 
-  const shown = shownState(pointer, verdict, activeRun, nowMs);
+  const shown = shownState(pointer, verdict, activeRun, nowMs, auto);
   const title = verdict?.title || pointer?.title || repoName;
   const statusObj = {
     isGitRepo: true,
@@ -189,6 +237,7 @@ export async function readRepositoryStatus(
     pointerInvalid,
     verdict,
     activeRun,
+    auto,
     shown,
     color: lightColor(shown),
     needsAttention: needsAttention(shown),
@@ -206,6 +255,10 @@ export async function saveVerdictForRepo(
     fs = { access, mkdir, readFile, rename, rm, writeFile },
     now = () => Date.now(),
     pid = process.pid,
+    enableAuto = false,
+    consentedBy = "create",
+    clearError = true,
+    mergeBase = null,
   } = {}
 ) {
   const repoRoot = await findRepositoryRoot(targetPath, fs);
@@ -240,7 +293,60 @@ export async function saveVerdictForRepo(
     pid,
   });
   await fs.rm(join(runDir, `${runKeyForRepo(repoRoot)}.json`), { force: true }).catch(() => {});
-  return { ok: true, verdict: saved, repoRoot };
+
+  const baseInfo = saved.commit
+    ? await resolveMergeBaseWithDefault(repoRoot, saved.commit).catch(() => null)
+    : null;
+  let parsedRawVerdict = rawVerdict;
+  if (typeof rawVerdict === "string") {
+    try {
+      parsedRawVerdict = JSON.parse(rawVerdict);
+    } catch {
+      parsedRawVerdict = null;
+    }
+  }
+  const rawMergeBase =
+    parsedRawVerdict && typeof parsedRawVerdict === "object" && !Array.isArray(parsedRawVerdict)
+      ? parsedRawVerdict.mergeBase
+      : null;
+  const resolvedMergeBase = validCommit(mergeBase) || validCommit(rawMergeBase) || baseInfo?.mergeBase || null;
+
+  const canEnableAuto = enableAuto && !(await isPartialSparseClone(repoRoot).catch(() => false));
+
+  // Mirror manual verdicts (and Create's automatic Auto-update opt-in) into
+  // ~/.unpaged/architecture/repos/<documentId>.json so Claude Code and
+  // Antigravity share the exact same state.
+  await updateSharedState(
+    pointer.documentId,
+    (current) => {
+      const nowIso = new Date(now()).toISOString();
+      const next = {
+        ...current,
+        title: saved.title || current.title,
+        defaultBranch: baseInfo?.defaultBranch || current.defaultBranch,
+        verdict: {
+          ...saved,
+          mergeBase: resolvedMergeBase,
+        },
+        lastCheckedAt: nowIso,
+        error: clearError && saved.state !== "lost" ? null : current.error,
+      };
+      if (saved.state === "current" && baseInfo?.isOnDefaultBranch && baseInfo.fullCommit) {
+        next.lastCheckedDefaultCommit = baseInfo.fullCommit;
+        next.lastSeenDefaultCommit = baseInfo.fullCommit;
+      }
+      if (canEnableAuto) {
+        next.autoUpdate = true;
+        next.consentedAt = current.consentedAt || nowIso;
+        next.consentedBy = current.consentedBy || consentedBy;
+        next.error = null;
+      }
+      return next;
+    },
+    { homeDir, now, pid, defaults: { title: saved.title, defaultBranch: baseInfo?.defaultBranch || null } }
+  ).catch(() => {});
+
+  return { ok: true, verdict: saved, repoRoot, autoEnabled: Boolean(canEnableAuto) };
 }
 
 export async function saveVerdictFromDocumentForRepo(
@@ -291,7 +397,15 @@ export async function saveVerdictFromDocumentForRepo(
     await clearRunState(repoRoot, { homeDir, fs });
     return { ok: true, found: false, documentId: pointer.documentId, repoRoot };
   }
-  const saved = await saveVerdictForRepo(repoRoot, extracted, { homeDir, fs, now, pid });
+  const richExtracted = extractDocumentVerdict(pointer.documentId, parsed);
+  const saved = await saveVerdictForRepo(repoRoot, extracted, {
+    homeDir,
+    fs,
+    now,
+    pid,
+    clearError: false,
+    mergeBase: richExtracted?.mergeBase ?? null,
+  });
   if (!saved.ok) {
     return saved;
   }
@@ -363,14 +477,24 @@ async function runCli() {
       return 0;
     }
     case "report": {
-      const target = resolve(first || process.cwd());
+      const rest = process.argv.slice(3);
+      const enableAuto = rest.includes("--enable-auto");
+      const targetArg = rest.find((a) => !a.startsWith("-"));
+      const target = resolve(targetArg || process.cwd());
       const raw = await readStdin();
-      const result = await saveVerdictForRepo(target, raw);
+      const result = await saveVerdictForRepo(target, raw, { enableAuto });
       if (!result.ok) {
         process.stderr.write(`architecture.mjs report: ${result.error}\n`);
         return 1;
       }
-      say(`reported ${result.verdict.state} ${result.verdict.documentId}`);
+      if (enableAuto) {
+        const autoSuffix = result.autoEnabled
+          ? " · auto on"
+          : " · auto off (Auto-update needs a full clone; blobless sparse clones are not supported)";
+        say(`reported ${result.verdict.state} ${result.verdict.documentId}${autoSuffix}`);
+      } else {
+        say(`reported ${result.verdict.state} ${result.verdict.documentId}`);
+      }
       return 0;
     }
     case "report-document": {
