@@ -35,5 +35,19 @@
         ]
       }
     ]
+  },
+  "unpaged-panel-state-sync": {
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|run_command|.*element_update.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./monitors/post-tool-state.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
