@@ -1,9 +1,11 @@
-// HTTP server for the Unpaged Architecture auxiliary side-pane panel.
+// HTTP server for the unified Unpaged auxiliary side-pane panel.
 // Binds strictly to 127.0.0.1, requires X-Sidecar-Token (or ?token=) on all
-// POST requests (fails closed when no token is configured), serves panel assets plus Antigravity's
-// /preload.js bridge, implements /_sidecar/* via execFile (never shell: true),
-// and delegates repo status/run bookkeeping to monitors/architecture.mjs.
-// Never writes external network requests and never handles Unpaged OAuth tokens.
+// POST requests (fails closed when no token is configured), serves panel assets
+// plus Antigravity's /preload.js bridge, implements /_sidecar/* via execFile
+// (never shell: true), delegates architecture status/runs to monitors/architecture.mjs,
+// reads persistent visual-plan state from monitors/plan-state.mjs, and hosts
+// continuous receive-only @agent canvas polling via monitors/panel-listener.mjs.
+// Holds zero Unpaged OAuth tokens.
 
 import { execFile } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
@@ -45,6 +47,21 @@ import {
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
 import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
+import { isDocumentId } from "../../monitors/listen-core.mjs";
+import {
+  createPanelListenerManager,
+  listenRevokePrompt,
+  removeSidecarRuntime,
+  writeSidecarRuntime,
+} from "../../monitors/panel-listener.mjs";
+import {
+  isConversationId,
+  planActionPrompt,
+} from "../../monitors/plan-state-core.mjs";
+import {
+  readRepoPlanStatus,
+  resolveGitRepoContext,
+} from "../../monitors/plan-state.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = "127.0.0.1";
@@ -121,7 +138,11 @@ function defaultExecAgentApi(args, { projectId } = {}) {
       { cwd: tmpdir(), encoding: "utf8", env, timeout: AGENTAPI_TIMEOUT_MS, maxBuffer: AGENTAPI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
-          resolvePromise({ error: error.message, stderr: stderr ? String(stderr) : undefined });
+          resolvePromise({
+            error: error.message,
+            code: typeof error.code === "string" || typeof error.code === "number" ? error.code : undefined,
+            stderr: stderr ? String(stderr) : undefined,
+          });
           return;
         }
         const trimmed = stdout ? String(stdout).trim() : "";
@@ -458,6 +479,11 @@ export function createArchitectureSidecarServer({
   schedulerIntervalMs = PERIODIC_CHECK_MS,
   triggerAutoSync = null,
   checkRunLiveness = undefined,
+  panelListeners = null,
+  enableListenerWatcher = true,
+  listenerWatchIntervalMs = 1000,
+  writeRuntimeFile = true,
+  listenerOptions = {},
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
@@ -482,6 +508,16 @@ export function createArchitectureSidecarServer({
     next.then(cleanup, cleanup);
     return next;
   }
+
+  const listeners =
+    panelListeners ||
+    createPanelListenerManager({
+      homeDir,
+      agentApi,
+      now,
+      ...listenerOptions,
+    });
+  let listenerWatchTimer = null;
 
   function launchBackgroundSync(repoRoot, { immediate = false, retryActionable = false } = {}) {
     const key = canonicalPath(repoRoot);
@@ -633,20 +669,168 @@ export function createArchitectureSidecarServer({
           return;
         }
         case "/api/status": {
+          await listeners.syncRequestedBindings().catch(() => {});
           const conversationId = validConversationId(body.conversationId);
+          const currentConversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
           const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
           for (const root of roots) knownWorkspaceRoots.add(root);
           const repos = await Promise.all(
-            roots.map((repoRoot) =>
-              readRepositoryStatus(repoRoot, {
-                homeDir,
-                now,
-                conversationId,
-                checkRunLiveness: resolvedLivenessChecker,
-              })
-            )
+            roots.map(async (repoRoot) => {
+              const [arch, plan] = await Promise.all([
+                readRepositoryStatus(repoRoot, {
+                  homeDir,
+                  now,
+                  conversationId,
+                  checkRunLiveness: resolvedLivenessChecker,
+                }),
+                readRepoPlanStatus(repoRoot, { homeDir, now }),
+              ]);
+              const listening = await listeners.getSnapshot({
+                commonRepoId: plan?.commonRepoId ?? null,
+                currentConversationId,
+              });
+              return {
+                ...arch,
+                plan,
+                listening,
+              };
+            })
           );
-          sendJson(res, 200, { repos, now: now() });
+          const listening =
+            repos.length > 0
+              ? repos[0].listening
+              : await listeners.getSnapshot({ commonRepoId: null, currentConversationId });
+          sendJson(res, 200, { repos, listening, now: now() });
+          return;
+        }
+        case "/api/plan/action": {
+          const action = typeof body.action === "string" ? body.action.trim() : "";
+          if (!["create", "as-built", "sync"].includes(action)) {
+            sendJson(res, 400, { error: `Invalid plan action: ${String(body.action || "")}` });
+            return;
+          }
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = findAuthorizedRepoRoot(body.repoRoot, roots);
+          if (!authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const planStatus = await readRepoPlanStatus(authorizedRoot, { homeDir, now });
+          const docId =
+            isDocumentId(body.documentId)
+              ? body.documentId
+              : planStatus?.current?.documentId ?? null;
+          if (action === "sync" && !docId) {
+            sendJson(res, 400, { error: "No visual plan found to sync." });
+            return;
+          }
+          const prompt = planActionPrompt(action, {
+            repoName: basename(authorizedRoot),
+            repoRoot: authorizedRoot,
+            branch: planStatus?.branch ?? null,
+            documentId: docId,
+          });
+          sendJson(res, 200, { ok: true, prompt });
+          return;
+        }
+        case "/api/listen/start": {
+          const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+          if (!isDocumentId(documentId)) {
+            sendJson(res, 400, { error: "Invalid documentId" });
+            return;
+          }
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          if (!conversationId) {
+            sendJson(res, 400, { error: "Open a chat in Antigravity before starting listening." });
+            return;
+          }
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          const result = await listeners.start(documentId, {
+            conversationId,
+            cwd: authorizedRoot,
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            title: typeof body.title === "string" ? body.title : "",
+          });
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ...result, listening });
+          return;
+        }
+        case "/api/listen/stop": {
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          if (body.all === true) {
+            await listeners.stopAll();
+          } else {
+            const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+            if (!isDocumentId(documentId)) {
+              sendJson(res, 400, { error: "Invalid documentId" });
+              return;
+            }
+            await listeners.stop(documentId);
+          }
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ok: true, listening });
+          return;
+        }
+        case "/api/listen/revoke": {
+          const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+          if (!isDocumentId(documentId)) {
+            sendJson(res, 400, { error: "Invalid documentId" });
+            return;
+          }
+          const conversationId = isConversationId(body.conversationId)
+            ? body.conversationId.trim()
+            : null;
+          const roots = await resolveWorkspaceRepoRoots(body.workspaceUris);
+          const authorizedRoot = body.repoRoot
+            ? findAuthorizedRepoRoot(body.repoRoot, roots)
+            : roots[0] ?? null;
+          if (body.repoRoot && !authorizedRoot) {
+            sendJson(res, 403, { error: "repoRoot must match an active workspace repository" });
+            return;
+          }
+          const gitCtx = authorizedRoot
+            ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
+            : null;
+          await listeners.stop(documentId);
+          const prompt = listenRevokePrompt(documentId);
+          const listening = await listeners.getSnapshot({
+            commonRepoId: gitCtx?.commonRepoId ?? null,
+            currentConversationId: conversationId,
+          });
+          sendJson(res, 200, { ok: true, prompt, listening });
           return;
         }
         case "/api/auto-update": {
@@ -790,20 +974,46 @@ export function createArchitectureSidecarServer({
 
   return {
     server,
+    listeners,
     listen() {
       return new Promise((resolvePromise, rejectPromise) => {
         server.once("error", rejectPromise);
-        server.listen(port, BIND_HOST, () => {
+        server.listen(port, BIND_HOST, async () => {
           server.removeListener("error", rejectPromise);
           const addr = server.address();
-          resolvePromise(addr && typeof addr === "object" ? addr.port : port);
+          const boundPort = addr && typeof addr === "object" ? addr.port : port;
+          if (writeRuntimeFile) {
+            await writeSidecarRuntime({
+              homeDir,
+              pid: process.pid,
+              port: boundPort,
+              startedAtMs: now(),
+            }).catch(() => {});
+          }
+          if (enableListenerWatcher && listenerWatchIntervalMs > 0) {
+            listenerWatchTimer = setInterval(() => {
+              void listeners.syncRequestedBindings().catch(() => {});
+            }, listenerWatchIntervalMs);
+            if (typeof listenerWatchTimer.unref === "function") {
+              listenerWatchTimer.unref();
+            }
+          }
+          resolvePromise(boundPort);
         });
       });
     },
-    close() {
+    async close() {
       if (schedulerTimer) {
         clearInterval(schedulerTimer);
         schedulerTimer = null;
+      }
+      if (listenerWatchTimer) {
+        clearInterval(listenerWatchTimer);
+        listenerWatchTimer = null;
+      }
+      await listeners.stopAll().catch(() => {});
+      if (writeRuntimeFile) {
+        await removeSidecarRuntime({ homeDir, pid: process.pid }).catch(() => {});
       }
       return new Promise((resolvePromise) => {
         server.close(() => resolvePromise());

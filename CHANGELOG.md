@@ -2,6 +2,15 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
 
+## [unpaged-antigravity 0.10.0] - 2026-11-29
+
+### Added
+
+- **Unified Unpaged side panel with visual plan status and panel-hosted `@agent` canvas listening (`plugins/unpaged-antigravity`):**
+  - **Persistent visual plan store and hooks (`monitors/plan-state-core.mjs`, `monitors/plan-state.mjs`, `monitors/post-tool-state.mjs`, `monitors/plans.mjs`):** Persists repository and branch visual plan records (title, `Proposed` / `Executing` / `Partially built` / `Built` stage, open-task count, latest as-built node link, pull request number/URL, and capped 20-plan repo history shared across sibling git worktrees) under `~/.gemini/unpaged/plan-status/` without wiping UI state when `plans.mjs check` spends a PR preview candidate. A lightweight `PostToolUse` hook automatically captures `**Status:**` stamp edits (`element_update` / `batch_update_elements`) and `keys.mjs store` / `arm-desktop` conversation bindings while skipping locked background auto-architecture workers.
+  - **Panel-hosted desktop `@agent` listener (`monitors/panel-listener.mjs`, `monitors/keys.mjs`):** Runs the shared `monitors/listen-loop.mjs` continuous polling loop inside Antigravity Desktop's sidecar using board-bound receive-only listener keys and the 3-of-5 loopback ownership quorum (`transport: "panel-v1"`), delivering batched `@agent` comments directly to the owning conversation with zero lingering shell commands or re-arming steps, instant silent **Stop** / **Stop all**, optional chat-driven **Revoke**, red `chat-unavailable` stop handling when the owning chat is gone, no auto-resume across Antigravity restarts, and seamless fallback to `monitors/listen.mjs --once` in terminal `agy` CLI sessions (`keys.mjs desktop-host`).
+  - **Unified Unpaged auxiliary side panel (`sidecars/architecture/`):** Renames the panel title to **Unpaged** (keeping `sidecars/architecture` folder ID so `sidecar://unpaged/architecture/` pills stay valid) and stacks three compact sections — **Visual plan** (current branch + pending promotion + collapsed **Recent plans** drawer), **Canvas listening** (active lights + collapsed **Previously armed** drawer), and **Architecture** (preserving Auto-update, consent dialog, and manual actions) — folding empty sections down to one quiet line in both light and dark host themes.
+
 ## [unpaged-antigravity 0.9.3] - 2026-11-29
 
 ### Fixed

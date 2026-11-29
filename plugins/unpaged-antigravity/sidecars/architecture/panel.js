@@ -1,7 +1,7 @@
 (() => {
 "use strict";
 
-// Frontend controller for the Unpaged Architecture side-pane panel.
+// Frontend controller for the unified Unpaged side-pane panel.
 // Security invariant: never assign innerHTML with dynamic data — build all UI
 // nodes via createElement + textContent and validate canvas links against
 // https://unpaged.io/.
@@ -16,13 +16,17 @@ const consentEyebrow = document.getElementById("consent-eyebrow");
 
 let workspaceUris = [];
 let repos = [];
+let topListening = { active: [], inactiveForRepo: [], otherActiveCount: 0 };
 let selectedRepoRoot = null;
 let lastError = null;
 let pendingAction = null;
 let pendingAutoToggle = false;
 let consentTargetRepo = null;
+let recentPlansOpen = false;
+let previousListenersOpen = false;
 let pollTimer = null;
 let refreshInFlight = false;
+let lastRenderSignature = "";
 
 const supportsNativeSwitch = "switch" in HTMLInputElement.prototype;
 
@@ -49,7 +53,7 @@ if (consentDialog) {
     if (consentDialog.returnValue === "enable" && target) {
       void toggleAutoUpdate(target, true);
     } else {
-      renderPanel();
+      renderPanel(true);
     }
   });
 }
@@ -62,7 +66,14 @@ function el(tag, className, text) {
 }
 
 function isSafeBoardUrl(url) {
-  return typeof url === "string" && /^https:\/\/unpaged\.io\/document\/[A-Za-z0-9_-]{8,128}\/edit$/.test(url);
+  return (
+    typeof url === "string" &&
+    /^https:\/\/unpaged\.io\/document\/[A-Za-z0-9_-]{8,128}\/edit(?:\?nodeId=[A-Za-z0-9_-]{8,128})?$/.test(url)
+  );
+}
+
+function isSafePrUrl(url) {
+  return typeof url === "string" && /^https:\/\/[^/\s"'<>]+\/[^/\s"'<>]+\/[^/\s"'<>]+\/pull\/\d+$/.test(url);
 }
 
 function clearElement(node) {
@@ -99,6 +110,50 @@ function autoSubLabel(repo) {
   return "Off · turn on for silent background updates";
 }
 
+function stageLabel(plan) {
+  if (!plan) return "";
+  if (plan.stage === "executing") return "Executing";
+  if (plan.stage === "built") return "Built";
+  if (plan.stage === "partial") {
+    return Number.isSafeInteger(plan.openTasks) && plan.openTasks > 0
+      ? `Partially built · ${plan.openTasks} open`
+      : "Partially built";
+  }
+  return "Proposed";
+}
+
+function stageDotColor(stage) {
+  if (stage === "executing" || stage === "built") return "green";
+  if (stage === "partial") return "yellow";
+  return "blue";
+}
+
+function listenerDotClass(item) {
+  if (item.state === "stopped") {
+    return item.reason === "http-409" ? "dot-yellow" : "dot-red";
+  }
+  if (item.replying || item.state === "connecting" || item.state === "reconnecting") {
+    return "dot-yellow pulsing";
+  }
+  return "dot-green";
+}
+
+function listenerStatusText(item) {
+  if (item.state === "stopped") {
+    if (item.reason === "chat-unavailable") return { text: "Chat unavailable — click Listen to resume", tone: "red" };
+    if (item.reason === "http-401") return { text: "Key revoked or expired — click Listen to re-arm", tone: "red" };
+    if (item.reason === "http-409") return { text: "Superseded by a newer listener key", tone: "amber" };
+    return { text: "Stopped", tone: "red" };
+  }
+  if (item.state === "connecting") return { text: "Connecting…", tone: "muted" };
+  if (item.state === "reconnecting") return { text: "Reconnecting…", tone: "amber" };
+  if (item.externalCli) return { text: "Listening in terminal", tone: "muted" };
+  const fresh = item.unread > 0 ? `${item.unread} new` : "no new comments";
+  const prefix = item.replying ? `${fresh} · replying…` : `Listening · ${fresh}`;
+  const repoSuffix = item.inCurrentRepo ? "" : " · another repo";
+  return { text: `${prefix}${repoSuffix}`, tone: "muted" };
+}
+
 function currentRepo() {
   if (!repos.length) return null;
   if (selectedRepoRoot) {
@@ -109,60 +164,410 @@ function currentRepo() {
   return repos[0];
 }
 
+function activeListeningState(repo) {
+  return repo?.listening || topListening || { active: [], inactiveForRepo: [], otherActiveCount: 0 };
+}
+
+function computeSignature() {
+  return JSON.stringify({
+    workspaceUris,
+    repos,
+    topListening,
+    selectedRepoRoot,
+    lastError,
+    pendingAction,
+    pendingAutoToggle,
+    recentPlansOpen,
+    previousListenersOpen,
+  });
+}
+
 function renderEmpty(title, subtitle) {
   clearElement(appEl);
+  const stack = el("div", "panel-stack");
   const card = el("section", "panel-card");
   const header = el("header", "panel-header");
-  header.appendChild(el("span", "eyebrow", "UNPAGED ARCHITECTURE"));
+  header.appendChild(el("span", "eyebrow", "UNPAGED"));
   card.appendChild(header);
 
   const body = el("div", "empty-state");
   body.appendChild(el("h2", "status-headline", title));
   body.appendChild(el("p", "status-detail", subtitle));
   card.appendChild(body);
-  appEl.appendChild(card);
+  stack.appendChild(card);
+
+  const listening = topListening || { active: [], inactiveForRepo: [] };
+  if (listening.active.length > 0) {
+    stack.appendChild(buildListeningSection(null, listening));
+  }
+  if (lastError) {
+    stack.appendChild(el("p", "error-banner", lastError));
+  }
+  appEl.appendChild(stack);
 }
 
-function renderPanel() {
-  if (!workspaceUris.length) {
-    renderEmpty("No project open", "Open a git repository in Antigravity to check or draw its architecture canvas.");
-    return;
-  }
-  const repo = currentRepo();
-  if (!repo) {
-    renderEmpty("No git repository found", "Open a folder inside a git repository to track its architecture document.");
-    return;
-  }
+function buildVisualPlanSection(repo, listening) {
+  const card = el("section", "panel-card");
+  const planState = repo.plan || {
+    branch: null,
+    isDefaultBranch: false,
+    current: null,
+    promotedFromPending: false,
+    pendingOnDefault: false,
+    recent: [],
+  };
+  const current = planState.current;
+  const recent = Array.isArray(planState.recent) ? planState.recent : [];
 
-  clearElement(appEl);
-  const card = el("section", `panel-card state-${repo.shown}`);
-
-  // Header + repo badge or switcher
   const header = el("header", "panel-header");
-  header.appendChild(el("span", "eyebrow", "UNPAGED ARCHITECTURE"));
-
-  if (repos.length > 1) {
-    const select = el("select", "repo-select");
-    select.setAttribute("aria-label", "Select repository");
-    repos.forEach((item, index) => {
-      const option = document.createElement("option");
-      option.value = item.repoRoot;
-      option.textContent = `${item.repoName} (${index + 1}/${repos.length})`;
-      if (item.repoRoot === repo.repoRoot) option.selected = true;
-      select.appendChild(option);
-    });
-    select.addEventListener("change", (event) => {
-      selectedRepoRoot = event.target.value;
-      lastError = null;
-      renderPanel();
-    });
-    header.appendChild(select);
-  } else {
-    header.appendChild(el("span", "repo-badge", repo.repoName));
+  header.appendChild(el("span", "eyebrow", "VISUAL PLAN"));
+  if (current) {
+    header.appendChild(el("span", `stage-pill stage-${current.stage}`, stageLabel(current)));
   }
   card.appendChild(header);
 
-  // Status light row
+  if (!current) {
+    const folded = el("div", "folded-row");
+    const left = el("div", "folded-left");
+    left.appendChild(el("span", "status-dot status-dot-sm dot-gray"));
+    const label = planState.branch
+      ? `No visual plan on ${planState.branch}`
+      : "No visual plan on this checkout";
+    left.appendChild(el("span", "folded-label", label));
+    folded.appendChild(left);
+
+    const createBtn = el(
+      "button",
+      "btn btn-secondary btn-compact",
+      pendingAction === "plan:create" ? "Starting…" : "Create visual plan"
+    );
+    createBtn.type = "button";
+    createBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    createBtn.addEventListener("click", () => handlePlanAction(repo, "create"));
+    folded.appendChild(createBtn);
+    card.appendChild(folded);
+  } else {
+    const body = el("div", "section-body");
+
+    if (isSafeBoardUrl(current.boardUrl)) {
+      const row = el("div", "canvas-row canvas-row-flush");
+      row.appendChild(el("span", "canvas-title", current.title || "Visual plan"));
+      const openLink = el("a", "canvas-link", "Open canvas ↗");
+      openLink.href = current.boardUrl;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      row.appendChild(openLink);
+      body.appendChild(row);
+    }
+
+    const hasAsBuilt = isSafeBoardUrl(current.asBuiltUrl);
+    const hasPr = isSafePrUrl(current.prUrl) && Number.isSafeInteger(current.prNumber);
+    const pendingNote = planState.pendingOnDefault
+      ? "Drafted on default branch · will follow your next branch"
+      : planState.promotedFromPending
+        ? "Carried over from default branch"
+        : "";
+
+    if (hasAsBuilt || hasPr || pendingNote) {
+      const meta = el("div", "meta-links");
+      if (hasAsBuilt) {
+        const abLink = el(
+          "a",
+          "canvas-link",
+          current.asBuiltDate ? `As built · ${current.asBuiltDate} ↗` : "Open as-built ↗"
+        );
+        abLink.href = current.asBuiltUrl;
+        abLink.target = "_blank";
+        abLink.rel = "noopener noreferrer";
+        meta.appendChild(abLink);
+      }
+      if (hasPr) {
+        const prLink = el("a", "canvas-link", `PR #${current.prNumber} ↗`);
+        prLink.href = current.prUrl;
+        prLink.target = "_blank";
+        prLink.rel = "noopener noreferrer";
+        meta.appendChild(prLink);
+      }
+      if (pendingNote) {
+        meta.appendChild(el("span", "meta-note", pendingNote));
+      }
+      body.appendChild(meta);
+    }
+
+    const btnRow = el("div", "btn-row");
+    const asBuiltLabel = current.stage === "built" ? "Add as-built update" : "Compile as-built";
+    const asBuiltBtn = el(
+      "button",
+      current.stage === "built" ? "btn btn-secondary btn-compact btn-grow" : "btn btn-primary btn-compact btn-grow",
+      pendingAction === "plan:as-built" ? "Starting…" : asBuiltLabel
+    );
+    asBuiltBtn.type = "button";
+    asBuiltBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    asBuiltBtn.addEventListener("click", () => handlePlanAction(repo, "as-built", current.documentId));
+    btnRow.appendChild(asBuiltBtn);
+
+    const alreadyListening = (listening.active || []).some(
+      (item) => item.documentId === current.documentId && item.state !== "stopped"
+    );
+    if (!alreadyListening) {
+      const listenBtn = el(
+        "button",
+        "btn btn-secondary btn-compact",
+        pendingAction === `listen:${current.documentId}` ? "Starting…" : "Listen"
+      );
+      listenBtn.type = "button";
+      listenBtn.disabled = pendingAction !== null || pendingAutoToggle;
+      listenBtn.addEventListener("click", () =>
+        handleListenStart(repo, current.documentId, current.title || "Visual plan")
+      );
+      btnRow.appendChild(listenBtn);
+    }
+
+    const syncBtn = el(
+      "button",
+      "btn-link btn-link-muted",
+      pendingAction === "plan:sync" ? "Syncing…" : "Sync"
+    );
+    syncBtn.type = "button";
+    syncBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    syncBtn.addEventListener("click", () => handlePlanAction(repo, "sync", current.documentId));
+    btnRow.appendChild(syncBtn);
+
+    body.appendChild(btnRow);
+    card.appendChild(body);
+  }
+
+  if (recent.length > 0) {
+    const details = document.createElement("details");
+    details.className = "drawer";
+    details.open = recentPlansOpen;
+    details.addEventListener("toggle", () => {
+      recentPlansOpen = details.open;
+      lastRenderSignature = computeSignature();
+    });
+
+    const summary = document.createElement("summary");
+    summary.textContent = `Recent plans (${recent.length})`;
+    details.appendChild(summary);
+
+    const list = el("div", "drawer-list");
+    for (const item of recent) {
+      const row = el("div", "drawer-item");
+      const left = el("div", "drawer-item-left");
+      left.appendChild(el("span", `status-dot status-dot-sm dot-${stageDotColor(item.stage)}`));
+
+      const textWrap = el("div", "drawer-item-text");
+      if (isSafeBoardUrl(item.boardUrl)) {
+        const titleLink = el("a", "drawer-item-title", item.title || "Visual plan");
+        titleLink.href = item.boardUrl;
+        titleLink.target = "_blank";
+        titleLink.rel = "noopener noreferrer";
+        textWrap.appendChild(titleLink);
+      } else {
+        textWrap.appendChild(el("span", "drawer-item-title", item.title || "Visual plan"));
+      }
+      const subParts = [stageLabel(item)];
+      if (item.branch) subParts.push(item.branch);
+      textWrap.appendChild(el("span", "drawer-item-sub", subParts.join(" · ")));
+      left.appendChild(textWrap);
+      row.appendChild(left);
+
+      if (isSafeBoardUrl(item.asBuiltUrl)) {
+        const ab = el("a", "canvas-link", "As-built ↗");
+        ab.href = item.asBuiltUrl;
+        ab.target = "_blank";
+        ab.rel = "noopener noreferrer";
+        row.appendChild(ab);
+      } else if (isSafeBoardUrl(item.boardUrl)) {
+        const open = el("a", "canvas-link", "Open ↗");
+        open.href = item.boardUrl;
+        open.target = "_blank";
+        open.rel = "noopener noreferrer";
+        row.appendChild(open);
+      }
+      list.appendChild(row);
+    }
+    details.appendChild(list);
+    card.appendChild(details);
+  }
+
+  return card;
+}
+
+function buildListeningSection(repo, listening) {
+  const card = el("section", "panel-card");
+  const activeItems = Array.isArray(listening?.active) ? listening.active : [];
+  const inactiveItems = Array.isArray(listening?.inactiveForRepo) ? listening.inactiveForRepo : [];
+  const liveCount = activeItems.filter((item) => item.state !== "stopped" && !item.externalCli).length;
+
+  const header = el("header", "panel-header");
+  header.appendChild(el("span", "eyebrow", "CANVAS LISTENING"));
+  if (liveCount > 1) {
+    const stopAllBtn = el(
+      "button",
+      "btn-link btn-link-muted",
+      pendingAction === "listen:stop-all" ? "Stopping…" : "Stop all"
+    );
+    stopAllBtn.type = "button";
+    stopAllBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    stopAllBtn.addEventListener("click", () => handleListenStop(repo, null, true));
+    header.appendChild(stopAllBtn);
+  }
+  card.appendChild(header);
+
+  if (activeItems.length === 0) {
+    const folded = el("div", "folded-row");
+    const left = el("div", "folded-left");
+    left.appendChild(el("span", "status-dot status-dot-sm dot-gray"));
+    left.appendChild(el("span", "folded-label", "Not listening"));
+    folded.appendChild(left);
+    card.appendChild(folded);
+  } else {
+    const list = el("div", "listen-list");
+    for (const item of activeItems) {
+      const row = el("div", "listen-row");
+      const main = el("div", "listen-main");
+      const dotWrap = el("span", "dot-wrap");
+      dotWrap.appendChild(el("span", `status-dot status-dot-sm ${listenerDotClass(item)}`));
+      main.appendChild(dotWrap);
+
+      const info = el("div", "listen-info");
+      const titleLine = el("div", "listen-title-line");
+      if (isSafeBoardUrl(item.boardUrl)) {
+        const link = el("a", "listen-title", item.title || item.documentId);
+        link.href = item.boardUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        titleLine.appendChild(link);
+      } else {
+        titleLine.appendChild(el("span", "listen-title", item.title || item.documentId));
+      }
+      info.appendChild(titleLine);
+
+      const statusMeta = listenerStatusText(item);
+      const subClass =
+        statusMeta.tone === "red"
+          ? "listen-sub listen-sub-red"
+          : statusMeta.tone === "amber"
+            ? "listen-sub listen-sub-amber"
+            : "listen-sub";
+      info.appendChild(el("div", subClass, statusMeta.text));
+      main.appendChild(info);
+      row.appendChild(main);
+
+      const actions = el("div", "listen-actions");
+      if (item.state === "stopped" || item.externalCli) {
+        const resumeBtn = el(
+          "button",
+          "btn btn-secondary btn-compact",
+          pendingAction === `listen:${item.documentId}` ? "Starting…" : "Listen"
+        );
+        resumeBtn.type = "button";
+        resumeBtn.disabled = pendingAction !== null || pendingAutoToggle;
+        resumeBtn.addEventListener("click", () =>
+          handleListenStart(repo, item.documentId, item.title || "")
+        );
+        actions.appendChild(resumeBtn);
+        if (item.state === "stopped") {
+          const dismissBtn = el("button", "btn-link btn-link-muted", "Dismiss");
+          dismissBtn.type = "button";
+          dismissBtn.disabled = pendingAction !== null || pendingAutoToggle;
+          dismissBtn.addEventListener("click", () =>
+            handleListenStop(repo, item.documentId, false)
+          );
+          actions.appendChild(dismissBtn);
+        }
+      } else {
+        const stopBtn = el(
+          "button",
+          "btn btn-secondary btn-compact",
+          pendingAction === `stop:${item.documentId}` ? "Stopping…" : "Stop"
+        );
+        stopBtn.type = "button";
+        stopBtn.disabled = pendingAction !== null || pendingAutoToggle;
+        stopBtn.addEventListener("click", () => handleListenStop(repo, item.documentId, false));
+        actions.appendChild(stopBtn);
+      }
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+    card.appendChild(list);
+  }
+
+  if (inactiveItems.length > 0) {
+    const details = document.createElement("details");
+    details.className = "drawer";
+    details.open = previousListenersOpen;
+    details.addEventListener("toggle", () => {
+      previousListenersOpen = details.open;
+      lastRenderSignature = computeSignature();
+    });
+
+    const summary = document.createElement("summary");
+    summary.textContent = `Previously armed (${inactiveItems.length})`;
+    details.appendChild(summary);
+
+    const list = el("div", "drawer-list");
+    for (const item of inactiveItems) {
+      const row = el("div", "drawer-item");
+      const left = el("div", "drawer-item-left");
+      left.appendChild(el("span", "status-dot status-dot-sm dot-gray"));
+
+      const textWrap = el("div", "drawer-item-text");
+      if (isSafeBoardUrl(item.boardUrl)) {
+        const titleLink = el("a", "drawer-item-title", item.title || item.documentId);
+        titleLink.href = item.boardUrl;
+        titleLink.target = "_blank";
+        titleLink.rel = "noopener noreferrer";
+        textWrap.appendChild(titleLink);
+      } else {
+        textWrap.appendChild(el("span", "drawer-item-title", item.title || item.documentId));
+      }
+      left.appendChild(textWrap);
+      row.appendChild(left);
+
+      const actions = el("div", "listen-actions");
+      const listenBtn = el(
+        "button",
+        "btn btn-secondary btn-compact",
+        pendingAction === `listen:${item.documentId}` ? "Starting…" : "Listen"
+      );
+      listenBtn.type = "button";
+      listenBtn.disabled = pendingAction !== null || pendingAutoToggle;
+      listenBtn.addEventListener("click", () =>
+        handleListenStart(repo, item.documentId, item.title || "")
+      );
+      actions.appendChild(listenBtn);
+
+      const revokeBtn = el(
+        "button",
+        "btn-link btn-link-muted",
+        pendingAction === `revoke:${item.documentId}` ? "Revoking…" : "Revoke"
+      );
+      revokeBtn.type = "button";
+      revokeBtn.disabled = pendingAction !== null || pendingAutoToggle;
+      revokeBtn.addEventListener("click", () =>
+        handleListenRevoke(repo, item.documentId, item.title || "")
+      );
+      actions.appendChild(revokeBtn);
+
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+    details.appendChild(list);
+    card.appendChild(details);
+  }
+
+  return card;
+}
+
+function buildArchitectureSection(repo) {
+  const card = el("section", `panel-card state-${repo.shown}`);
+
+  const header = el("header", "panel-header");
+  header.appendChild(el("span", "eyebrow", "ARCHITECTURE"));
+  card.appendChild(header);
+
   const statusRow = el("div", "status-row");
   const dotWrap = el("span", "dot-wrap");
   dotWrap.appendChild(el("span", `status-dot dot-${repo.color}${repo.shown === "comparing" ? " pulsing" : ""}`));
@@ -174,7 +579,6 @@ function renderPanel() {
   statusRow.appendChild(statusText);
   card.appendChild(statusRow);
 
-  // Canvas link card when pointer exists
   if (repo.documentId && isSafeBoardUrl(repo.boardUrl)) {
     const canvasRow = el("div", `canvas-row tone-surface-${repo.color}`);
     canvasRow.appendChild(el("span", "canvas-title", repo.title || repo.repoName));
@@ -186,7 +590,6 @@ function renderPanel() {
     card.appendChild(canvasRow);
   }
 
-  // Auto-update on default branch switch row
   if (repo.documentId && repo.shown !== "none") {
     const auto = repo.auto || {};
     const branch = auto.defaultBranch || "main";
@@ -225,7 +628,6 @@ function renderPanel() {
     card.appendChild(autoRow);
   }
 
-  // Actionable attention banner (only for auth/access/deleted failures)
   if (repo.shown === "attention" && repo.auto?.error) {
     const banner = el("div", "attention-banner");
     banner.appendChild(el("p", "attention-text", repo.auto.error.message || "Auto-update needs attention."));
@@ -237,7 +639,6 @@ function renderPanel() {
     card.appendChild(banner);
   }
 
-  // Action buttons (manual Compare and Update stay available alongside Auto-update)
   const actionsWrap = el("div", "actions");
   if (repo.shown === "comparing") {
     const busyBtn = el("button", "btn btn-disabled", repo.headline);
@@ -245,7 +646,7 @@ function renderPanel() {
     busyBtn.disabled = true;
     actionsWrap.appendChild(busyBtn);
   } else {
-    repo.actions.forEach((action, idx) => {
+    (repo.actions || []).forEach((action, idx) => {
       const isPrimary = idx === 0;
       const label = isPrimary ? buttonLabel(action) : secondaryButtonLabel(action, repo.shown);
       const toneClass =
@@ -273,10 +674,6 @@ function renderPanel() {
     card.appendChild(syncRow);
   }
 
-  if (lastError) {
-    card.appendChild(el("p", "error-banner", lastError));
-  }
-
   const footerText =
     repo.shown === "comparing" && repo.auto?.running && !repo.activeRun
       ? "Running quietly in the background without touching your active chat."
@@ -289,9 +686,66 @@ function renderPanel() {
             : repo.auto?.autoUpdate
               ? "Background updates track the default branch silently. Manual actions run in your open chat."
               : "Runs in your currently open chat.";
-  const footer = el("footer", "panel-footer", footerText);
-  card.appendChild(footer);
-  appEl.appendChild(card);
+  card.appendChild(el("footer", "panel-footer", footerText));
+  return card;
+}
+
+function renderPanel(force = false) {
+  const sig = computeSignature();
+  if (!force && sig === lastRenderSignature) return;
+  lastRenderSignature = sig;
+
+  if (!workspaceUris.length) {
+    renderEmpty("No project open", "Open a git repository in Antigravity to view visual plans, canvas listeners, and architecture status.");
+    return;
+  }
+  const repo = currentRepo();
+  if (!repo) {
+    renderEmpty("No git repository found", "Open a folder inside a git repository to track visual plans and architecture documents.");
+    return;
+  }
+
+  clearElement(appEl);
+  const stack = el("div", "panel-stack");
+
+  const topbar = el("header", "panel-topbar");
+  topbar.appendChild(el("span", "eyebrow", "UNPAGED"));
+  const meta = el("div", "topbar-meta");
+  if (repo.plan?.branch) {
+    meta.appendChild(el("span", "branch-chip", repo.plan.branch));
+  }
+  if (repos.length > 1) {
+    const select = el("select", "repo-select");
+    select.setAttribute("aria-label", "Select repository");
+    repos.forEach((item, index) => {
+      const option = document.createElement("option");
+      option.value = item.repoRoot;
+      option.textContent = `${item.repoName} (${index + 1}/${repos.length})`;
+      if (item.repoRoot === repo.repoRoot) option.selected = true;
+      select.appendChild(option);
+    });
+    select.addEventListener("change", (event) => {
+      selectedRepoRoot = event.target.value;
+      lastError = null;
+      renderPanel(true);
+    });
+    meta.appendChild(select);
+  } else {
+    meta.appendChild(el("span", "repo-badge", repo.repoName));
+  }
+  topbar.appendChild(meta);
+  stack.appendChild(topbar);
+
+  const listening = activeListeningState(repo);
+  stack.appendChild(buildVisualPlanSection(repo, listening));
+  stack.appendChild(buildListeningSection(repo, listening));
+  stack.appendChild(buildArchitectureSection(repo));
+
+  if (lastError) {
+    stack.appendChild(el("p", "error-banner", lastError));
+  }
+
+  appEl.appendChild(stack);
 }
 
 async function sidecarFetch(path, body) {
@@ -324,24 +778,165 @@ async function sidecarFetch(path, body) {
   return res.json();
 }
 
+function applyListeningUpdate(repo, listening) {
+  if (!listening) return;
+  topListening = listening;
+  if (repo) {
+    repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? { ...item, listening } : item));
+  }
+}
+
 async function refreshStatus() {
   if (refreshInFlight) return;
   refreshInFlight = true;
   try {
-    if (!workspaceUris.length) {
-      repos = [];
-      renderPanel();
-      return;
-    }
-    const data = await sidecarFetch("/api/status", { workspaceUris });
+    const data = await sidecarFetch("/api/status", {
+      workspaceUris,
+      conversationId: window.sidecar?.conversationId || "",
+    });
     repos = Array.isArray(data?.repos) ? data.repos : [];
+    if (data?.listening) {
+      topListening = data.listening;
+    }
     renderPanel();
     scheduleNextPoll();
   } catch (error) {
-    lastError = error?.message || "Could not read architecture status.";
-    renderPanel();
+    lastError = error?.message || "Could not read Unpaged status.";
+    renderPanel(true);
   } finally {
     refreshInFlight = false;
+  }
+}
+
+async function sendPromptToChat(prompt) {
+  if (!window.sidecar?.conversationId || !window.sidecar?.agent?.sendMessage) {
+    throw new Error("Open a chat in this repository first, then click again.");
+  }
+  const sendResult = await window.sidecar.agent.sendMessage(prompt);
+  if (sendResult && typeof sendResult === "object" && sendResult.error) {
+    throw new Error(String(sendResult.error));
+  }
+}
+
+async function handlePlanAction(repo, action, documentId = null) {
+  if (pendingAction) return;
+  if (!window.sidecar?.conversationId || !window.sidecar?.agent?.sendMessage) {
+    lastError = "Open a chat in this repository first, then click again.";
+    renderPanel(true);
+    return;
+  }
+  pendingAction = `plan:${action}`;
+  lastError = null;
+  renderPanel(true);
+  try {
+    const res = await sidecarFetch("/api/plan/action", {
+      repoRoot: repo.repoRoot,
+      action,
+      documentId,
+      workspaceUris,
+    });
+    if (!res?.prompt) {
+      throw new Error("Missing action prompt from sidecar server.");
+    }
+    await sendPromptToChat(res.prompt);
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not send plan action to the chat.";
+  } finally {
+    pendingAction = null;
+    renderPanel(true);
+  }
+}
+
+async function handleListenStart(repo, documentId, title = "") {
+  if (pendingAction) return;
+  if (!window.sidecar?.conversationId) {
+    lastError = "Open a chat in this repository first, then click Listen again.";
+    renderPanel(true);
+    return;
+  }
+  pendingAction = `listen:${documentId}`;
+  lastError = null;
+  renderPanel(true);
+  try {
+    const res = await sidecarFetch("/api/listen/start", {
+      documentId,
+      title,
+      conversationId: window.sidecar.conversationId,
+      repoRoot: repo?.repoRoot || "",
+      workspaceUris,
+    });
+    if (res?.listening) {
+      applyListeningUpdate(repo, res.listening);
+    }
+    if (res?.needsMint && res?.prompt) {
+      await sendPromptToChat(res.prompt);
+    } else if (res?.error) {
+      throw new Error(res.error);
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not start canvas listening.";
+  } finally {
+    pendingAction = null;
+    renderPanel(true);
+  }
+}
+
+async function handleListenStop(repo, documentId, stopAll = false) {
+  if (pendingAction) return;
+  pendingAction = stopAll ? "listen:stop-all" : `stop:${documentId}`;
+  lastError = null;
+  renderPanel(true);
+  try {
+    const res = await sidecarFetch("/api/listen/stop", {
+      ...(stopAll ? { all: true } : { documentId }),
+      conversationId: window.sidecar?.conversationId || "",
+      repoRoot: repo?.repoRoot || "",
+      workspaceUris,
+    });
+    if (res?.listening) {
+      applyListeningUpdate(repo, res.listening);
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not stop canvas listening.";
+  } finally {
+    pendingAction = null;
+    renderPanel(true);
+  }
+}
+
+async function handleListenRevoke(repo, documentId, title = "") {
+  if (pendingAction) return;
+  if (!window.sidecar?.conversationId || !window.sidecar?.agent?.sendMessage) {
+    lastError = "Open a chat in this repository first to revoke the key on Unpaged.";
+    renderPanel(true);
+    return;
+  }
+  pendingAction = `revoke:${documentId}`;
+  lastError = null;
+  renderPanel(true);
+  try {
+    const res = await sidecarFetch("/api/listen/revoke", {
+      documentId,
+      title,
+      conversationId: window.sidecar.conversationId,
+      repoRoot: repo?.repoRoot || "",
+      workspaceUris,
+    });
+    if (res?.listening) {
+      applyListeningUpdate(repo, res.listening);
+    }
+    if (res?.prompt) {
+      await sendPromptToChat(res.prompt);
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    lastError = error?.message || "Could not revoke listener key.";
+  } finally {
+    pendingAction = null;
+    renderPanel(true);
   }
 }
 
@@ -349,7 +944,7 @@ async function toggleAutoUpdate(repo, enabled) {
   if (pendingAutoToggle) return;
   pendingAutoToggle = true;
   lastError = null;
-  renderPanel();
+  renderPanel(true);
   try {
     const res = await sidecarFetch("/api/auto-update", {
       repoRoot: repo.repoRoot,
@@ -357,14 +952,18 @@ async function toggleAutoUpdate(repo, enabled) {
       workspaceUris,
     });
     if (res?.status) {
-      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? res.status : item));
+      repos = repos.map((item) =>
+        item.repoRoot === repo.repoRoot
+          ? { ...res.status, plan: item.plan, listening: item.listening }
+          : item
+      );
     }
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not update Auto-update preference.";
   } finally {
     pendingAutoToggle = false;
-    renderPanel();
+    renderPanel(true);
   }
 }
 
@@ -372,21 +971,25 @@ async function handleRetryAuto(repo) {
   if (pendingAction) return;
   pendingAction = "retry-auto";
   lastError = null;
-  renderPanel();
+  renderPanel(true);
   try {
     const res = await sidecarFetch("/api/retry-auto", {
       repoRoot: repo.repoRoot,
       workspaceUris,
     });
     if (res?.status) {
-      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? res.status : item));
+      repos = repos.map((item) =>
+        item.repoRoot === repo.repoRoot
+          ? { ...res.status, plan: item.plan, listening: item.listening }
+          : item
+      );
     }
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not retry Auto-update.";
   } finally {
     pendingAction = null;
-    renderPanel();
+    renderPanel(true);
   }
 }
 
@@ -394,12 +997,12 @@ async function handleAction(repo, action) {
   if (pendingAction) return;
   if (!window.sidecar?.conversationId || !window.sidecar?.agent?.sendMessage) {
     lastError = "Open a chat in this repository first, then click again.";
-    renderPanel();
+    renderPanel(true);
     return;
   }
   pendingAction = action;
   lastError = null;
-  renderPanel();
+  renderPanel(true);
 
   let startedRun = false;
   try {
@@ -410,8 +1013,12 @@ async function handleAction(repo, action) {
     });
     startedRun = true;
     if (started?.status) {
-      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? started.status : item));
-      renderPanel();
+      repos = repos.map((item) =>
+        item.repoRoot === repo.repoRoot
+          ? { ...started.status, plan: item.plan, listening: item.listening }
+          : item
+      );
+      renderPanel(true);
     }
 
     const prompt = started?.prompt;
@@ -419,15 +1026,15 @@ async function handleAction(repo, action) {
       throw new Error("Missing action prompt from sidecar server.");
     }
 
-    const sendResult = await window.sidecar.agent.sendMessage(prompt);
-
-    if (sendResult && typeof sendResult === "object" && sendResult.error) {
-      throw new Error(String(sendResult.error));
-    }
+    await sendPromptToChat(prompt);
     scheduleNextPoll();
   } catch (error) {
     if (error?.status === 409 && error?.data?.status) {
-      repos = repos.map((item) => (item.repoRoot === repo.repoRoot ? error.data.status : item));
+      repos = repos.map((item) =>
+        item.repoRoot === repo.repoRoot
+          ? { ...error.data.status, plan: item.plan, listening: item.listening }
+          : item
+      );
       lastError = null;
       scheduleNextPoll();
     } else {
@@ -442,7 +1049,7 @@ async function handleAction(repo, action) {
     }
   } finally {
     pendingAction = null;
-    renderPanel();
+    renderPanel(true);
   }
 }
 
@@ -543,8 +1150,11 @@ function scheduleNextPoll() {
     pollTimer = null;
   }
   if (document.visibilityState === "hidden") return;
-  const active = repos.some((r) => r.shown === "comparing");
-  const delay = active ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
+  const activeArch = repos.some((r) => r.shown === "comparing");
+  const activeListen = (topListening?.active || []).some(
+    (c) => c.replying || c.state === "connecting" || c.state === "reconnecting"
+  );
+  const delay = activeArch || activeListen ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
   pollTimer = setTimeout(() => {
     refreshStatus();
   }, delay);
@@ -561,7 +1171,7 @@ async function init() {
     syncHostTheme();
   });
 
-  renderEmpty("Loading architecture status…", "Checking workspace repositories.");
+  renderEmpty("Loading Unpaged status…", "Checking workspace repositories.");
 
   let sawWorkspacePush = false;
   if (window.sidecar?.onWorkspaceChange) {

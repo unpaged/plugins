@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "unpaged",
   "displayName": "Unpaged",
-  "description": "Visual plans, architecture documents, and whiteboards on Unpaged — render plans as interactive canvases, keep repository architecture docs in step with the code via manual checks or opt-in background Auto-update from a native side panel, attach Can view invite links to GitHub PRs, receive @agent comments, keep Decision logs, and compile as-built records.",
-  "version": "0.9.3",
+  "description": "Visual plans, live @agent canvas listening, and repository architecture sync on Unpaged — track your current branch's plan and recent plans, receive @agent comments quietly from a unified native side panel, keep architecture docs in step with the code via manual checks or opt-in background Auto-update, attach Can view invite links to GitHub PRs, keep Decision logs, and compile as-built records.",
+  "version": "0.10.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Unpaged",

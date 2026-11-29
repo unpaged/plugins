@@ -17,6 +17,15 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDocumentId } from "./listen-core.mjs";
 import {
+  MAX_PLAN_STATE_BYTES,
+  PLAN_STAGES,
+} from "./plan-state-core.mjs";
+import {
+  readRepoPlanStatus,
+  updatePlanByDocumentId,
+  upsertRepoPlan,
+} from "./plan-state.mjs";
+import {
   AMBIGUOUS_PR_SECTION_MESSAGE,
   BRANCH_PLAN_MAX_AGE_MS,
   describeJoinLinkError,
@@ -44,16 +53,32 @@ function say(line) {
   process.stdout.write(`${line}\n`);
 }
 
-function readStdin() {
+function readStdin(maxBytes = MAX_PLAN_STATE_BYTES) {
   return new Promise((resolvePromise) => {
     let text = "";
+    let bytes = 0;
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => {
-      text += chunk;
+      bytes += Buffer.byteLength(chunk, "utf8");
+      if (bytes <= maxBytes) {
+        text += chunk;
+      }
     });
     process.stdin.on("end", () => resolvePromise(text));
     process.stdin.on("error", () => resolvePromise(text));
   });
+}
+
+async function readOptionalJsonStdin() {
+  if (process.stdin.isTTY) return {};
+  const raw = (await readStdin(MAX_PLAN_STATE_BYTES)).trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 export function planFileName(repoTopLevel, branch) {
@@ -166,6 +191,7 @@ async function recordPlan(documentId) {
     say("error not a document id");
     return 1;
   }
+  const meta = await readOptionalJsonStdin();
   const branchCtx = await resolveRepositoryBranch(process.cwd());
   if (!branchCtx) {
     say("skipped no-branch");
@@ -182,6 +208,22 @@ async function recordPlan(documentId) {
       });
     }
     if (!branchCtx.branch || branchCtx.isDefaultBranch) {
+      await upsertRepoPlan(
+        branchCtx.repoTopLevel,
+        {
+          documentId,
+          title: typeof meta.title === "string" ? meta.title : "",
+          stage: typeof meta.stage === "string" ? meta.stage : "proposed",
+          openTasks: meta.openTasks,
+          asBuiltNodeId: meta.asBuiltNodeId,
+          asBuiltDate: meta.asBuiltDate,
+          prNumber: meta.prNumber,
+          prUrl: meta.prUrl,
+          branch: null,
+          isDefaultBranch: true,
+        },
+        { homeDir: home }
+      ).catch(() => {});
       say(pendingName ? "recorded pending-branch" : "skipped no-branch");
       return 0;
     }
@@ -199,6 +241,22 @@ async function recordPlan(documentId) {
       return 0;
     }
     await writeAtomicJson(fileName, record);
+    await upsertRepoPlan(
+      branchCtx.repoTopLevel,
+      {
+        documentId,
+        title: typeof meta.title === "string" ? meta.title : "",
+        stage: typeof meta.stage === "string" ? meta.stage : "proposed",
+        openTasks: meta.openTasks,
+        asBuiltNodeId: meta.asBuiltNodeId,
+        asBuiltDate: meta.asBuiltDate,
+        prNumber: meta.prNumber,
+        prUrl: meta.prUrl,
+        branch: record.branch,
+        isDefaultBranch: false,
+      },
+      { homeDir: home }
+    ).catch(() => {});
     say(`recorded ${record.branch}`);
     return 0;
   } catch (error) {
@@ -206,6 +264,48 @@ async function recordPlan(documentId) {
     say(`error ${code}`);
     return 1;
   }
+}
+
+async function updatePlanStatus(documentId, rawStage) {
+  if (!isDocumentId(documentId)) {
+    say("error not a document id");
+    return 1;
+  }
+  const cleanStage = typeof rawStage === "string" ? rawStage.trim().toLowerCase() : "";
+  const isPrAttachOnly = cleanStage === "pr-attached";
+  if (!isPrAttachOnly && !PLAN_STAGES.includes(cleanStage)) {
+    say("error invalid stage");
+    return 1;
+  }
+  const meta = await readOptionalJsonStdin();
+  const patch = {
+    documentId,
+    ...(isPrAttachOnly ? {} : { stage: cleanStage }),
+    ...(typeof meta.title === "string" && meta.title.trim() ? { title: meta.title } : {}),
+    ...(meta.openTasks !== undefined ? { openTasks: meta.openTasks } : {}),
+    ...(meta.asBuiltNodeId !== undefined ? { asBuiltNodeId: meta.asBuiltNodeId } : {}),
+    ...(meta.asBuiltDate !== undefined ? { asBuiltDate: meta.asBuiltDate } : {}),
+    ...(meta.prNumber !== undefined ? { prNumber: meta.prNumber } : {}),
+    ...(meta.prUrl !== undefined ? { prUrl: meta.prUrl } : {}),
+  };
+  try {
+    const updated = await updatePlanByDocumentId(documentId, patch, {
+      homeDir: home,
+      cwd: process.cwd(),
+    });
+    say(updated ? `updated ${cleanStage}` : "skipped no-repo");
+    return 0;
+  } catch (error) {
+    const code = error && typeof error.code === "string" ? error.code : "write-failed";
+    say(`error ${code}`);
+    return 1;
+  }
+}
+
+async function listRepoPlans(targetPath) {
+  const status = await readRepoPlanStatus(targetPath || process.cwd(), { homeDir: home });
+  say(JSON.stringify(status));
+  return 0;
 }
 
 async function consumePendingPlan(branchCtx) {
@@ -323,7 +423,7 @@ async function spliceFromStdin(url, previewUrl) {
     process.stderr.write("plans.mjs splice: expected existing PR body on stdin (stdin is a TTY)\n");
     return 1;
   }
-  const existingBody = await readStdin();
+  const existingBody = await readStdin(1024 * 1024);
   if (existingBody.length === 0) {
     process.stderr.write(
       "plans.mjs splice: expected existing PR body on stdin (0 bytes received; check that gh pr view succeeded)\n"
@@ -354,6 +454,10 @@ async function main() {
   switch (verb) {
     case "record":
       return recordPlan(first);
+    case "status":
+      return updatePlanStatus(first, second);
+    case "list-repo":
+      return listRepoPlans(first);
     case "check":
       return checkPlan();
     case "forget":
@@ -361,7 +465,7 @@ async function main() {
     case "splice":
       return spliceFromStdin(first, second);
     default:
-      say("usage: plans.mjs record <documentId> | check | forget <documentId>|all | splice <url> [previewUrl]");
+      say("usage: plans.mjs record <documentId> | status <documentId> <stage> | list-repo [path] | check | forget <documentId>|all | splice <url> [previewUrl]");
       return 1;
   }
 }

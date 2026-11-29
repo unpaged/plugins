@@ -470,19 +470,19 @@ export function actionPrompt(action, { repoName = "", repoRoot = "", documentId 
   if (action === "sync") {
     const cleanDocId = isDocumentId(documentId) ? documentId : null;
     const idClause = cleanDocId ? ` (canvas id ${cleanDocId})` : "";
-    return `The user clicked Sync status in the Unpaged Architecture side panel for ${target}${idClause}. Run the \`architecture\` skill in \`sync\` mode now: do NOT run git or read codebase files, and do NOT edit the canvas or post comments. Call ONLY Unpaged's \`document_get\` MCP tool (server \`unpaged_unpaged\`, or whichever connected Unpaged MCP server provides \`document_get\`) with \`{"documentId": "${cleanDocId || "<documentId>"}"}\`, pass its output file (or JSON on stdin) to \`monitors/architecture.mjs report-document\` (or \`clear-run\` if Unpaged sign-in is missing, a network error occurred, or the canvas has no date note yet; report \`lost\` only when Unpaged confirms the canvas is not found or inaccessible), then reply in one short sentence.`;
+    return `The user clicked Sync status in the Unpaged side panel for ${target}${idClause}. Run the \`architecture\` skill in \`sync\` mode now: do NOT run git or read codebase files, and do NOT edit the canvas or post comments. Call ONLY Unpaged's \`document_get\` MCP tool (server \`unpaged_unpaged\`, or whichever connected Unpaged MCP server provides \`document_get\`) with \`{"documentId": "${cleanDocId || "<documentId>"}"}\`, pass its output file (or JSON on stdin) to \`monitors/architecture.mjs report-document\` (or \`clear-run\` if Unpaged sign-in is missing, a network error occurred, or the canvas has no date note yet; report \`lost\` only when Unpaged confirms the canvas is not found or inaccessible), then reply in one short sentence.`;
   }
   if (action === "compare") {
-    return `The user clicked Compare in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`compare\` mode now: run a clean-slate check in a separate helper, mark the canvas without rewriting cards, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
+    return `The user clicked Compare in the Unpaged side panel for ${target}. Run the \`architecture\` skill in \`compare\` mode now: run a clean-slate check in a separate helper, mark the canvas without rewriting cards, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
   }
   if (action === "update") {
-    return `The user clicked Update in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`update\` mode now: re-check the whole canvas in a separate helper, rewrite outdated cards, redraw changed flows, and add missing pieces with open comments, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
+    return `The user clicked Update in the Unpaged side panel for ${target}. Run the \`architecture\` skill in \`update\` mode now: re-check the whole canvas in a separate helper, rewrite outdated cards, redraw changed flows, and add missing pieces with open comments, and finish by saving the verdict with \`monitors/architecture.mjs report\`.`;
   }
   if (action === "create") {
     const existing = isDocumentId(documentId)
       ? ` Note: \`.unpaged/architecture.json\` already names canvas ${documentId}; verify whether it is deleted or belongs to a teammate and ask before overwriting the pointer.`
       : "";
-    return `The user clicked Create in the Unpaged Architecture side panel for ${target}. Run the \`architecture\` skill in \`create\` mode now: read the code alone, draw the architecture canvas organized by a new engineer's questions, write \`.unpaged/architecture.json\`, and finish by saving the verdict with \`monitors/architecture.mjs report\`.${existing}`;
+    return `The user clicked Create in the Unpaged side panel for ${target}. Run the \`architecture\` skill in \`create\` mode now: read the code alone, draw the architecture canvas organized by a new engineer's questions, write \`.unpaged/architecture.json\`, and finish by saving the verdict with \`monitors/architecture.mjs report\`.${existing}`;
   }
   throw new Error(`Unsupported architecture action: ${String(action)}`);
 }
@@ -516,5 +516,5 @@ export function formatAttentionMarkdown(statuses, nowMs = Date.now()) {
     const titlePart = url ? `[${title}](${url})` : title;
     return `**Unpaged Architecture** (${titlePart}): ${headline}${suffix}.`;
   });
-  return `${parts.join(" ")} [Unpaged Architecture](${SIDECAR_PILL_URL})`;
+  return `${parts.join(" ")} [Unpaged](${SIDECAR_PILL_URL})`;
 }
