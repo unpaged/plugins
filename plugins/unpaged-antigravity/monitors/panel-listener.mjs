@@ -450,6 +450,7 @@ export function createPanelListenerManager({
       lastSuccessfulPollAt: null,
       lastEventAt: initialLastEventAt ? new Date(initialLastEventAt).toISOString() : null,
       pendingEvents: [],
+      inFlightEvents: [],
       flushTimer: null,
       flushChain: Promise.resolve(),
       replyingTimer: null,
@@ -478,11 +479,12 @@ export function createPanelListenerManager({
           lastEventAt: incoming.lastEventAt ?? lastStatusMetadata.lastEventAt,
         };
       }
-      if (entry.pendingEvents.length === 0) {
+      const undelivered = [...entry.inFlightEvents, ...entry.pendingEvents];
+      if (undelivered.length === 0) {
         lastCleanCursor = lastStatusMetadata.cursor;
         return { ...lastStatusMetadata };
       }
-      const pendingIds = new Set(entry.pendingEvents.map((ev) => ev.id).filter(Boolean));
+      const pendingIds = new Set(undelivered.map((ev) => ev.id).filter(Boolean));
       return {
         ...lastStatusMetadata,
         cursor: lastCleanCursor,
@@ -519,7 +521,7 @@ export function createPanelListenerManager({
       }
       entry.replyingTimer = setTimeout(() => {
         entry.replyingTimer = null;
-        if (entry.pendingEvents.length > 0) return;
+        if (entry.inFlightEvents.length > 0 || entry.pendingEvents.length > 0) return;
         if (entry.replying || entry.unread > 0) {
           entry.replying = false;
           entry.unread = 0;
@@ -571,6 +573,7 @@ export function createPanelListenerManager({
           controller.abort("chat-unavailable");
           return;
         }
+        entry.inFlightEvents = chunk;
         let res = null;
         let caughtErr = null;
         try {
@@ -580,18 +583,27 @@ export function createPanelListenerManager({
         }
         const failed = Boolean(caughtErr || (res && typeof res === "object" && res.error));
         if (!failed) {
+          entry.inFlightEvents = [];
           entry.consecutiveDeliveryFailures = 0;
           if (entry.pendingEvents.length === 0) {
             lastCleanCursor = lastStatusMetadata.cursor;
-            scheduleReplyingClear();
-            if (entry.state === "connected") {
-              await writeStatusFile(entry.state, entry.reason);
+            if (!controller.signal.aborted) {
+              scheduleReplyingClear();
             }
+          }
+          const safeToPersist =
+            entry.state === "connected" ||
+            (entry.state === "stopped" &&
+              entry.reason !== "http-409" &&
+              entry.reason !== LOCAL_SUPERSEDED);
+          if (safeToPersist && (entry.pendingEvents.length === 0 || controller.signal.aborted)) {
+            await writeStatusFile(entry.state, entry.reason);
           }
           continue;
         }
-        // Re-queue undelivered events at the front so a transient failure never loses comments.
+        // Re-queue undelivered events BEFORE clearing inFlightEvents so there is never an unprotected gap.
         entry.pendingEvents.unshift(...chunk);
+        entry.inFlightEvents = [];
         entry.consecutiveDeliveryFailures += 1;
         if (
           isChatUnavailableFailure(res, caughtErr) ||
@@ -737,6 +749,7 @@ export function createPanelListenerManager({
           entry.replyingTimer = null;
         }
         entry.replying = false;
+        entry.ownership = null;
         if (ownership) {
           await ownership.release().catch(() => {});
         }

@@ -653,3 +653,111 @@ test("listenArmPrompt and listenRevokePrompt never include collaborator-editable
   assert.equal(armPrompt.includes('"'), false);
   assert.equal(revokePrompt.includes('"'), false);
 });
+
+test("panel-listener preserves pre-event cursor when a slow send overlaps a poll and fails, and persists delivered cursor when a slow send succeeds during Stop", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    await seedStoredKey(home, DOC_1, { title: "Slow Send Plan" });
+
+    // Case 1: send hangs past the next poll's reportStatus("connected") and fails all retries.
+    // The saved cursor must stay at null so a second chat still receives e1.
+    let pollCount = 0;
+    const pollFn = async (_cfg, { cursor }) => {
+      pollCount += 1;
+      if (cursor === null) {
+        return {
+          events: [
+            {
+              type: "agent-inbox-event",
+              id: "e-slow-1",
+              reason: "mention",
+              documentId: DOC_1,
+              threadId: "t-slow-1",
+              resolved: false,
+              authorName: "Ilie",
+              authorRole: "owner",
+              textPreview: "@agent slow delivery test",
+            },
+          ],
+          nextCursor: "c-slow-1",
+        };
+      }
+      return { events: [], nextCursor: "c-slow-1" };
+    };
+
+    const delivered = [];
+    let failMode = "hang-fail";
+    const manager = createPanelListenerManager({
+      homeDir: home,
+      agentApi: {
+        async sendMessage(conversationId, message) {
+          if (failMode === "hang-fail") {
+            await new Promise((r) => setTimeout(r, 120));
+            return { error: "Command failed: agentapi timeout", stderr: "" };
+          }
+          if (failMode === "hang-succeed") {
+            await new Promise((r) => setTimeout(r, 120));
+            delivered.push({ conversationId, message });
+            return { success: true };
+          }
+          delivered.push({ conversationId, message });
+          return { success: true };
+        },
+      },
+      poll: pollFn,
+      pollIntervalMs: 60,
+      batchFlushDelayMs: 10,
+      deliveryRetryBaseMs: 15,
+      deliveryRetryMaxMs: 30,
+      maxDeliveryFailures: 2,
+    });
+
+    try {
+      await manager.start(DOC_1, { conversationId: "conv-slow-a" });
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await manager.getSnapshot();
+          return snap.active.some((c) => c.documentId === DOC_1 && c.reason === "chat-unavailable");
+        }),
+        true,
+        "expected listener to stop with chat-unavailable after repeated hanging failures"
+      );
+      assert.ok(pollCount >= 2, "expected at least one overlapping poll while send was hanging");
+      const statusAfterFail = JSON.parse(
+        await readFile(join(home, STATUS_DIR_RELATIVE, `${DOC_1}.json`), "utf8")
+      );
+      assert.equal(statusAfterFail.cursor, null);
+      assert.deepEqual(statusAfterFail.seen, []);
+
+      // Resuming in conv-slow-b with a slow send that SUCCEEDS while Stop is clicked:
+      // e-slow-1 must be delivered once and persisted so a third chat never replays it.
+      failMode = "hang-succeed";
+      await manager.start(DOC_1, { conversationId: "conv-slow-b" });
+      await new Promise((r) => setTimeout(r, 40));
+      await manager.stop(DOC_1);
+
+      assert.equal(
+        delivered.filter((d) => d.conversationId === "conv-slow-b" && d.message.includes("e-slow-1")).length,
+        1,
+        "expected conv-slow-b to finish delivering e-slow-1"
+      );
+      const statusAfterStop = JSON.parse(
+        await readFile(join(home, STATUS_DIR_RELATIVE, `${DOC_1}.json`), "utf8")
+      );
+      assert.equal(statusAfterStop.cursor, "c-slow-1");
+      assert.deepEqual(statusAfterStop.seen, ["e-slow-1"]);
+
+      // Third Listen must NOT deliver e-slow-1 a second time.
+      failMode = "succeed";
+      await manager.start(DOC_1, { conversationId: "conv-slow-c" });
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(
+        delivered.filter((d) => d.conversationId === "conv-slow-c").length,
+        0,
+        "conv-slow-c must not receive already-delivered e-slow-1"
+      );
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});
