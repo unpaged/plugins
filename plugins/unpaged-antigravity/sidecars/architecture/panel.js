@@ -677,13 +677,15 @@ function buildArchitectureSection(repo) {
   const footerText =
     repo.shown === "comparing" && repo.auto?.running && !repo.activeRun
       ? "Running quietly in the background without touching your active chat."
-      : repo.shown === "comparing"
-        ? "Settles automatically once the open chat finishes."
-        : repo.shown === "none"
-          ? "Reads the code and draws a new canvas in your open chat. Auto-update turns on automatically."
-          : repo.auto?.autoUpdate
-            ? "Background updates track the default branch silently. Manual actions run in your open chat."
-            : "Runs in your currently open chat.";
+      : repo.shown === "comparing" && repo.activeRunInOtherSession
+        ? "Settles automatically once that chat finishes."
+        : repo.shown === "comparing"
+          ? "Settles automatically once the open chat finishes."
+          : repo.shown === "none"
+            ? "Reads the code and draws a new canvas in your open chat. Auto-update turns on automatically."
+            : repo.auto?.autoUpdate
+              ? "Background updates track the default branch silently. Manual actions run in your open chat."
+              : "Runs in your currently open chat.";
   card.appendChild(el("footer", "panel-footer", footerText));
   return card;
 }
@@ -748,19 +750,30 @@ function renderPanel(force = false) {
 
 async function sidecarFetch(path, body) {
   const fetcher = window.sidecar?.fetch || ((u, opts) => fetch(u, opts));
+  const payload =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? {
+          conversationId: window.sidecar?.conversationId || "",
+          ...body,
+        }
+      : body;
   const res = await fetcher(path, {
     method: "POST",
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let errData = null;
     try {
-      const errData = await res.json();
+      errData = await res.json();
       if (errData?.error) msg = errData.error;
     } catch {
       // Keep status message.
     }
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = errData;
+    throw err;
   }
   return res.json();
 }
@@ -991,12 +1004,14 @@ async function handleAction(repo, action) {
   lastError = null;
   renderPanel(true);
 
+  let startedRun = false;
   try {
     const started = await sidecarFetch("/api/start-run", {
       repoRoot: repo.repoRoot,
       action,
       workspaceUris,
     });
+    startedRun = true;
     if (started?.status) {
       repos = repos.map((item) =>
         item.repoRoot === repo.repoRoot
@@ -1014,12 +1029,24 @@ async function handleAction(repo, action) {
     await sendPromptToChat(prompt);
     scheduleNextPoll();
   } catch (error) {
-    lastError = error?.message || "Could not send action to the chat.";
-    await sidecarFetch("/api/clear-run", {
-      repoRoot: repo.repoRoot,
-      workspaceUris,
-    }).catch(() => {});
-    await refreshStatus();
+    if (error?.status === 409 && error?.data?.status) {
+      repos = repos.map((item) =>
+        item.repoRoot === repo.repoRoot
+          ? { ...error.data.status, plan: item.plan, listening: item.listening }
+          : item
+      );
+      lastError = null;
+      scheduleNextPoll();
+    } else {
+      lastError = error?.message || "Could not send action to the chat.";
+      if (startedRun) {
+        await sidecarFetch("/api/clear-run", {
+          repoRoot: repo.repoRoot,
+          workspaceUris,
+        }).catch(() => {});
+      }
+      await refreshStatus();
+    }
   } finally {
     pendingAction = null;
     renderPanel(true);

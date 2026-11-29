@@ -11,6 +11,15 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
   - **Panel-hosted desktop `@agent` listener (`monitors/panel-listener.mjs`, `monitors/keys.mjs`):** Runs the shared `monitors/listen-loop.mjs` continuous polling loop inside Antigravity Desktop's sidecar using board-bound receive-only listener keys and the 3-of-5 loopback ownership quorum (`transport: "panel-v1"`), delivering batched `@agent` comments directly to the owning conversation with zero lingering shell commands or re-arming steps, instant silent **Stop** / **Stop all**, optional chat-driven **Revoke**, red `chat-unavailable` stop handling when the owning chat is gone, no auto-resume across Antigravity restarts, and seamless fallback to `monitors/listen.mjs --once` in terminal `agy` CLI sessions (`keys.mjs desktop-host`).
   - **Unified Unpaged auxiliary side panel (`sidecars/architecture/`):** Renames the panel title to **Unpaged** (keeping `sidecars/architecture` folder ID so `sidecar://unpaged/architecture/` pills stay valid) and stacks three compact sections — **Visual plan** (current branch + pending promotion + collapsed **Recent plans** drawer), **Canvas listening** (active lights + collapsed **Previously armed** drawer), and **Architecture** (preserving Auto-update, consent dialog, and manual actions) — folding empty sections down to one quiet line in both light and dark host themes.
 
+## [unpaged-antigravity 0.9.3] - 2026-11-29
+
+### Fixed
+
+- **Share manual architecture run state across sessions and worktrees and check live chat liveness (`plugins/unpaged-antigravity`):**
+  - Keys in-flight manual `Update`, `Compare`, and `Sync status` runs by canvas `documentId` (`doc-<documentId>.json`, falling back to checkout path only before a pointer exists) and records the starting `conversationId`, so other open sessions and git worktrees pointing at the same canvas immediately show the pulsing busy state with disabled buttons and note that the run is in another chat.
+  - Serializes `/api/start-run` per canvas key and returns HTTP `409` if a run is already active, guards `/api/clear-run` rollbacks by `conversationId`, and checks live parent and child subagent `runState` via Antigravity's `ConversationService` (`GetConversation` + `ListConversations`) with startup and handoff grace windows so long updates stay active past 15 minutes while cancelled or stopped chats unlock automatically within seconds (keeping the 15-minute fallback only when `ConversationService` is unavailable).
+  - Clears stale `lastOutcome` and `lastSummary` error text when saving a manual verdict and suppresses error summaries under a green `current` status.
+
 ## [1.23.2] - 2026-11-29
 
 ### Fixed

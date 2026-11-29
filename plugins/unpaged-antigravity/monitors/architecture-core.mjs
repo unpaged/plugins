@@ -9,6 +9,9 @@ export const RUN_DIR_RELATIVE = ".gemini/unpaged/architecture/runs";
 export const STALE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
 export const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 export const SYNC_TIMEOUT_MS = 2 * 60 * 1000;
+export const VERIFIED_RUN_MAX_MS = 2 * 60 * 60 * 1000;
+export const RUN_START_GRACE_MS = 20 * 1000;
+export const RUN_IDLE_SETTLE_MS = 15 * 1000;
 export const SIDECAR_PILL_URL = "sidecar://unpaged/architecture/";
 export const CHECKED_PREFIX = "**Checked:**";
 export const BEHIND_PREFIX = "**Behind since:**";
@@ -20,6 +23,7 @@ export const RUN_ACTIONS = Object.freeze(["compare", "update", "create", "sync"]
 const DAY_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const COMMIT_SHAPE = /^[0-9a-f]{7,40}$/;
 const SKIP_PATTERN_SHAPE = /^[A-Za-z0-9._\-\/*?\[\]!@+]+$/;
+const SAFE_CONVERSATION_ID_SHAPE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MONTHS = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
 
 export function boardUrlFor(documentId) {
@@ -113,6 +117,12 @@ export function normalizeVerdict(raw, expectedDocumentId = null) {
   };
 }
 
+export function validConversationId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return SAFE_CONVERSATION_ID_SHAPE.test(trimmed) ? trimmed : null;
+}
+
 export function normalizeRunRecord(raw) {
   let parsed;
   try {
@@ -128,26 +138,49 @@ export function normalizeRunRecord(raw) {
   const startedAt = typeof parsed.startedAt === "string" ? parsed.startedAt : "";
   const startedMs = Date.parse(startedAt);
   if (!Number.isFinite(startedMs)) return null;
-  return {
+  const documentId = isDocumentId(parsed.documentId) ? String(parsed.documentId).trim() : null;
+  const conversationId = validConversationId(parsed.conversationId);
+  const record = {
     action,
     repoRoot,
     startedAt: new Date(startedMs).toISOString(),
   };
+  if (documentId) record.documentId = documentId;
+  if (conversationId) record.conversationId = conversationId;
+  return record;
 }
 
-export function isRunActive(runRecord, verdict, nowMs = Date.now()) {
+export function isRunInOtherSession(runRecord, { repoRoot = null, conversationId = null } = {}) {
+  if (!runRecord) return false;
+  const viewerConv = validConversationId(conversationId);
+  const runConv = validConversationId(runRecord.conversationId);
+  if (viewerConv && runConv) {
+    return viewerConv !== runConv;
+  }
+  const cleanViewerRoot = typeof repoRoot === "string" ? repoRoot.trim() : "";
+  const cleanRunRoot = typeof runRecord.repoRoot === "string" ? runRecord.repoRoot.trim() : "";
+  if (cleanViewerRoot && cleanRunRoot) {
+    return cleanViewerRoot !== cleanRunRoot;
+  }
+  return false;
+}
+
+export function isRunActive(runRecord, verdict, nowMs = Date.now(), { liveness = null } = {}) {
   if (!runRecord) return false;
   const startedMs = Date.parse(runRecord.startedAt);
   if (!Number.isFinite(startedMs)) return false;
-  const timeoutMs = runRecord.action === "sync" ? SYNC_TIMEOUT_MS : RUN_TIMEOUT_MS;
-  if (nowMs - startedMs >= timeoutMs) return false;
   if (verdict?.reportedAt) {
     const reportedMs = Date.parse(verdict.reportedAt);
     if (Number.isFinite(reportedMs) && reportedMs > startedMs) {
       return false;
     }
   }
-  return true;
+  if (liveness === "ended") return false;
+  if (liveness === "running") {
+    return nowMs - startedMs < VERIFIED_RUN_MAX_MS;
+  }
+  const timeoutMs = runRecord.action === "sync" ? SYNC_TIMEOUT_MS : RUN_TIMEOUT_MS;
+  return nowMs - startedMs < timeoutMs;
 }
 
 export function verdictFromDocument(documentId, value) {
@@ -202,8 +235,8 @@ export function verdictFromDocument(documentId, value) {
   };
 }
 
-export function shownState(pointer, verdict, runRecord, nowMs = Date.now(), autoState = null) {
-  if (isRunActive(runRecord, verdict, nowMs)) return "comparing";
+export function shownState(pointer, verdict, runRecord, nowMs = Date.now(), autoState = null, { liveness = null } = {}) {
+  if (isRunActive(runRecord, verdict, nowMs, { liveness })) return "comparing";
   if (pointer && autoState?.running) return "comparing";
   if (!pointer) return "none";
   if (autoState?.autoUpdate && autoState?.error?.kind === "actionable") return "attention";
@@ -285,27 +318,36 @@ export function describeStatus(status, nowMs = Date.now()) {
         detail: `Quiet locked-down run (${ownerLabel}) · Active chat stays untouched.`,
       };
     }
+    const inOtherSession = Boolean(status?.activeRunInOtherSession);
+    const otherFolder = inOtherSession
+      ? sanitizeRepoLabel(String(activeRun?.repoRoot || "").split(/[\\/]/).filter(Boolean).pop() || "")
+      : "";
+    const currentFolder = sanitizeRepoLabel(status?.repoName || "");
+    const otherSessionDetail =
+      otherFolder && otherFolder !== currentFolder
+        ? `Running in another chat (${otherFolder}).`
+        : "Running in another chat.";
     if (activeRun?.action === "sync") {
       return {
         headline: "Checking canvas status…",
-        detail: "Reading the last check date from Unpaged in your open chat.",
+        detail: inOtherSession ? otherSessionDetail : "Reading the last check date from Unpaged in your open chat.",
       };
     }
     if (activeRun?.action === "update") {
       return {
         headline: "Updating canvas…",
-        detail: "Re-checking claims and updating cards in your open chat.",
+        detail: inOtherSession ? otherSessionDetail : "Re-checking claims and updating cards in your open chat.",
       };
     }
     if (activeRun?.action === "create") {
       return {
         headline: "Creating architecture canvas…",
-        detail: "Reading the code and drawing the overview in your open chat.",
+        detail: inOtherSession ? otherSessionDetail : "Reading the code and drawing the overview in your open chat.",
       };
     }
     return {
       headline: "Comparing with code…",
-      detail: "Running a clean-slate check in your open chat.",
+      detail: inOtherSession ? otherSessionDetail : "Running a clean-slate check in your open chat.",
     };
   }
   if (shown === "attention") {
@@ -378,8 +420,12 @@ export function describeStatus(status, nowMs = Date.now()) {
           : checked
             ? `Checked ${checked}`
             : "Up to date when last compared";
+  const hasHealthyAutoSummary =
+    Boolean(auto?.autoUpdate && auto?.lastSummary) &&
+    auto?.lastOutcome !== "attention_needed" &&
+    auto?.lastOutcome !== "transient_retry";
   const detail =
-    auto?.autoUpdate && auto?.lastSummary
+    hasHealthyAutoSummary
       ? auto.lastSummary
       : verdict?.commit
         ? `${checked ? `Up to date on ${checked}` : "Up to date"} at commit ${verdict.commit}`

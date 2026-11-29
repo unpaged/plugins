@@ -12,6 +12,7 @@ import { KEY_DIR_RELATIVE } from "../../monitors/listen-core.mjs";
 import { upsertRepoPlan } from "../../monitors/plan-state.mjs";
 import {
   createArchitectureSidecarServer,
+  createConversationLivenessChecker,
   createDefaultAgentApi,
   parseFileWorkspaceUris,
 } from "./app.mjs";
@@ -355,6 +356,13 @@ test("/api/start-run distinguishes workspace repos sharing the same folder name 
       assert.ok(dataB.prompt.includes(canonicalPath(repoB)));
       assert.ok(!dataB.prompt.includes(canonicalPath(repoA)));
 
+      const clearB = await fetch(`${base}/api/clear-run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" },
+        body: JSON.stringify({ repoRoot: repoB, workspaceUris }),
+      });
+      assert.equal(clearB.status, 200);
+
       const syncB = await fetch(`${base}/api/start-run`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" },
@@ -564,6 +572,252 @@ test("panel.css supports both light and dark host themes for Auto-update switch,
   assert.ok(css.includes("prefers-reduced-motion: reduce"));
 });
 
+test("sidecar shares manual run state across worktrees, returns 409 on concurrent start, and clears when chat ends", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const wtA = join(dir, "unpaged");
+    const wtB = join(dir, "feature-wt");
+    for (const wt of [wtA, wtB]) {
+      await mkdir(join(wt, ".git"), { recursive: true });
+      await mkdir(join(wt, ".unpaged"), { recursive: true });
+      await writeFile(join(wt, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "unpaged" }), "utf8");
+    }
+
+    let nowMs = Date.parse("2026-11-29T18:00:00Z");
+    const now = () => nowMs;
+    await saveVerdictForRepo(
+      wtA,
+      { documentId: DOC_1, state: "behind", checkedAt: "2026-11-29", behindSince: "2026-11-09", commit: "abcdef1" },
+      { homeDir, now }
+    );
+
+    let livenessAnswer = "running";
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "secret-token",
+      preloadJs: "// preload\n",
+      homeDir,
+      now,
+      enableScheduler: false,
+      enableListenerWatcher: false,
+      writeRuntimeFile: false,
+      checkRunLiveness: async () => livenessAnswer,
+    });
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" };
+    const wsA = [pathToFileURL(wtA).href];
+    const wsB = [pathToFileURL(wtB).href];
+    try {
+      nowMs += 1000;
+      const startA = await fetch(`${base}/api/start-run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: wtA, action: "update", workspaceUris: wsA, conversationId: "conv-a" }),
+      });
+      assert.equal(startA.status, 200);
+      const startAData = await startA.json();
+      assert.equal(startAData.status.shown, "comparing");
+      assert.equal(startAData.status.activeRunInOtherSession, false);
+
+      // Session B on a second worktree sees the active run immediately.
+      const statusBRes = await fetch(`${base}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris: wsB, conversationId: "conv-b" }),
+      });
+      assert.equal(statusBRes.status, 200);
+      const statusBData = await statusBRes.json();
+      assert.equal(statusBData.repos[0].shown, "comparing");
+      assert.equal(statusBData.repos[0].activeRunInOtherSession, true);
+      assert.equal(statusBData.repos[0].detail, "Running in another chat (unpaged).");
+
+      // Session B attempting to start another run receives 409 with the active status.
+      const startB = await fetch(`${base}/api/start-run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: wtB, action: "update", workspaceUris: wsB, conversationId: "conv-b" }),
+      });
+      assert.equal(startB.status, 409);
+      const startBData = await startB.json();
+      assert.equal(startBData.alreadyRunning, true);
+      assert.equal(startBData.status.shown, "comparing");
+
+      // Session B calling /api/clear-run cannot clear Session A's run.
+      const wrongClear = await fetch(`${base}/api/clear-run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: wtB, workspaceUris: wsB, conversationId: "conv-b" }),
+      });
+      assert.equal(wrongClear.status, 200);
+      assert.equal((await wrongClear.json()).status.shown, "comparing");
+
+      // Even 25 minutes later, while liveness reports running, both sessions stay in comparing.
+      nowMs += 25 * 60 * 1000;
+      const longStatus = await fetch(`${base}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris: wsB, conversationId: "conv-b" }),
+      });
+      assert.equal((await longStatus.json()).repos[0].shown, "comparing");
+
+      // Once liveness reports the chat ended, /api/status clears the run and unlocks the panel.
+      livenessAnswer = "ended";
+      const endedStatus = await fetch(`${base}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris: wsB, conversationId: "conv-b" }),
+      });
+      const endedData = await endedStatus.json();
+      assert.equal(endedData.repos[0].shown, "behind");
+      assert.equal(endedData.repos[0].activeRun, null);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+test("createConversationLivenessChecker tracks parent and subagent runState with startup and handoff grace", async () => {
+  let nowMs = Date.parse("2026-11-29T18:00:00Z");
+  const now = () => nowMs;
+  const startedAt = new Date(nowMs).toISOString();
+  const runRecord = { action: "update", repoRoot: "/tmp/repo", conversationId: "conv-1", startedAt };
+
+  let getResp = { ok: true, status: 200, body: { id: "conv-1", state: { runState: "RUN_STATE_RUNNING", updateTime: startedAt } } };
+  let listResp = { ok: true, status: 200, body: { conversations: [] } };
+
+  const checker = createConversationLivenessChecker({
+    lsAddress: "127.0.0.1:56001",
+    csrfToken: "csrf-secret",
+    now,
+    cacheMs: 0,
+    fetchFn: async (url, init) => {
+      assert.equal(init.headers["Connect-Protocol-Version"], "1");
+      assert.equal(init.headers["x-antigravity-csrf-token"], "csrf-secret");
+      const target = String(url).endsWith("/GetConversation") ? getResp : listResp;
+      return {
+        ok: target.ok,
+        status: target.status,
+        json: async () => {
+          if (target.rawError) throw new SyntaxError("Unexpected token 4");
+          return target.body;
+        },
+      };
+    },
+  });
+
+  // 1. Parent running -> running.
+  assert.equal(await checker(runRecord), "running");
+
+  // 2. Parent idle inside 20s startup grace -> running.
+  nowMs += 10_000;
+  getResp = { ok: true, status: 200, body: { id: "conv-1", state: { runState: "RUN_STATE_IDLE", updateTime: startedAt } } };
+  assert.equal(await checker(runRecord), "running");
+
+  // 3. Past startup grace, parent idle while verifier subagent is running -> running.
+  nowMs += 20_000;
+  listResp = {
+    ok: true,
+    status: 200,
+    body: {
+      conversations: [
+        { id: "sub-1", state: { runState: "RUN_STATE_RUNNING", updateTime: new Date(nowMs).toISOString() } },
+      ],
+    },
+  };
+  assert.equal(await checker(runRecord), "running");
+
+  // 4. Subagent just went idle 5s ago (< 15s handoff settle grace) -> still running.
+  const subFinishedAt = new Date(nowMs).toISOString();
+  nowMs += 5_000;
+  listResp = {
+    ok: true,
+    status: 200,
+    body: {
+      conversations: [
+        { id: "sub-1", state: { runState: "RUN_STATE_IDLE", updateTime: subFinishedAt } },
+      ],
+    },
+  };
+  assert.equal(await checker(runRecord), "running");
+
+  // 5. 20s quiet after both parent and subagent went idle -> ended.
+  nowMs += 15_000;
+  assert.equal(await checker(runRecord), "ended");
+
+  // 6. Deleted conversation (Connect 404 with code "not_found") -> ended even within startup grace.
+  getResp = { ok: false, status: 404, body: { code: "not_found", message: "conversation not found" } };
+  assert.equal(
+    await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
+    "ended"
+  );
+
+  // 7. Plain-text / unknown-procedure 404 (no Connect "not_found" code) -> null (keeps 15m fallback).
+  getResp = { ok: false, status: 404, body: null, rawError: true };
+  assert.equal(
+    await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
+    null
+  );
+  getResp = { ok: false, status: 404, body: { code: "unimplemented", message: "unknown procedure" } };
+  assert.equal(
+    await checker({ ...runRecord, startedAt: new Date(nowMs).toISOString() }),
+    null
+  );
+
+  // 8. Server 500 error -> null (unknown; falls back to RUN_TIMEOUT_MS).
+  getResp = { ok: false, status: 500, body: {} };
+  assert.equal(await checker(runRecord), null);
+});
+
+test("sidecar returns HTTP 500 without crashing when /api/start-run cannot write the run file", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(homeDir, { recursive: true });
+    // Block ~/.gemini with a regular file so writeAtomicJson fails with ENOTDIR/EEXIST.
+    await writeFile(join(homeDir, ".gemini"), "not-a-directory", "utf8");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "secret-token",
+      preloadJs: "// preload\n",
+      homeDir,
+      enableScheduler: false,
+      enableListenerWatcher: false,
+      writeRuntimeFile: false,
+      checkRunLiveness: null,
+    });
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" };
+    const workspaceUris = [pathToFileURL(repo).href];
+    try {
+      const startRes = await fetch(`${base}/api/start-run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repoRoot: repo, action: "update", workspaceUris, conversationId: "conv-1" }),
+      });
+      assert.equal(startRes.status, 500);
+
+      // Server must stay healthy and continue serving /api/status after the failed start-run.
+      const statusRes = await fetch(`${base}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+      });
+      assert.equal(statusRes.status, 200);
+      const statusData = await statusRes.json();
+      assert.equal(statusData.repos.length, 1);
+      assert.equal(statusData.repos[0].shown, "unknown");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 test("unified sidecar exposes plan & listening state on /api/status and enforces auth on /api/plan/action and /api/listen/*", async () => {
   await withTempDir(async (dir) => {
     const homeDir = join(dir, "home");
@@ -609,6 +863,7 @@ test("unified sidecar exposes plan & listening state on /api/status and enforces
       enableScheduler: false,
       enableListenerWatcher: false,
       writeRuntimeFile: false,
+      checkRunLiveness: null,
       agentApi: {
         async sendMessage() {
           return { success: true };

@@ -23,19 +23,23 @@ import {
   RUN_ACTIONS,
   RUN_DIR_RELATIVE,
   VERDICT_DIR_RELATIVE,
+  VERIFIED_RUN_MAX_MS,
   actionPrompt,
   availableActions,
   boardUrlFor,
   describeStatus,
   isRunActive,
+  isRunInOtherSession,
   lightColor,
   needsAttention,
   normalizeRunRecord,
   normalizeVerdict,
   parseArchitecturePointer,
   shownState,
+  validConversationId,
   verdictFromDocument,
 } from "./architecture-core.mjs";
+import { isDocumentId } from "./listen-core.mjs";
 import {
   extractDocumentVerdict,
   validCommit,
@@ -86,6 +90,104 @@ export function runKeyForRepo(repoRoot) {
   return createHash("sha256").update(canonicalPath(repoRoot)).digest("hex");
 }
 
+export function runKeyForCanvas(documentId) {
+  return isDocumentId(documentId) ? `doc-${String(documentId).trim()}` : null;
+}
+
+async function readPointerBestEffort(repoRoot, fs) {
+  if (!fs || typeof fs.readFile !== "function") return null;
+  try {
+    const rawPointer = await fs.readFile(join(repoRoot, POINTER_RELATIVE), "utf8");
+    if (Buffer.byteLength(rawPointer, "utf8") > MAX_POINTER_BYTES) return null;
+    return parseArchitecturePointer(rawPointer);
+  } catch {
+    return null;
+  }
+}
+
+async function removeRunFileIfOwned(
+  filePath,
+  { fs, expectedConversationId = null, expectedStartedAt = null } = {}
+) {
+  if (!fs || typeof fs.rm !== "function") return false;
+  const cleanExpected = validConversationId(expectedConversationId);
+  const cleanStartedAt = typeof expectedStartedAt === "string" && expectedStartedAt.trim() ? expectedStartedAt.trim() : null;
+  if ((cleanExpected || cleanStartedAt) && typeof fs.readFile === "function") {
+    try {
+      const raw = await fs.readFile(filePath, "utf8");
+      if (Buffer.byteLength(raw, "utf8") <= MAX_VERDICT_BYTES) {
+        const parsed = normalizeRunRecord(raw);
+        if (cleanExpected && parsed && parsed.conversationId !== cleanExpected) {
+          return false;
+        }
+        if (cleanStartedAt && parsed && parsed.startedAt !== cleanStartedAt) {
+          return false;
+        }
+      }
+    } catch (error) {
+      if (error?.code === "ENOENT") return false;
+    }
+  }
+  await fs.rm(filePath, { force: true }).catch(() => {});
+  return true;
+}
+
+async function readActiveRunForRepo({
+  runDir,
+  pointer,
+  repoRoot,
+  verdict,
+  nowMs,
+  fs,
+  checkRunLiveness = null,
+}) {
+  const keys = [];
+  const canvasKey = pointer ? runKeyForCanvas(pointer.documentId) : null;
+  if (canvasKey) keys.push(canvasKey);
+  keys.push(runKeyForRepo(repoRoot));
+  for (const key of keys) {
+    const filePath = join(runDir, `${key}.json`);
+    let rawRun;
+    try {
+      rawRun = await fs.readFile(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    if (Buffer.byteLength(rawRun, "utf8") > MAX_VERDICT_BYTES) continue;
+    const parsedRun = normalizeRunRecord(rawRun);
+    if (!parsedRun) continue;
+    const startedMs = Date.parse(parsedRun.startedAt);
+    if (!Number.isFinite(startedMs) || nowMs - startedMs >= VERIFIED_RUN_MAX_MS) continue;
+    if (verdict?.reportedAt) {
+      const reportedMs = Date.parse(verdict.reportedAt);
+      if (Number.isFinite(reportedMs) && reportedMs > startedMs) continue;
+    }
+    let liveness = null;
+    if (typeof checkRunLiveness === "function" && parsedRun.conversationId) {
+      try {
+        const probed = await checkRunLiveness(parsedRun);
+        if (probed === "running" || probed === "ended") {
+          liveness = probed;
+        }
+      } catch {
+        liveness = null;
+      }
+    }
+    if (liveness === "ended") {
+      await removeRunFileIfOwned(filePath, {
+        fs,
+        expectedConversationId: parsedRun.conversationId,
+        expectedStartedAt: parsedRun.startedAt,
+      });
+      continue;
+    }
+    if (isRunActive(parsedRun, verdict, nowMs, { liveness })) {
+      return { activeRun: parsedRun, liveness };
+    }
+  }
+  return { activeRun: null, liveness: null };
+}
+
 export async function findRepositoryRoot(startDir, fs = { access }) {
   if (typeof startDir !== "string" || !startDir.trim()) return null;
   let folder = resolve(startDir);
@@ -122,8 +224,10 @@ export async function readRepositoryStatus(
   targetPath,
   {
     homeDir = homedir(),
-    fs = { access, readFile },
+    fs = { access, readFile, rm },
     now = () => Date.now(),
+    conversationId = null,
+    checkRunLiveness = null,
   } = {}
 ) {
   const nowMs = now();
@@ -212,19 +316,23 @@ export async function readRepositoryStatus(
     };
   }
 
-  let activeRun = null;
-  const repoKey = runKeyForRepo(repoRoot);
-  try {
-    const rawRun = await fs.readFile(join(runDir, `${repoKey}.json`), "utf8");
-    const parsedRun = normalizeRunRecord(rawRun);
-    if (isRunActive(parsedRun, verdict, nowMs)) {
-      activeRun = parsedRun;
-    }
-  } catch {
-    activeRun = null;
-  }
+  const { activeRun, liveness: activeRunLiveness } = await readActiveRunForRepo({
+    runDir,
+    pointer,
+    repoRoot,
+    verdict,
+    nowMs,
+    fs,
+    checkRunLiveness,
+  });
+  const activeRunInOtherSession = activeRun
+    ? isRunInOtherSession(
+        { ...activeRun, repoRoot: canonicalPath(activeRun.repoRoot) },
+        { repoRoot: canonicalPath(repoRoot), conversationId }
+      )
+    : false;
 
-  const shown = shownState(pointer, verdict, activeRun, nowMs, auto);
+  const shown = shownState(pointer, verdict, activeRun, nowMs, auto, { liveness: activeRunLiveness });
   const title = verdict?.title || pointer?.title || repoName;
   const statusObj = {
     isGitRepo: true,
@@ -237,6 +345,7 @@ export async function readRepositoryStatus(
     pointerInvalid,
     verdict,
     activeRun,
+    activeRunInOtherSession,
     auto,
     shown,
     color: lightColor(shown),
@@ -292,6 +401,7 @@ export async function saveVerdictForRepo(
     fs,
     pid,
   });
+  await fs.rm(join(runDir, `${runKeyForCanvas(pointer.documentId)}.json`), { force: true }).catch(() => {});
   await fs.rm(join(runDir, `${runKeyForRepo(repoRoot)}.json`), { force: true }).catch(() => {});
 
   const baseInfo = saved.commit
@@ -320,6 +430,7 @@ export async function saveVerdictForRepo(
     pointer.documentId,
     (current) => {
       const nowIso = new Date(now()).toISOString();
+      const clearManualRecovery = clearError && saved.state !== "lost";
       const next = {
         ...current,
         title: saved.title || current.title,
@@ -329,7 +440,9 @@ export async function saveVerdictForRepo(
           mergeBase: resolvedMergeBase,
         },
         lastCheckedAt: nowIso,
-        error: clearError && saved.state !== "lost" ? null : current.error,
+        error: clearManualRecovery ? null : current.error,
+        lastOutcome: clearManualRecovery ? null : current.lastOutcome,
+        lastSummary: clearManualRecovery ? null : current.lastSummary,
       };
       if (saved.state === "current" && baseInfo?.isOnDefaultBranch && baseInfo.fullCommit) {
         next.lastCheckedDefaultCommit = baseInfo.fullCommit;
@@ -417,9 +530,12 @@ export async function recordRunStart(
   action,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, writeFile },
+    fs = { access, mkdir, readFile, rename, rm, writeFile },
     now = () => Date.now(),
     pid = process.pid,
+    conversationId = null,
+    rejectIfRunning = false,
+    checkRunLiveness = null,
   } = {}
 ) {
   const cleanAction = typeof action === "string" ? action.trim() : "";
@@ -430,19 +546,46 @@ export async function recordRunStart(
   if (!repoRoot) {
     return { ok: false, error: "not inside a git repository" };
   }
-  const before = await readRepositoryStatus(repoRoot, { homeDir, fs, now });
+  const cleanConversationId = validConversationId(conversationId);
+  const before = await readRepositoryStatus(repoRoot, {
+    homeDir,
+    fs,
+    now,
+    conversationId: cleanConversationId,
+    checkRunLiveness,
+  });
+  if (rejectIfRunning && before.shown === "comparing") {
+    return {
+      ok: false,
+      alreadyRunning: true,
+      status: before,
+      error: "An architecture check or update is already running for this canvas.",
+    };
+  }
+  const canonicalRoot = canonicalPath(repoRoot);
   const record = {
     action: cleanAction,
-    repoRoot,
+    repoRoot: canonicalRoot,
     startedAt: new Date(now()).toISOString(),
   };
+  if (before.documentId) {
+    record.documentId = before.documentId;
+  }
+  if (cleanConversationId) {
+    record.conversationId = cleanConversationId;
+  }
   const { unpagedRoot, runDir } = pathsFor(homeDir);
-  await writeAtomicJson(unpagedRoot, runDir, join(runDir, `${runKeyForRepo(repoRoot)}.json`), record, {
+  const runKey = before.documentId ? runKeyForCanvas(before.documentId) : runKeyForRepo(canonicalRoot);
+  await writeAtomicJson(unpagedRoot, runDir, join(runDir, `${runKey}.json`), record, {
     fs,
     pid,
   });
-  const after = await readRepositoryStatus(repoRoot, { homeDir, fs, now });
-  const canonicalRoot = canonicalPath(repoRoot);
+  const after = await readRepositoryStatus(repoRoot, {
+    homeDir,
+    fs,
+    now,
+    conversationId: cleanConversationId,
+  });
   const prompt = actionPrompt(cleanAction, {
     repoName: before.repoName || basename(repoRoot),
     repoRoot: canonicalRoot,
@@ -455,7 +598,8 @@ export async function clearRunState(
   targetPath,
   {
     homeDir = homedir(),
-    fs = { access, rm },
+    fs = { access, readFile, rm },
+    conversationId = null,
   } = {}
 ) {
   const repoRoot = await findRepositoryRoot(targetPath, fs);
@@ -463,8 +607,20 @@ export async function clearRunState(
     return { ok: false, error: "not inside a git repository" };
   }
   const { runDir } = pathsFor(homeDir);
-  await fs.rm(join(runDir, `${runKeyForRepo(repoRoot)}.json`), { force: true });
-  return { ok: true, repoRoot };
+  const pointer = await readPointerBestEffort(repoRoot, fs);
+  const keys = [];
+  const canvasKey = pointer ? runKeyForCanvas(pointer.documentId) : null;
+  if (canvasKey) keys.push(canvasKey);
+  keys.push(runKeyForRepo(repoRoot));
+  let cleared = false;
+  for (const key of keys) {
+    const removed = await removeRunFileIfOwned(join(runDir, `${key}.json`), {
+      fs,
+      expectedConversationId: conversationId,
+    });
+    if (removed) cleared = true;
+  }
+  return { ok: true, repoRoot, cleared };
 }
 
 async function runCli() {
