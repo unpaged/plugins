@@ -3,10 +3,16 @@ import test from "node:test";
 import { createConnection, createServer } from "node:net";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHmac, randomBytes } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acquireMonitorOwnership, ownershipPorts, probeMonitorOwnership } from "./ownership.mjs";
+import { dirname, join } from "node:path";
+import {
+  acquireMonitorOwnership,
+  ownershipPorts,
+  probeMonitorOwnership,
+  stopMonitorOwnership,
+} from "./ownership.mjs";
 import { STATUS_DIR_RELATIVE } from "./listen-core.mjs";
 
 const DOCUMENT = "11111111-1111-4111-8111-111111111111";
@@ -249,4 +255,185 @@ test("controlled EACCES and EADDRNOTAVAIL bind failures skip candidates and reta
   assert.ok(owner);
   assert.deepEqual(attempted, f.ports);
   assert.equal(JSON.parse(await readFile(f.path, "utf8")).port, f.ports[2]);
+});
+
+test("stopMonitorOwnership uses authenticated shutdown without invoking onTakeover and honors expectedOwnerId", async (t) => {
+  const f = await fixture(t);
+  let takeovers = 0;
+  let shutdowns = 0;
+  let owner;
+  owner = await f.claim({
+    onTakeover: () => { takeovers += 1; },
+    onShutdown: () => {
+      shutdowns += 1;
+      void owner.release();
+    },
+  });
+  assert.ok(owner);
+
+  // Wrong expectedOwnerId must leave the live owner untouched.
+  const mismatched = await stopMonitorOwnership({
+    home: f.home,
+    documentId: DOCUMENT,
+    ports: f.ports,
+    expectedOwnerId: "0".repeat(64),
+    timeoutMs: 500,
+  });
+  assert.equal(mismatched, false);
+  assert.equal(shutdowns, 0);
+  assert.equal(takeovers, 0);
+  assert.deepEqual(
+    await probeMonitorOwnership({ home: f.home, documentId: DOCUMENT, ports: f.ports }),
+    { pid: process.pid, ownerId: owner.ownerId }
+  );
+
+  // Matching expectedOwnerId shuts down silently and waits for ports to close.
+  const stopped = await stopMonitorOwnership({
+    home: f.home,
+    documentId: DOCUMENT,
+    ports: f.ports,
+    expectedOwnerId: owner.ownerId,
+    timeoutMs: 1000,
+  });
+  assert.equal(stopped, true);
+  assert.equal(shutdowns, 1);
+  assert.equal(takeovers, 0);
+  assert.equal(await probeMonitorOwnership({ home: f.home, documentId: DOCUMENT, ports: f.ports }), null);
+});
+
+test("stopMonitorOwnership legacy fallback authenticates before POSIX SIGTERM or Windows stop, and never signals unverified owners", async (t) => {
+  const f = await fixture(t);
+  const { createHash } = await import("node:crypto");
+  const { realpath } = await import("node:fs/promises");
+  const canonicalHome = await realpath(f.home);
+  const scope = createHash("sha256")
+    .update(JSON.stringify([canonicalHome, STATUS_DIR_RELATIVE, DOCUMENT]))
+    .digest("hex");
+  const capability = randomBytes(32).toString("hex");
+  const hmac = (text) => createHmac("sha256", capability).update(text).digest("hex");
+
+  // Helper that mimics a pre-0.10.1 control server (knows hello + stop, destroys socket on shutdown).
+  async function startLegacyServer(port, onStop) {
+    const sockets = new Set();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => socket.destroy());
+      let buf = "";
+      let challenge = null;
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl < 0) return;
+          const msg = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (!challenge) {
+            challenge = msg.challenge;
+            socket.write(`${JSON.stringify({ scope, proof: hmac(`server:${challenge}`) })}\n`);
+          } else if (msg.op === "stop" && msg.proof === hmac(`stop:${challenge}`)) {
+            socket.end(`${JSON.stringify({ stopping: true })}\n`);
+            onStop();
+            return;
+          } else {
+            socket.destroy();
+            return;
+          }
+        }
+      });
+    });
+    server.listen({ host: "127.0.0.1", port, exclusive: true });
+    await once(server, "listening");
+    const stopServer = () => new Promise((resolve) => {
+      if (!server.listening) { resolve(); return; }
+      server.close(() => resolve());
+      for (const s of sockets) s.destroy();
+    });
+    return { server, stopServer };
+  }
+
+  const fakeRemotePid = process.pid + 100000;
+  await mkdir(dirname(f.path), { recursive: true, mode: 0o700 });
+
+  // 1. POSIX fallback: rejects shutdown, verifies HMAC via hello, sends SIGTERM to owner.pid.
+  let legacyStopCalls = 0;
+  const srv1 = await startLegacyServer(f.ports[0], () => { legacyStopCalls += 1; });
+  t.after(() => srv1.stopServer());
+  await writeFile(
+    f.path,
+    JSON.stringify({ version: 1, scope, port: f.ports[0], pid: fakeRemotePid, capability }),
+    { mode: 0o600 }
+  );
+  const signals = [];
+  const posixStopped = await stopMonitorOwnership({
+    home: f.home,
+    documentId: DOCUMENT,
+    ports: f.ports,
+    platform: "darwin",
+    timeoutMs: 1000,
+    signalProcess: (pid, sig) => {
+      signals.push({ pid, sig });
+      void srv1.stopServer();
+    },
+  });
+  assert.equal(posixStopped, true);
+  assert.deepEqual(signals, [{ pid: fakeRemotePid, sig: "SIGTERM" }]);
+  assert.equal(legacyStopCalls, 0);
+
+  // 2. Windows fallback: uses authenticated `stop` and never calls signalProcess.
+  let winStopCalls = 0;
+  let srv2;
+  srv2 = await startLegacyServer(f.ports[1], () => {
+    winStopCalls += 1;
+    void srv2.stopServer();
+  });
+  t.after(() => srv2.stopServer());
+  await writeFile(
+    f.path,
+    JSON.stringify({ version: 1, scope, port: f.ports[1], pid: fakeRemotePid, capability }),
+    { mode: 0o600 }
+  );
+  const winSignals = [];
+  const winStopped = await stopMonitorOwnership({
+    home: f.home,
+    documentId: DOCUMENT,
+    ports: f.ports,
+    platform: "win32",
+    timeoutMs: 1000,
+    signalProcess: (pid, sig) => { winSignals.push({ pid, sig }); },
+  });
+  assert.equal(winStopped, true);
+  assert.equal(winStopCalls, 1);
+  assert.deepEqual(winSignals, []);
+
+  // 3. Unauthenticated/foreign port: never calls signalProcess even on POSIX.
+  const foreignSockets = new Set();
+  const foreign = await occupy(f.ports[2], (socket) => {
+    foreignSockets.add(socket);
+    socket.on("close", () => foreignSockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+    socket.resume();
+    socket.end('{"scope":"wrong"}\n');
+  });
+  t.after(() => new Promise((resolve) => {
+    if (!foreign.listening) { resolve(); return; }
+    foreign.close(() => resolve());
+    for (const s of foreignSockets) s.destroy();
+  }));
+  await writeFile(
+    f.path,
+    JSON.stringify({ version: 1, scope, port: f.ports[2], pid: fakeRemotePid, capability }),
+    { mode: 0o600 }
+  );
+  const badSignals = [];
+  const rejected = await stopMonitorOwnership({
+    home: f.home,
+    documentId: DOCUMENT,
+    ports: f.ports,
+    platform: "darwin",
+    timeoutMs: 300,
+    signalProcess: (pid, sig) => { badSignals.push({ pid, sig }); },
+  });
+  assert.equal(rejected, false);
+  assert.deepEqual(badSignals, []);
 });

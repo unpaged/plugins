@@ -82,6 +82,7 @@ export async function runMonitor(documentId, options = {}) {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   const onTakeover = () => controller.abort(LOCAL_SUPERSEDED);
+  const onShutdown = () => controller.abort();
   if (options.signal?.aborted) controller.abort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
   let ownership;
@@ -91,6 +92,7 @@ export async function runMonitor(documentId, options = {}) {
       documentId,
       signal: controller.signal,
       onTakeover,
+      onShutdown,
       timeoutMs: options.ownershipTimeoutMs ?? 20_000,
     });
     if (!ownership) return { reason: "ownership-unavailable" };

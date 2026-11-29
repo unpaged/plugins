@@ -788,7 +788,7 @@ export function createArchitectureSidecarServer({
             ? await resolveGitRepoContext(authorizedRoot).catch(() => null)
             : null;
           if (body.all === true) {
-            await listeners.stopAll();
+            await listeners.stopAll({ includeExternal: true });
           } else {
             const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
             if (!isDocumentId(documentId)) {
