@@ -10,6 +10,7 @@ import {
   RUN_TIMEOUT_MS,
   STALE_AFTER_MS,
   SYNC_TIMEOUT_MS,
+  VERIFIED_RUN_MAX_MS,
   actionPrompt,
   availableActions,
   dayLabel,
@@ -980,4 +981,165 @@ test("every Antigravity architecture skill, reference, and rule stays strictly u
     const bytes = Buffer.byteLength(content, "utf8");
     assert.ok(bytes < 24_000, `${rel} is ${bytes} bytes (must be < 24,000)`);
   }
+});
+
+test("manual runs share state across worktrees by canvas id, respect live liveness checks, and clear stale error summaries on report", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const wtA = join(dir, "unpaged");
+    const wtB = join(dir, "canvas_listening_arch");
+    for (const wt of [wtA, wtB]) {
+      await mkdir(join(wt, ".git"), { recursive: true });
+      await mkdir(join(wt, ".unpaged"), { recursive: true });
+      await writeFile(join(wt, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "unpaged" }), "utf8");
+    }
+
+    let nowMs = Date.parse("2026-11-29T18:00:00Z");
+    const now = () => nowMs;
+
+    await saveVerdictForRepo(
+      wtA,
+      { documentId: DOC_1, state: "behind", checkedAt: "2026-11-29", behindSince: "2026-11-09", commit: "abcdef1" },
+      { homeDir, now }
+    );
+    await setAutoUpdatePreference(DOC_1, { enabled: true }, { homeDir, now });
+    await updateSharedState(
+      DOC_1,
+      (cur) => ({
+        ...cur,
+        lastOutcome: "attention_needed",
+        lastSummary: "Your Unpaged sign-in expired. Sign in to resume automatic background updates.",
+        error: {
+          kind: "actionable",
+          code: "auth_expired",
+          message: "Your Unpaged sign-in expired.",
+          at: new Date(nowMs).toISOString(),
+          retryAfter: null,
+          consecutiveFailures: 1,
+        },
+      }),
+      { homeDir, now }
+    );
+
+    // Start manual update in worktree A from conv-a.
+    nowMs += 1000;
+    const started = await recordRunStart(wtA, "update", {
+      homeDir,
+      now,
+      conversationId: "conv-a",
+      rejectIfRunning: true,
+    });
+    assert.equal(started.ok, true);
+    assert.equal(started.status.shown, "comparing");
+    assert.equal(started.status.activeRunInOtherSession, false);
+    assert.match(started.status.detail, /open chat/i);
+
+    // Worktree B (conv-b) sees the exact same in-flight run with other-session copy.
+    const statusB = await readRepositoryStatus(wtB, { homeDir, now, conversationId: "conv-b" });
+    assert.equal(statusB.shown, "comparing");
+    assert.equal(statusB.color, "yellow");
+    assert.equal(statusB.activeRunInOtherSession, true);
+    assert.deepEqual(statusB.actions, []);
+    assert.equal(statusB.headline, "Updating canvas…");
+    assert.equal(statusB.detail, "Running in another chat (unpaged).");
+
+    // Another chat (conv-c) in the SAME folder sees "Running in another chat." without duplicating the folder name.
+    const statusSameFolderOtherChat = await readRepositoryStatus(wtA, { homeDir, now, conversationId: "conv-c" });
+    assert.equal(statusSameFolderOtherChat.shown, "comparing");
+    assert.equal(statusSameFolderOtherChat.activeRunInOtherSession, true);
+    assert.equal(statusSameFolderOtherChat.detail, "Running in another chat.");
+
+    // Duplicate start from worktree B is rejected when rejectIfRunning is set.
+    const dupStart = await recordRunStart(wtB, "update", {
+      homeDir,
+      now,
+      conversationId: "conv-b",
+      rejectIfRunning: true,
+    });
+    assert.equal(dupStart.ok, false);
+    assert.equal(dupStart.alreadyRunning, true);
+    assert.equal(dupStart.status.shown, "comparing");
+
+    // A different conversation cannot clear Session A's run.
+    const wrongClear = await clearRunState(wtB, { homeDir, conversationId: "conv-b" });
+    assert.equal(wrongClear.ok, true);
+    assert.equal(wrongClear.cleared, false);
+    assert.equal((await readRepositoryStatus(wtB, { homeDir, now, conversationId: "conv-b" })).shown, "comparing");
+
+    // Live liveness check keeps a long run (> 15m) active while the chat is still running.
+    nowMs += RUN_TIMEOUT_MS + 10 * 60 * 1000;
+    const stillRunning = await readRepositoryStatus(wtB, {
+      homeDir,
+      now,
+      conversationId: "conv-b",
+      checkRunLiveness: async () => "running",
+    });
+    assert.equal(stillRunning.shown, "comparing");
+    assert.equal(stillRunning.activeRunInOtherSession, true);
+
+    // Without liveness confirmation, the 15-minute fallback expires the run.
+    const fallbackExpired = await readRepositoryStatus(wtB, {
+      homeDir,
+      now,
+      conversationId: "conv-b",
+      checkRunLiveness: async () => null,
+    });
+    assert.notEqual(fallbackExpired.shown, "comparing");
+
+    // Absolute ceiling (VERIFIED_RUN_MAX_MS) still caps even a running liveness response.
+    const pastCeiling = await readRepositoryStatus(wtB, {
+      homeDir,
+      now: () => nowMs + VERIFIED_RUN_MAX_MS,
+      conversationId: "conv-b",
+      checkRunLiveness: async () => "running",
+    });
+    assert.notEqual(pastCeiling.shown, "comparing");
+
+    // When liveness confirms the chat ended, the run file is removed immediately.
+    nowMs = Date.parse("2026-11-29T18:02:00Z");
+    const endedStatus = await readRepositoryStatus(wtB, {
+      homeDir,
+      now,
+      conversationId: "conv-b",
+      checkRunLiveness: async () => "ended",
+    });
+    assert.notEqual(endedStatus.shown, "comparing");
+    assert.equal(endedStatus.activeRun, null);
+    // Subsequent unprobed read confirms the run file was actually cleaned up.
+    assert.equal((await readRepositoryStatus(wtA, { homeDir, now, conversationId: "conv-a" })).activeRun, null);
+
+    // Start again, then save a manual green verdict: both worktrees settle AND stale error summary is cleared.
+    const restarted = await recordRunStart(wtA, "update", { homeDir, now, conversationId: "conv-a", rejectIfRunning: true });
+    assert.equal(restarted.ok, true);
+    nowMs += 5000;
+    const reported = await saveVerdictForRepo(
+      wtA,
+      { documentId: DOC_1, state: "current", checkedAt: "2026-11-29", commit: "fedcba9" },
+      { homeDir, now }
+    );
+    assert.equal(reported.ok, true);
+
+    const settledB = await readRepositoryStatus(wtB, { homeDir, now, conversationId: "conv-b" });
+    assert.equal(settledB.shown, "current");
+    assert.equal(settledB.color, "green");
+    assert.equal(settledB.activeRun, null);
+    assert.equal(settledB.headline, "Checked today");
+    assert.doesNotMatch(settledB.detail, /sign-in expired/i);
+    assert.match(settledB.detail, /fedcba9/);
+
+    // Even if an older shared state still has an attention_needed summary, describeStatus hides it on green current.
+    const cleanDesc = describeStatus(
+      {
+        shown: "current",
+        verdict: { state: "current", checkedAt: "2026-11-29", commit: "fedcba9" },
+        auto: {
+          autoUpdate: true,
+          lastOutcome: "attention_needed",
+          lastSummary: "Your Unpaged sign-in expired.",
+        },
+      },
+      nowMs
+    );
+    assert.doesNotMatch(cleanDesc.detail, /sign-in expired/i);
+  });
 });
