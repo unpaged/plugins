@@ -206,7 +206,7 @@ export function shownState(pointer, verdict, runRecord, nowMs = Date.now(), auto
   if (isRunActive(runRecord, verdict, nowMs)) return "comparing";
   if (pointer && autoState?.running) return "comparing";
   if (!pointer) return "none";
-  if (autoState?.error?.kind === "actionable") return "attention";
+  if (autoState?.autoUpdate && autoState?.error?.kind === "actionable") return "attention";
   if (!verdict) return "unknown";
   if (verdict.state === "lost") return "lost";
   const checked = dayMs(verdict.checkedAt);

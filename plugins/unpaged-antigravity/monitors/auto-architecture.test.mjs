@@ -2178,6 +2178,43 @@ test("blobless sparse clone (scalar layout) stops with actionable error without 
     const nextRes = await runAutoArchitectureSync(sparsePartial, { homeDir });
     assert.equal(nextRes.ok, true);
     assert.equal(nextRes.outcome, "paused_actionable_error");
+
+    // Turning Auto-update off clears the actionable error record so the line does not stay red.
+    await setAutoUpdatePreference(DOC_1, { enabled: false, title: "mono" }, { homeDir });
+    const afterDisable = await readSharedState(DOC_1, { homeDir });
+    assert.equal(afterDisable?.autoUpdate, false);
+    assert.equal(afterDisable?.error, null);
+
+    // CLI `enable` refuses a blobless sparse clone with a clear stderr message and keeps autoUpdate off.
+    const enableAttempt = spawnSync(process.execPath, [SYNC_CLI_PATH, "enable", sparsePartial, "--by", "create"], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+    });
+    assert.equal(enableAttempt.status, 1);
+    assert.match(enableAttempt.stderr, /Auto-update needs a full clone/i);
+    assert.equal((await readSharedState(DOC_1, { homeDir }))?.autoUpdate, false);
+  });
+});
+
+test("execGitRaw decodes large multi-byte UTF-8 diffs across chunk boundaries without U+FFFD replacement characters", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    // Write a ~240 KB file of 3-byte CJK characters so stdout crosses multiple pipe chunks.
+    const cjkLine = "// アーキテクチャ設計メモ：漢字テスト確認用コメント行\n";
+    await writeFile(join(seedDir, "src", "cjk.ts"), cjkLine.repeat(3000), "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: add CJK comments 漢字");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir }
+    );
+    const prep = await runAutoArchitectureSync(cloneDir, { homeDir, immediate: true });
+    assert.equal(prep.outcome, "prepared");
+    assert.equal(prep.diff.patchPreview.includes("\uFFFD"), false, "UTF-8 output must never contain U+FFFD corruption");
+    assert.ok(prep.diff.patchPreview.includes("アーキテクチャ設計メモ"));
   });
 });
 

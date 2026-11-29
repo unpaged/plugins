@@ -40,7 +40,7 @@ import {
   extractDocumentVerdict,
   validCommit,
 } from "./auto-architecture-core.mjs";
-import { resolveMergeBaseWithDefault } from "./auto-architecture-git.mjs";
+import { isPartialSparseClone, resolveMergeBaseWithDefault } from "./auto-architecture-git.mjs";
 import {
   readCanvasLock,
   readSharedState,
@@ -305,6 +305,8 @@ export async function saveVerdictForRepo(
       : null;
   const resolvedMergeBase = validCommit(mergeBase) || validCommit(rawMergeBase) || baseInfo?.mergeBase || null;
 
+  const canEnableAuto = enableAuto && !(await isPartialSparseClone(repoRoot).catch(() => false));
+
   // Mirror manual verdicts (and Create's automatic Auto-update opt-in) into
   // ~/.unpaged/architecture/repos/<documentId>.json so Claude Code and
   // Antigravity share the exact same state.
@@ -327,7 +329,7 @@ export async function saveVerdictForRepo(
         next.lastCheckedDefaultCommit = baseInfo.fullCommit;
         next.lastSeenDefaultCommit = baseInfo.fullCommit;
       }
-      if (enableAuto) {
+      if (canEnableAuto) {
         next.autoUpdate = true;
         next.consentedAt = current.consentedAt || nowIso;
         next.consentedBy = current.consentedBy || consentedBy;
@@ -338,7 +340,7 @@ export async function saveVerdictForRepo(
     { homeDir, now, pid, defaults: { title: saved.title, defaultBranch: baseInfo?.defaultBranch || null } }
   ).catch(() => {});
 
-  return { ok: true, verdict: saved, repoRoot, autoEnabled: Boolean(enableAuto) };
+  return { ok: true, verdict: saved, repoRoot, autoEnabled: Boolean(canEnableAuto) };
 }
 
 export async function saveVerdictFromDocumentForRepo(

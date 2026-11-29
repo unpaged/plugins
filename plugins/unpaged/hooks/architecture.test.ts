@@ -872,4 +872,96 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     const enableCall = w.calls.process.find(p => p.argv.includes('enable'))
     expect(enableCall?.argv).toEqual(expect.arrayContaining(['--commit', 'def5678', '--merge-base', '0123abc']))
   })
+
+  test('turning Auto-update off clears actionable attention and stays green across SessionStart resume', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { HOME: '/home/dev' },
+    })
+    repo(on, w)
+    const sharedPath = `/home/dev/.unpaged/architecture/repos/${ARCH}.json`
+    w.files.set(
+      sharedPath,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: {
+          kind: 'actionable',
+          code: 'partial_sparse_clone',
+          message: 'Auto-update needs a full clone (paused in blobless sparse clone to avoid downloading the whole repository).',
+          at: '2026-11-09T00:00:00Z',
+          retryAfter: null,
+          consecutiveFailures: 1,
+        },
+      }),
+    )
+
+    await start($, w, l => l?.state === 'attention')
+
+    // Press `a: auto off`; even if shared state still holds an old error with autoUpdate: false,
+    // loadAutoSnapshot and setAutoUpdate must leave the line out of attention and stay green across resume.
+    await press($, 'arch-auto')
+    await until(() => w.calls.process.some(p => p.argv.includes('disable')))
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: false, attentionMessage: null }))
+
+    w.files.set(
+      sharedPath,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: false,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict(),
+        error: {
+          kind: 'actionable',
+          code: 'partial_sparse_clone',
+          message: 'Auto-update needs a full clone (paused in blobless sparse clone to avoid downloading the whole repository).',
+          at: '2026-11-09T00:00:00Z',
+          retryAfter: null,
+          consecutiveFailures: 1,
+        },
+      }),
+    )
+
+    await $.classic.SessionStart({ source: 'resume' } as never)
+    await until(() => w.calls.architecture?.state === 'current')
+    expect(w.calls.architecture).toEqual(
+      expect.objectContaining({ state: 'current', autoUpdate: false, attentionMessage: null }),
+    )
+  })
+
+  test('enabling Auto-update surfaces stderr refusal reason in toast and keeps Auto-update off', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03', 'compared at def5678 (base 0123abc) on 2026-11-08'),
+      env: { HOME: '/home/dev' },
+      enableError: 'Auto-update needs a full clone (blobless sparse clones are not supported).\n',
+    })
+    repo(on, w)
+    await start($, w, l => l?.state === 'current')
+
+    await press($, 'arch-auto')
+    const pane = await $.ui.mount({
+      plugin: 'unpaged',
+      surface: 'terminal',
+      component: 'Pane',
+      props: paneProps('Auto-update Architecture'),
+      requestId: 'unpaged-auto-consent',
+    })
+    await pane.press({ key: 'confirm-auto' })
+    await until(() => w.calls.toasts.some(t => t.includes('Auto-update needs a full clone')))
+    await pane.unmount()
+
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: false }))
+  })
 })

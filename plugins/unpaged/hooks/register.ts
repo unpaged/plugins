@@ -1168,7 +1168,8 @@ async function loadAutoSnapshot(
           autoUpdate: Boolean(parsed.autoUpdate),
           autoConsented: Boolean(parsed.consentedAt) || auto.autoConsented,
           defaultBranch: text(parsed.defaultBranch) || auto.defaultBranch,
-          attentionMessage: parsed.error?.kind === 'actionable' ? text(parsed.error.message) || null : null,
+          attentionMessage:
+            parsed.autoUpdate && parsed.error?.kind === 'actionable' ? text(parsed.error.message) || null : null,
         }
         if (parsed.verdict && isVerdictState(parsed.verdict.state)) {
           sharedVerdict = {
@@ -1276,12 +1277,15 @@ async function setAutoUpdate(
             .catch(() => null)
         : null
     if (!ran || ran.exitCode !== 0) {
+      const detail = text(ran?.stderr).replace(/[\r\n]+/g, ' ').trim()
       const reason =
         ran?.exitCode === 127
           ? 'Could not turn on Auto-update: Node.js 22 or newer is required on PATH.'
           : !home || !root
             ? 'Could not turn on Auto-update: repository root or home directory is unavailable.'
-            : 'Could not turn on Auto-update: background sync script failed.'
+            : detail
+              ? `Could not turn on Auto-update: ${detail}`
+              : 'Could not turn on Auto-update: background sync script failed.'
       currentAuto = { ...currentAuto, autoUpdate: false, running: false }
       if (!comparing) {
         await update($, light, () => lightFrom(found, verdict, currentAuto))
@@ -1304,7 +1308,7 @@ async function setAutoUpdate(
     ...currentAuto,
     autoUpdate: enabled,
     autoConsented: enabled ? true : currentAuto.autoConsented,
-    attentionMessage: enabled ? null : currentAuto.attentionMessage,
+    attentionMessage: null,
   }
   currentAuto = nextAuto
   await $.store

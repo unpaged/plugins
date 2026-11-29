@@ -1062,6 +1062,12 @@ async function runCli() {
         process.stderr.write(`auto-architecture-sync enable: missing ${POINTER_RELATIVE}\n`);
         return 1;
       }
+      if (await isPartialSparseClone(repoRoot)) {
+        process.stderr.write(
+          "Auto-update needs a full clone (blobless sparse clones such as scalar clone or git clone --filter=blob:none --sparse are not supported).\n"
+        );
+        return 1;
+      }
       const { verdict, fullCommit, defaultBranch } = await resolveSeedVerdict(repoRoot, pointer, flags);
       const saved = await setAutoUpdatePreference(pointer.documentId, {
         enabled: true,

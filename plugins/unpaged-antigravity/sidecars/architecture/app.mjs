@@ -21,6 +21,7 @@ import {
   recordRunStart,
 } from "../../monitors/architecture.mjs";
 import { PERIODIC_CHECK_MS } from "../../monitors/auto-architecture-core.mjs";
+import { isPartialSparseClone } from "../../monitors/auto-architecture-git.mjs";
 import {
   setAutoUpdatePreference,
   updateSharedState,
@@ -475,6 +476,13 @@ export function createArchitectureSidecarServer({
             return;
           }
           const enabled = Boolean(body.enabled);
+          if (enabled && (await isPartialSparseClone(authorizedRoot).catch(() => false))) {
+            sendJson(res, 400, {
+              error:
+                "Auto-update needs a full clone (blobless sparse clones such as scalar clone or git clone --filter=blob:none --sparse are not supported).",
+            });
+            return;
+          }
           await setAutoUpdatePreference(
             pointer.documentId,
             {

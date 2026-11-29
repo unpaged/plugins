@@ -187,6 +187,7 @@ export async function setAutoUpdatePreference(
         if (clearError) next.error = null;
       } else {
         next.pending = null;
+        next.error = null;
       }
       const normalizedVerdict = verdict ? normalizeVerdictPayload({ ...verdict, reportedAt: verdict.reportedAt || nowIso }) : null;
       if (normalizedVerdict) {

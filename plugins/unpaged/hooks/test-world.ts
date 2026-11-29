@@ -50,6 +50,8 @@ export function world(
     noHostname?: boolean
     /** Simulate Node.js missing from PATH (auto-architecture-sync exits 127). */
     noNode?: boolean
+    /** Simulate auto-architecture-sync `enable` failing with exit 1 and this stderr message. */
+    enableError?: string
     /** The rules on document_get: allowed lets the plugin read the architecture canvas's date note at session start; `ask` (the default) leaves it unread. */
     docRule?: 'allow' | 'ask' | 'deny'
     /** What document_get answers: the whiteboard, or an error saying it is not found. */
@@ -148,11 +150,15 @@ export function world(
   on('process.run', (_$, e) => {
     const argv = [...e.argv]
     calls.process.push({ argv, stdin: e.init?.stdin })
-    const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    const ok = (stdout: string, exitCode = 0, stderr = '') => ({
+      value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+    })
     if (argv[0] === 'hostname') return settings.noHostname ? ok('', 127) : ok('testbox.local\n')
     if (argv[0] === 'uname' && argv[1] === '-n') return ok('linuxbox\n')
     if (argv[0] === 'node' && argv[1]?.endsWith('auto-architecture-sync.mjs')) {
-      return settings.noNode ? ok('', 127) : ok('{"ok":true}\n', 0)
+      if (settings.noNode) return ok('', 127)
+      if (settings.enableError && argv.includes('enable')) return ok('', 1, settings.enableError)
+      return ok('{"ok":true}\n', 0)
     }
     return ok('', 127)
   })

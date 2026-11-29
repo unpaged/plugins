@@ -118,8 +118,8 @@ function execGitRaw(
     let settled = false;
     let timedOut = false;
     let maxBufferExceeded = false;
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    const stderrChunks = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timeoutTimer = null;
@@ -142,6 +142,10 @@ function execGitRaw(
       }
     }
 
+    function decodeChunks(chunks) {
+      return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "";
+    }
+
     function finish(result) {
       if (settled) return;
       settled = true;
@@ -162,7 +166,7 @@ function execGitRaw(
         terminate("maxBuffer");
         return;
       }
-      stdout += buf.toString("utf8");
+      stdoutChunks.push(buf);
     });
 
     child.stderr?.on("data", (chunk) => {
@@ -172,10 +176,12 @@ function execGitRaw(
         terminate("maxBuffer");
         return;
       }
-      stderr += buf.toString("utf8");
+      stderrChunks.push(buf);
     });
 
     child.on("error", (error) => {
+      const stdout = decodeChunks(stdoutChunks);
+      const stderr = decodeChunks(stderrChunks);
       finish({
         ok: false,
         code: typeof error.code === "number" ? error.code : 1,
@@ -186,6 +192,8 @@ function execGitRaw(
     });
 
     child.on("close", (code, signal) => {
+      const stdout = decodeChunks(stdoutChunks);
+      const stderr = decodeChunks(stderrChunks);
       const ok = !timedOut && !maxBufferExceeded && code === 0 && !signal;
       finish({
         ok,
