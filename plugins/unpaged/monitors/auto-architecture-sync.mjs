@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_COALESCE_MS,
   EXTEND_COALESCE_MS,
+  FETCH_TIMEOUT_BACKOFF_MS,
   MAX_COALESCE_MS,
   POINTER_RELATIVE,
   VERDICT_STATES,
@@ -182,6 +183,36 @@ export async function runAutoArchitectureSync(
   }
 
   const fetched = await quietFetchFn(repoRoot, { gitRunner, skipRemote: skipRemoteFetch });
+  if (fetched.fetchTimedOut) {
+    const prevFailures = state.error?.kind === "transient" ? state.error.consecutiveFailures : 0;
+    const consecutiveFailures = prevFailures + 1;
+    const errorRecord = {
+      kind: "transient",
+      code: "git_fetch_timeout",
+      message: "Background git fetch timed out",
+      at: new Date(now()).toISOString(),
+      retryAfter: computeTransientRetryAt(consecutiveFailures, now(), FETCH_TIMEOUT_BACKOFF_MS),
+      consecutiveFailures,
+    };
+    await updateSharedState(
+      documentId,
+      (cur) => ({
+        ...cur,
+        lastOutcome: "transient_retry",
+        lastSummary: errorRecord.message,
+        error: errorRecord,
+      }),
+      { homeDir, now, pid }
+    ).catch(() => {});
+    return {
+      ok: false,
+      outcome: "transient_error",
+      documentId,
+      repoRoot,
+      fetched,
+      error: errorRecord,
+    };
+  }
   if (!fetched.ok || !fetched.targetCommit) {
     return {
       ok: true,
@@ -200,10 +231,15 @@ export async function runAutoArchitectureSync(
     (await isCommitAlreadyCovered(repoRoot, state.lastCheckedDefaultCommit, targetCommit, { gitRunner })) ||
     (await isCommitAlreadyCovered(repoRoot, state.verdict?.commit, targetCommit, { gitRunner }));
   if (locallyCovered) {
-    if (state.pending) {
+    if (state.pending || state.error?.code === "git_fetch_timeout") {
       await updateSharedState(
         documentId,
-        (cur) => ({ ...cur, pending: null, defaultBranch: fetched.branchName || cur.defaultBranch }),
+        (cur) => ({
+          ...cur,
+          pending: null,
+          error: cur.error?.code === "git_fetch_timeout" ? null : cur.error,
+          defaultBranch: fetched.branchName || cur.defaultBranch,
+        }),
         { homeDir, now, pid }
       );
     }

@@ -27,6 +27,8 @@ import {
 } from "./auto-architecture-store.mjs";
 
 const DEFAULT_GIT_TIMEOUT_MS = 15_000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 3 * 60 * 1000;
+const WORKTREE_ADD_TIMEOUT_MS = 60_000;
 const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const DEFAULT_SSH_NON_INTERACTIVE = "ssh -o BatchMode=yes -o ConnectTimeout=10";
 const CORE_SSH_CACHE_TTL_MS = 30_000;
@@ -310,7 +312,12 @@ export async function resolveDefaultBranch(
  */
 export async function quietRemoteFetch(
   repoRoot,
-  { gitRunner = runGit, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, skipRemote = false } = {}
+  {
+    gitRunner = runGit,
+    timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+    fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    skipRemote = false,
+  } = {}
 ) {
   let info = await resolveDefaultBranch(repoRoot, {
     gitRunner,
@@ -319,26 +326,30 @@ export async function quietRemoteFetch(
   });
   let fetched = false;
   let offlineOrAuthSkipped = false;
+  let fetchTimedOut = false;
 
   if (!skipRemote && info?.hasOrigin && info.branchName) {
     const refspec = `+refs/heads/${info.branchName}:refs/remotes/origin/${info.branchName}`;
     // Use --no-recurse-submodules so background checks contact only `origin`
-    // (never submodule remotes) and --no-write-fetch-head (Git 2.29+) so they
-    // never overwrite the engineer's .git/FETCH_HEAD. Fall back once without
-    // --no-write-fetch-head on Git < 2.29 (exit 129).
+    // (never submodule remotes), --no-write-fetch-head (Git 2.29+) so they
+    // never overwrite the engineer's .git/FETCH_HEAD, and a dedicated multi-
+    // minute timeout so slow links or large packs finish instead of leaking
+    // tmp_pack_* files every tick. Fall back once without --no-write-fetch-head
+    // on Git < 2.29 (exit 129).
     let fetchRes = await gitRunner(
       repoRoot,
       ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", refspec],
-      { timeoutMs }
+      { timeoutMs: fetchTimeoutMs }
     );
     if (
       !fetchRes.ok &&
+      !fetchRes.timedOut &&
       (fetchRes.code === 129 || /unknown option|no-write-fetch-head/i.test(fetchRes.stderr || ""))
     ) {
       fetchRes = await gitRunner(
         repoRoot,
         ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", refspec],
-        { timeoutMs }
+        { timeoutMs: fetchTimeoutMs }
       );
     }
     if (fetchRes.ok) {
@@ -352,6 +363,9 @@ export async function quietRemoteFetch(
       if (refreshed) info = refreshed;
     } else {
       offlineOrAuthSkipped = true;
+      if (fetchRes.timedOut) {
+        fetchTimedOut = true;
+      }
     }
   }
 
@@ -360,6 +374,7 @@ export async function quietRemoteFetch(
       ok: false,
       fetched,
       offlineOrAuthSkipped,
+      fetchTimedOut,
       branchName: null,
       targetRef: null,
       targetCommit: null,
@@ -397,6 +412,7 @@ export async function quietRemoteFetch(
       ok: false,
       fetched,
       offlineOrAuthSkipped,
+      fetchTimedOut,
       branchName: info.branchName,
       targetRef: chosenRef,
       targetCommit: null,
@@ -410,6 +426,7 @@ export async function quietRemoteFetch(
     ok: true,
     fetched,
     offlineOrAuthSkipped,
+    fetchTimedOut,
     branchName: info.branchName,
     targetRef: chosenRef,
     targetCommit,
@@ -852,19 +869,27 @@ export async function createCleanCheckout(
     );
   }
 
-  const addRes = await gitRunner(repoRoot, [
-    "-c",
-    `core.hooksPath=${emptyHooksDir}`,
-    ...filterDisableArgs,
-    "-c",
-    "submodule.recurse=false",
-    "worktree",
-    "add",
-    "--detach",
-    "--quiet",
-    worktreePath,
-    fullTarget,
-  ]);
+  const addRes = await gitRunner(
+    repoRoot,
+    [
+      "-c",
+      `core.hooksPath=${emptyHooksDir}`,
+      ...filterDisableArgs,
+      "-c",
+      "submodule.recurse=false",
+      "-c",
+      "core.sparseCheckout=false",
+      "-c",
+      "core.fsmonitor=false",
+      "worktree",
+      "add",
+      "--detach",
+      "--quiet",
+      worktreePath,
+      fullTarget,
+    ],
+    { timeoutMs: WORKTREE_ADD_TIMEOUT_MS }
+  );
   if (!addRes.ok) {
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
     await removeOwnedWorktreeAdminEntry(repoRoot, worktreePath, worktreesDir, { gitRunner }).catch(() => {});
@@ -878,7 +903,7 @@ export async function createCleanCheckout(
   async function cleanup() {
     if (cleaned) return;
     cleaned = true;
-    const rmRes = await gitRunner(repoRoot, ["worktree", "remove", "--force", worktreePath]).catch(() => ({ ok: false }));
+    const rmRes = await gitRunner(repoRoot, ["-c", "core.fsmonitor=false", "worktree", "remove", "--force", worktreePath]).catch(() => ({ ok: false }));
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
     if (!rmRes?.ok) {
       await removeOwnedWorktreeAdminEntry(repoRoot, worktreePath, worktreesDir, { gitRunner }).catch(() => {});
@@ -936,7 +961,14 @@ export async function sweepOrphanWorktrees({
 
     const wtPath = join(worktreesDir, dirName);
     if (typeof meta?.repoRoot === "string" && meta.repoRoot.trim()) {
-      const rmRes = await gitRunner(meta.repoRoot, ["worktree", "remove", "--force", wtPath]).catch(() => ({ ok: false }));
+      const rmRes = await gitRunner(meta.repoRoot, [
+        "-c",
+        "core.fsmonitor=false",
+        "worktree",
+        "remove",
+        "--force",
+        wtPath,
+      ]).catch(() => ({ ok: false }));
       await rm(wtPath, { recursive: true, force: true }).catch(() => {});
       if (!rmRes?.ok) {
         await removeOwnedWorktreeAdminEntry(meta.repoRoot, wtPath, worktreesDir, { gitRunner }).catch(() => {});

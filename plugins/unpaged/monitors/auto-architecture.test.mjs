@@ -40,6 +40,7 @@ import {
   sharedArchitecturePaths,
 } from "./auto-architecture-store.mjs";
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   createCleanCheckout,
   nonInteractiveGitEnv,
   quietRemoteFetch,
@@ -1974,6 +1975,122 @@ test("turning Auto-update off aborts an in-progress run cleanly without recordin
     assert.equal(finalState?.error, null, "stopping on opt-out must NOT write a transient error record");
     const lockAfter = await readCanvasLock(DOC_1, { homeDir });
     assert.equal(lockAfter.locked, false, "lock must be released immediately");
+  });
+});
+
+test("quietRemoteFetch uses a multi-minute fetch timeout and backs off after a timed-out fetch", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    let clockMs = Date.parse("2026-11-29T03:00:00.000Z");
+    const now = () => clockMs;
+    await setAutoUpdatePreference(
+      DOC_1,
+      { enabled: true, consentedBy: "consent", title: "demo-app", lastCheckedDefaultCommit: baseCommit },
+      { homeDir, now }
+    );
+
+    const fetchTimeoutsSeen = [];
+    let shouldTimeOut = true;
+    const stubGitRunner = async (_cwd, args, opts = {}) => {
+      if (args[0] === "remote") return { ok: true, code: 0, stdout: "origin\n", stderr: "" };
+      if (args[0] === "symbolic-ref") return { ok: true, code: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      if (args[0] === "fetch") {
+        fetchTimeoutsSeen.push(opts.timeoutMs);
+        if (shouldTimeOut) {
+          return { ok: false, code: 1, timedOut: true, stdout: "", stderr: "timed out" };
+        }
+        return { ok: true, code: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (args[0] === "rev-parse" && args.includes("--short")) {
+        return { ok: true, code: 0, stdout: `${baseCommit.slice(0, 7)}\n`, stderr: "" };
+      }
+      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${baseCommit}\n`, stderr: "" };
+      return { ok: false, code: 1, stdout: "", stderr: "" };
+    };
+
+    // 1. Timed-out fetch gets the multi-minute timeout and records a transient backoff instead of returning already_up_to_date.
+    const first = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
+    assert.equal(first.ok, false);
+    assert.equal(first.outcome, "transient_error");
+    assert.equal(first.error?.code, "git_fetch_timeout");
+    assert.equal(fetchTimeoutsSeen.length, 1);
+    assert.equal(fetchTimeoutsSeen[0], DEFAULT_FETCH_TIMEOUT_MS);
+    assert.ok(fetchTimeoutsSeen[0] >= 120_000, "background git fetch timeout must allow multi-minute packs");
+
+    // 2. A second check 5 minutes later (next periodic tick, still inside 15m fetch-timeout backoff) must NOT run git fetch again.
+    clockMs += 5 * 60 * 1000;
+    const second = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
+    assert.equal(second.ok, true);
+    assert.equal(second.outcome, "backoff_waiting");
+    assert.equal(fetchTimeoutsSeen.length, 1, "must not re-run git fetch while timeout backoff is active");
+
+    // 3. After the 15-minute backoff expires, fetch runs again and clears the git_fetch_timeout error.
+    shouldTimeOut = false;
+    clockMs += 11 * 60 * 1000;
+    const third = await runAutoArchitectureSync(cloneDir, { homeDir, now, gitRunner: stubGitRunner });
+    assert.equal(third.ok, true);
+    assert.equal(third.outcome, "already_up_to_date");
+    assert.equal(fetchTimeoutsSeen.length, 2);
+    const settledState = await readSharedState(DOC_1, { homeDir });
+    assert.equal(settledState?.error, null);
+  });
+});
+
+test("createCleanCheckout creates a full temp worktree from a sparse-checkout clone without modifying the user's sparse clone", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    const cloneDir = join(dir, "sparse-clone");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedDir, { recursive: true });
+    git(originDir, "init", "--bare", "--initial-branch=main");
+    git(seedDir, "init", "--initial-branch=main");
+    git(seedDir, "remote", "add", "origin", originDir);
+
+    await mkdir(join(seedDir, ".unpaged"), { recursive: true });
+    await mkdir(join(seedDir, "services", "api"), { recursive: true });
+    await mkdir(join(seedDir, "services", "billing"), { recursive: true });
+    await mkdir(join(seedDir, "web"), { recursive: true });
+    await writeFile(join(seedDir, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_1, title: "mono" }), "utf8");
+    await writeFile(join(seedDir, "services", "api", "index.ts"), "export const api = 1;\n", "utf8");
+    await writeFile(join(seedDir, "services", "billing", "charge.ts"), "export const charge = 1;\n", "utf8");
+    await writeFile(join(seedDir, "web", "app.tsx"), "export const App = () => null;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "chore: initial monorepo");
+    git(seedDir, "push", "--quiet", "-u", "origin", "main");
+    const headSha = git(seedDir, "rev-parse", "HEAD");
+
+    git(dir, "clone", "--quiet", originDir, cloneDir);
+    git(cloneDir, "sparse-checkout", "set", "services/api", ".unpaged");
+
+    let cloneHasBilling = true;
+    try {
+      await access(join(cloneDir, "services", "billing", "charge.ts"));
+    } catch {
+      cloneHasBilling = false;
+    }
+    assert.equal(cloneHasBilling, false, "user clone should start sparse");
+
+    const checkout = await createCleanCheckout(cloneDir, headSha, { homeDir, documentId: DOC_1 });
+    try {
+      const billingText = await readFile(join(checkout.path, "services", "billing", "charge.ts"), "utf8");
+      const webText = await readFile(join(checkout.path, "web", "app.tsx"), "utf8");
+      assert.ok(billingText.includes("charge = 1"), "temp worktree must contain services/billing files");
+      assert.ok(webText.includes("App"), "temp worktree must contain web files");
+    } finally {
+      await checkout.cleanup();
+    }
+
+    // Verify user's own clone stayed sparse.
+    let cloneHasBillingAfter = true;
+    try {
+      await access(join(cloneDir, "services", "billing", "charge.ts"));
+    } catch {
+      cloneHasBillingAfter = false;
+    }
+    assert.equal(cloneHasBillingAfter, false, "user's sparse checkout must remain untouched");
   });
 });
 

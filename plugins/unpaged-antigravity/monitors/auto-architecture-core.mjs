@@ -24,6 +24,11 @@ export const TRANSIENT_BACKOFF_MS = Object.freeze([
   10 * 60_000,
   30 * 60_000,
 ]);
+export const FETCH_TIMEOUT_BACKOFF_MS = Object.freeze([
+  15 * 60_000,
+  30 * 60_000,
+  60 * 60_000,
+]);
 
 export const DEFAULT_SKIP_PATTERNS = Object.freeze([
   "**/*.spec.*",
@@ -59,6 +64,7 @@ export const TRANSIENT_ERROR_CODES = Object.freeze([
   "network",
   "rate_limited",
   "timeout",
+  "git_fetch_timeout",
   "server_error",
   "worker_failed",
 ]);
@@ -497,10 +503,11 @@ export function computeCoalesceWindow({
   return { pending, readyToRun: nowMs >= extendedMs, waitMs: Math.max(0, extendedMs - nowMs) };
 }
 
-export function computeTransientRetryAt(consecutiveFailures, nowMs = Date.now()) {
+export function computeTransientRetryAt(consecutiveFailures, nowMs = Date.now(), schedule = TRANSIENT_BACKOFF_MS) {
   const count = Math.max(1, Math.floor(Number(consecutiveFailures) || 1));
-  const idx = Math.min(count - 1, TRANSIENT_BACKOFF_MS.length - 1);
-  return new Date(nowMs + TRANSIENT_BACKOFF_MS[idx]).toISOString();
+  const delays = Array.isArray(schedule) && schedule.length > 0 ? schedule : TRANSIENT_BACKOFF_MS;
+  const idx = Math.min(count - 1, delays.length - 1);
+  return new Date(nowMs + delays[idx]).toISOString();
 }
 
 export function isRetryBackoffActive(errorRecord, nowMs = Date.now()) {
