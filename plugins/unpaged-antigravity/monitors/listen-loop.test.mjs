@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PROTOCOL_PREAMBLE } from "./listen-core.mjs";
-import { runListener } from "./listen-loop.mjs";
+import { PANEL_STOPPED, runListener } from "./listen-loop.mjs";
 
 const DOCUMENT = "11111111-1111-4111-8111-111111111111";
 const SECRET = "k".repeat(43);
@@ -212,4 +212,26 @@ test("abort during preamble output does not mark the undelivered event as seen o
   assert.equal(f.statuses.at(-1).state, "stopped");
   assert.equal(f.statuses.at(-1).cursor, "page_1");
   assert.deepEqual(f.statuses.at(-1).seen, []);
+});
+
+test("PANEL_STOPPED persists cursor and seen and prints a single do-not-rearm notice", async (t) => {
+  const f = fixture(t, { once: true, initialCursor: "page_1" });
+  await f.answer(page([], "page_2"));
+  f.controller.abort(PANEL_STOPPED);
+  assert.deepEqual(await f.run, { reason: PANEL_STOPPED });
+  assert.equal(f.statuses.at(-1).state, "stopped");
+  assert.equal(f.statuses.at(-1).reason, PANEL_STOPPED);
+  assert.equal(f.statuses.at(-1).cursor, "page_2");
+  assert.equal(f.lines.length, 1);
+  assert.match(f.lines[0], /The Unpaged side panel stopped listening/);
+  assert.match(f.lines[0], /do not re-arm/i);
+  assert.equal(f.lines[0].includes(SECRET), false);
+
+  // Pre-aborted with PANEL_STOPPED before first poll still emits the notice once.
+  const preAborted = new AbortController();
+  preAborted.abort(PANEL_STOPPED);
+  const f2 = fixture(t, { once: true, signal: preAborted.signal });
+  assert.deepEqual(await f2.run, { reason: PANEL_STOPPED });
+  assert.equal(f2.lines.length, 1);
+  assert.match(f2.lines[0], /The Unpaged side panel stopped listening/);
 });

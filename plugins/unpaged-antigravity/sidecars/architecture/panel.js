@@ -147,7 +147,10 @@ function listenerStatusText(item) {
   }
   if (item.state === "connecting") return { text: "Connecting…", tone: "muted" };
   if (item.state === "reconnecting") return { text: "Reconnecting…", tone: "amber" };
-  if (item.externalCli) return { text: "Listening in terminal", tone: "muted" };
+  if (item.externalCli) {
+    const repoSuffix = item.inCurrentRepo ? "" : " · another repo";
+    return { text: `Listening in terminal${repoSuffix}`, tone: "muted" };
+  }
   const fresh = item.unread > 0 ? `${item.unread} new` : "no new comments";
   const prefix = item.replying ? `${fresh} · replying…` : `Listening · ${fresh}`;
   const repoSuffix = item.inCurrentRepo ? "" : " · another repo";
@@ -398,7 +401,7 @@ function buildListeningSection(repo, listening) {
   const card = el("section", "panel-card");
   const activeItems = Array.isArray(listening?.active) ? listening.active : [];
   const inactiveItems = Array.isArray(listening?.inactiveForRepo) ? listening.inactiveForRepo : [];
-  const liveCount = activeItems.filter((item) => item.state !== "stopped" && !item.externalCli).length;
+  const liveCount = activeItems.filter((item) => item.state !== "stopped").length;
 
   const header = el("header", "panel-header");
   header.appendChild(el("span", "eyebrow", "CANVAS LISTENING"));
@@ -456,7 +459,7 @@ function buildListeningSection(repo, listening) {
       row.appendChild(main);
 
       const actions = el("div", "listen-actions");
-      if (item.state === "stopped" || item.externalCli) {
+      if (item.state === "stopped") {
         const resumeBtn = el(
           "button",
           "btn btn-secondary btn-compact",
@@ -468,15 +471,35 @@ function buildListeningSection(repo, listening) {
           handleListenStart(repo, item.documentId, item.title || "")
         );
         actions.appendChild(resumeBtn);
-        if (item.state === "stopped") {
-          const dismissBtn = el("button", "btn-link btn-link-muted", "Dismiss");
-          dismissBtn.type = "button";
-          dismissBtn.disabled = pendingAction !== null || pendingAutoToggle;
-          dismissBtn.addEventListener("click", () =>
-            handleListenStop(repo, item.documentId, false)
-          );
-          actions.appendChild(dismissBtn);
-        }
+        const dismissBtn = el("button", "btn-link btn-link-muted", "Dismiss");
+        dismissBtn.type = "button";
+        dismissBtn.disabled = pendingAction !== null || pendingAutoToggle;
+        dismissBtn.addEventListener("click", () =>
+          handleListenStop(repo, item.documentId, false, { dismiss: true })
+        );
+        actions.appendChild(dismissBtn);
+      } else if (item.externalCli) {
+        const takeOverBtn = el(
+          "button",
+          "btn-link btn-link-muted",
+          pendingAction === `listen:${item.documentId}` ? "Starting…" : "Take over"
+        );
+        takeOverBtn.type = "button";
+        takeOverBtn.title = "Move listening from the terminal into this chat";
+        takeOverBtn.disabled = pendingAction !== null || pendingAutoToggle;
+        takeOverBtn.addEventListener("click", () =>
+          handleListenStart(repo, item.documentId, item.title || "")
+        );
+        actions.appendChild(takeOverBtn);
+        const stopBtn = el(
+          "button",
+          "btn btn-secondary btn-compact",
+          pendingAction === `stop:${item.documentId}` ? "Stopping…" : "Stop"
+        );
+        stopBtn.type = "button";
+        stopBtn.disabled = pendingAction !== null || pendingAutoToggle;
+        stopBtn.addEventListener("click", () => handleListenStop(repo, item.documentId, false));
+        actions.appendChild(stopBtn);
       } else {
         const stopBtn = el(
           "button",
@@ -851,7 +874,7 @@ async function handlePlanAction(repo, action, documentId = null) {
 async function handleListenStart(repo, documentId, title = "") {
   if (pendingAction) return;
   if (!window.sidecar?.conversationId) {
-    lastError = "Open a chat in this repository first, then click Listen again.";
+    lastError = "Open a chat in this repository first, then try again.";
     renderPanel(true);
     return;
   }
@@ -883,20 +906,31 @@ async function handleListenStart(repo, documentId, title = "") {
   }
 }
 
-async function handleListenStop(repo, documentId, stopAll = false) {
+async function handleListenStop(repo, documentId, stopAll = false, { dismiss = false } = {}) {
   if (pendingAction) return;
   pendingAction = stopAll ? "listen:stop-all" : `stop:${documentId}`;
   lastError = null;
   renderPanel(true);
   try {
     const res = await sidecarFetch("/api/listen/stop", {
-      ...(stopAll ? { all: true } : { documentId }),
+      ...(stopAll ? { all: true } : { documentId, ...(dismiss ? { dismiss: true } : {}) }),
       conversationId: window.sidecar?.conversationId || "",
       repoRoot: repo?.repoRoot || "",
       workspaceUris,
     });
     if (res?.listening) {
       applyListeningUpdate(repo, res.listening);
+      if (!dismiss) {
+        const activeAfter = Array.isArray(res.listening.active) ? res.listening.active : [];
+        const stillRunning = stopAll
+          ? activeAfter.some((item) => item.state !== "stopped")
+          : activeAfter.some((item) => item.documentId === documentId && item.state !== "stopped");
+        if (stillRunning) {
+          lastError = stopAll
+            ? "One or more listeners could not be stopped — try again or stop them from their terminal."
+            : "Could not stop this listener — try again or stop it from its terminal.";
+        }
+      }
     }
     scheduleNextPoll();
   } catch (error) {

@@ -966,3 +966,203 @@ test("panel-listener delivers once across re-Listen exceeding stopTeardownTimeou
     }
   });
 });
+
+test("stop and stopAll({ includeExternal: true }) silently stop external listen.mjs monitors while default stopAll leaves them running", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(repo, { recursive: true });
+    await seedStoredKey(home, DOC_1, { key: KEY_1, title: "Terminal Plan 1", cwd: repo });
+    await seedStoredKey(home, DOC_2, { key: KEY_2, title: "Terminal Plan 2", cwd: repo });
+
+    // Stale unowned poll-v1 status file (no ownership quorum) must NOT surface as live.
+    const statusDir = join(home, STATUS_DIR_RELATIVE);
+    await mkdir(statusDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(statusDir, `${DOC_1}.json`),
+      JSON.stringify({
+        documentId: DOC_1,
+        transport: "poll-v1",
+        pid: process.pid,
+        ownerId: "deadbeef".repeat(8),
+        state: "connected",
+        lastSuccessfulPollAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 }
+    );
+
+    const manager = createPanelListenerManager({
+      homeDir: home,
+      poll: async () => ({ events: [], nextCursor: "panel-c1" }),
+      pollIntervalMs: 50,
+    });
+
+    const staleSnap = await manager.getSnapshot();
+    assert.equal(staleSnap.active.length, 0, "unverified stale poll-v1 status file must not show as active");
+
+    // Start two real external CLI monitors (listen.mjs runMonitor).
+    const cli1Controller = new AbortController();
+    const cli2Controller = new AbortController();
+    const cli1Lines = [];
+    const cli2Lines = [];
+    let cli1Polled = false;
+    let cli2Polled = false;
+
+    const cli1Promise = runMonitor(DOC_1, {
+      home,
+      once: true,
+      signal: cli1Controller.signal,
+      pollIntervalMs: 50,
+      poll: async () => {
+        cli1Polled = true;
+        return { events: [], nextCursor: "ext-cursor-1" };
+      },
+      say: async (line) => { cli1Lines.push(line); },
+    });
+    const cli2Promise = runMonitor(DOC_2, {
+      home,
+      once: true,
+      signal: cli2Controller.signal,
+      pollIntervalMs: 50,
+      poll: async () => {
+        cli2Polled = true;
+        return { events: [], nextCursor: "ext-cursor-2" };
+      },
+      say: async (line) => { cli2Lines.push(line); },
+    });
+
+    try {
+      assert.equal(await waitFor(() => cli1Polled && cli2Polled), true, "expected both external CLI monitors to poll");
+      // Wait for status files to reflect connected state.
+      assert.equal(
+        await waitFor(async () => (await manager.getSnapshot()).active.length === 2),
+        true,
+        "expected both live external CLI monitors in snapshot"
+      );
+
+      const liveSnap = await manager.getSnapshot();
+      assert.equal(liveSnap.active.length, 2);
+      assert.ok(liveSnap.active.every((item) => item.externalCli === true));
+
+      // Default stopAll() (used on sidecar close) must NOT kill external CLI listeners.
+      await manager.stopAll();
+      const afterDefaultStopAll = await manager.getSnapshot();
+      assert.equal(
+        afterDefaultStopAll.active.length,
+        2,
+        "default stopAll() for sidecar shutdown must leave external CLI listeners running"
+      );
+
+      // Stopping a single external CLI monitor shuts it down with a panel-stopped notice and preserves cursor.
+      const stoppedOne = await manager.stop(DOC_1);
+      assert.equal(stoppedOne, true);
+      const cli1Result = await cli1Promise;
+      assert.equal(cli1Result.reason, "panel-stopped");
+      assert.equal(cli1Lines.length, 1, "panel stop must print one do-not-rearm notice for the waking session");
+      assert.match(cli1Lines[0], /The Unpaged side panel stopped listening/);
+      assert.match(cli1Lines[0], /do not re-arm/i);
+      assert.equal(/Another local Monitor/.test(cli1Lines[0]), false);
+      const status1 = JSON.parse(await readFile(join(statusDir, `${DOC_1}.json`), "utf8"));
+      assert.equal(status1.state, "stopped");
+      assert.equal(status1.reason, "panel-stopped");
+      assert.equal(status1.cursor, "ext-cursor-1");
+
+      const afterStopOne = await manager.getSnapshot();
+      assert.equal(afterStopOne.active.length, 1);
+      assert.equal(afterStopOne.active[0].documentId, DOC_2);
+
+      // stopAll({ includeExternal: true }) (explicit Stop all) stops the remaining external listener cleanly.
+      await manager.stopAll({ includeExternal: true });
+      const cli2Result = await cli2Promise;
+      assert.equal(cli2Result.reason, "panel-stopped");
+      assert.equal(cli2Lines.length, 1);
+      assert.match(cli2Lines[0], /The Unpaged side panel stopped listening/);
+      const afterStopAllExternal = await manager.getSnapshot();
+      assert.equal(afterStopAllExternal.active.length, 0);
+    } finally {
+      cli1Controller.abort();
+      cli2Controller.abort();
+      await Promise.allSettled([cli1Promise, cli2Promise]);
+      await manager.stopAll({ includeExternal: true });
+    }
+  });
+});
+
+test("dismissing a recentStopped attention row leaves a live terminal listener hidden behind it running", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(repo, { recursive: true });
+    await seedStoredKey(home, DOC_1, { key: KEY_1, title: "Shared Canvas", cwd: repo });
+
+    const cliCtrl = new AbortController();
+    let cliPolled = false;
+    let cliExited = false;
+    const cliLines = [];
+    const cliPromise = runMonitor(DOC_1, {
+      home,
+      once: true,
+      signal: cliCtrl.signal,
+      pollIntervalMs: 50,
+      poll: async () => {
+        cliPolled = true;
+        return { events: [], nextCursor: "ext-hidden-c1" };
+      },
+      say: async (line) => { cliLines.push(line); },
+    }).finally(() => { cliExited = true; });
+
+    // Force acquireOwnership to fail once so recentStopped records ownership-unavailable
+    // while the live terminal listener keeps running for the same documentId.
+    const manager = createPanelListenerManager({
+      homeDir: home,
+      acquireOwnership: async () => null,
+      poll: async () => ({ events: [], nextCursor: "p1" }),
+      pollIntervalMs: 50,
+    });
+
+    try {
+      assert.equal(await waitFor(() => cliPolled), true, "expected terminal monitor to start polling");
+      assert.equal(
+        await waitFor(async () => (await manager.getSnapshot()).active.some((i) => i.externalCli)),
+        true,
+        "expected live terminal monitor before ownership-unavailable attempt"
+      );
+
+      await manager.start(DOC_1, { conversationId: "conv-dismiss-test", cwd: repo });
+      assert.equal(
+        await waitFor(async () => {
+          const snap = await manager.getSnapshot();
+          return snap.active.length === 1 && snap.active[0].state === "stopped" && snap.active[0].reason === "ownership-unavailable";
+        }),
+        true,
+        "expected ownership-unavailable attention row to hide the live terminal row"
+      );
+
+      // Plain stop(DOC_1) when recentStopped is shown must only dismiss the attention row, NOT stop the terminal listener.
+      await manager.stop(DOC_1);
+      assert.equal(cliExited, false, "dismissing attention row must not stop the hidden terminal listener");
+      const revealed = await manager.getSnapshot();
+      assert.equal(revealed.active.length, 1);
+      assert.equal(revealed.active[0].externalCli, true);
+      assert.equal(revealed.active[0].state, "connected");
+
+      // Explicit dismissOnly on a live external row must also leave it running.
+      await manager.stop(DOC_1, { dismissOnly: true });
+      assert.equal(cliExited, false);
+      assert.equal((await manager.getSnapshot()).active.length, 1);
+
+      // Now that the user actually sees the terminal row, Stop shuts it down cleanly.
+      const stoppedNow = await manager.stop(DOC_1);
+      assert.equal(stoppedNow, true);
+      const res = await cliPromise;
+      assert.equal(res.reason, "panel-stopped");
+      assert.equal(cliLines.length, 1);
+      assert.match(cliLines[0], /do not re-arm/i);
+      assert.equal((await manager.getSnapshot()).active.length, 0);
+    } finally {
+      cliCtrl.abort();
+      await Promise.allSettled([cliPromise]);
+      await manager.stopAll({ includeExternal: true });
+    }
+  });
+});

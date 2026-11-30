@@ -16,7 +16,7 @@ import {
 } from "./listen-core.mjs";
 import { validCursor } from "./poll-core.mjs";
 import { pollInbox } from "./poll.mjs";
-import { DEDUPE_LIMIT, LOCAL_SUPERSEDED, runListener as runLoop } from "./listen-loop.mjs";
+import { DEDUPE_LIMIT, LOCAL_SUPERSEDED, PANEL_STOPPED, runListener as runLoop } from "./listen-loop.mjs";
 import { acquireMonitorOwnership } from "./ownership.mjs";
 
 export { DEDUPE_LIMIT };
@@ -82,6 +82,7 @@ export async function runMonitor(documentId, options = {}) {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   const onTakeover = () => controller.abort(LOCAL_SUPERSEDED);
+  const onShutdown = () => controller.abort(PANEL_STOPPED);
   if (options.signal?.aborted) controller.abort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
   let ownership;
@@ -91,6 +92,7 @@ export async function runMonitor(documentId, options = {}) {
       documentId,
       signal: controller.signal,
       onTakeover,
+      onShutdown,
       timeoutMs: options.ownershipTimeoutMs ?? 20_000,
     });
     if (!ownership) return { reason: "ownership-unavailable" };

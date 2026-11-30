@@ -2,6 +2,14 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
 
+## [unpaged-antigravity 0.10.1] - 2026-11-29
+
+### Fixed
+
+- **Allow stopping terminal-hosted canvas listeners from the Unpaged side panel (`plugins/unpaged-antigravity`):**
+  - Renders **Stop** (aligned flush-right under **Stop all**, plus a quiet **Take over** link to move listening into the current chat) on `Listening in terminal` rows in the **Canvas listening** section, counts terminal listeners toward **Stop all**, keeps **Dismiss** on stopped attention rows from shutting down a live terminal listener hidden behind the dismissed row, and surfaces an error banner if a listener fails to stop.
+  - Adds an authenticated loopback `shutdown` op and `stopMonitorOwnership` helper (`monitors/ownership.mjs`, `monitors/listen.mjs`, `monitors/listen-loop.mjs`) so stopping an external `listen.mjs` process persists `cursor` and `seen`, exits with `panel-stopped` and a clear do-not-rearm notice for the waking session (falling back to HMAC-verified `SIGTERM` on POSIX or authenticated `stop` on Windows for already-running older `listen.mjs` processes, with matching terminal-stop rules in `rules/AGENTS.md` and skills), verifies live HMAC ownership before displaying terminal listeners, and keeps sidecar shutdown (`app.close()`) limited to panel-hosted listeners while `/api/listen/stop` (`all: true` or single `documentId`) stops external listeners too.
+
 ## [unpaged-antigravity 0.10.0] - 2026-11-29
 
 ### Added

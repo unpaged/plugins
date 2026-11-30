@@ -29,7 +29,11 @@ import {
   retireKeyFile,
 } from "./listen-core.mjs";
 import { LOCAL_SUPERSEDED, runListener } from "./listen-loop.mjs";
-import { acquireMonitorOwnership } from "./ownership.mjs";
+import {
+  acquireMonitorOwnership,
+  probeMonitorOwnership,
+  stopMonitorOwnership,
+} from "./ownership.mjs";
 import {
   isConversationId,
   planBoardUrl,
@@ -233,6 +237,8 @@ export function createPanelListenerManager({
   poll = null,
   fetchFn = undefined,
   acquireOwnership = acquireMonitorOwnership,
+  probeOwnership = probeMonitorOwnership,
+  stopOwnership = stopMonitorOwnership,
   now = () => Date.now(),
   startedAtMs = null,
   pollIntervalMs = undefined,
@@ -328,12 +334,28 @@ export function createPanelListenerManager({
     };
   }
 
-  async function stopEntry(documentId, { keepAttention = false } = {}) {
+  async function stopEntry(documentId, { keepAttention = false, includeExternal = true } = {}) {
     const entry = active.get(documentId);
     if (!entry) {
+      const hadAttention = recentStopped.has(documentId);
       if (!keepAttention) recentStopped.delete(documentId);
+      let stoppedExternal = false;
+      if (includeExternal) {
+        const ext = await readExternalCliMonitor(documentId);
+        if (ext) {
+          stoppedExternal = await stopOwnership({
+            home: homeDir,
+            documentId,
+            expectedOwnerId: ext.ownerId,
+            timeoutMs: stopTeardownTimeoutMs,
+          }).catch(() => false);
+        }
+      }
       await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
-      return false;
+      if (hadAttention || stoppedExternal) {
+        notifyChange();
+      }
+      return stoppedExternal;
     }
     entry.manualStop = !keepAttention;
     if (entry.flushTimer) {
@@ -645,6 +667,10 @@ export function createPanelListenerManager({
     const onTakeover = () => {
       controller.abort(LOCAL_SUPERSEDED);
     };
+    const onShutdown = () => {
+      entry.manualStop = true;
+      controller.abort();
+    };
 
     active.set(documentId, entry);
     notifyChange();
@@ -658,6 +684,7 @@ export function createPanelListenerManager({
           documentId,
           signal: controller.signal,
           onTakeover,
+          onShutdown,
           timeoutMs: ownershipTimeoutMs,
         });
         if (!ownership) {
@@ -811,14 +838,59 @@ export function createPanelListenerManager({
     }
   }
 
-  async function stop(documentId) {
+  async function stop(documentId, { includeExternal, dismissOnly = false } = {}) {
     if (!isDocumentId(documentId)) return false;
-    return stopEntry(documentId);
+    if (dismissOnly) {
+      const hadAttention = recentStopped.delete(documentId);
+      if (hadAttention) {
+        await clearListenerBindingRequest(documentId, { homeDir, now }).catch(() => {});
+        notifyChange();
+      }
+      return hadAttention;
+    }
+    const pending = starting.get(documentId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
+    // Dismissing a stopped attention row must not stop a live terminal listener hidden behind it.
+    const stopExternal =
+      typeof includeExternal === "boolean" ? includeExternal : !recentStopped.has(documentId);
+    return stopEntry(documentId, { includeExternal: stopExternal });
   }
 
-  async function stopAll() {
-    const ids = [...new Set([...active.keys(), ...recentStopped.keys()])];
-    await Promise.all(ids.map((id) => stopEntry(id)));
+  async function listExternalDocumentIds() {
+    const ids = new Set();
+    for (const dir of [keyDir, statusDir]) {
+      let names = [];
+      try {
+        names = await readdir(dir);
+      } catch {
+        names = [];
+      }
+      for (const name of names) {
+        if (!name.endsWith(".json")) continue;
+        const docId = name.slice(0, -".json".length);
+        if (isDocumentId(docId) && !active.has(docId)) {
+          ids.add(docId);
+        }
+      }
+    }
+    const live = [];
+    for (const docId of ids) {
+      if (await readExternalCliMonitor(docId)) {
+        live.push(docId);
+      }
+    }
+    return live;
+  }
+
+  async function stopAll({ includeExternal = false } = {}) {
+    if (starting.size > 0) {
+      await Promise.all([...starting.values()].map((p) => p.catch(() => {})));
+    }
+    const externalIds = includeExternal ? await listExternalDocumentIds() : [];
+    const ids = [...new Set([...active.keys(), ...recentStopped.keys(), ...externalIds])];
+    await Promise.all(ids.map((id) => stopEntry(id, { includeExternal })));
     return ids.length;
   }
 
@@ -870,6 +942,10 @@ export function createPanelListenerManager({
         parsed.state === "stopped" ||
         !isProcessAlive(parsed.pid)
       ) {
+        return null;
+      }
+      const owner = await probeOwnership({ home: homeDir, documentId }).catch(() => null);
+      if (!owner || owner.pid !== parsed.pid || owner.ownerId !== parsed.ownerId) {
         return null;
       }
       return parsed;

@@ -8,6 +8,7 @@ import { POLL_TIMEOUT_MS, validCursor } from "./poll-core.mjs";
 
 export const DEDUPE_LIMIT = 4096;
 export const LOCAL_SUPERSEDED = "local-superseded";
+export const PANEL_STOPPED = "panel-stopped";
 
 function duration(value, fallback, maximum) {
   const result = value ?? fallback;
@@ -73,14 +74,25 @@ export async function runListener(config, options = {}) {
     if (!signal?.aborted) await report(state, reason, stateMetadata());
   };
   const finish = async () => {
-    const reason = signal?.reason === LOCAL_SUPERSEDED ? LOCAL_SUPERSEDED : "shutdown";
+    const reason =
+      signal?.reason === LOCAL_SUPERSEDED
+        ? LOCAL_SUPERSEDED
+        : signal?.reason === PANEL_STOPPED
+          ? PANEL_STOPPED
+          : "shutdown";
     await report("stopped", reason, stateMetadata());
     if (reason === LOCAL_SUPERSEDED) {
       await say("Another local Monitor requested this canvas's Unpaged listener, so this session stops listening. Leave the stored key in place; do not mint another key. Use /unpaged:listen status to check the replacement.");
+    } else if (reason === PANEL_STOPPED) {
+      await say("The Unpaged side panel stopped listening on this canvas, so this session stops listening. Leave the stored key in place; do not re-arm listen.mjs or mint another key.");
     }
     return { reason };
   };
-  if (signal?.aborted) return signal.reason === LOCAL_SUPERSEDED ? finish() : { reason: "shutdown" };
+  if (signal?.aborted) {
+    return signal.reason === LOCAL_SUPERSEDED || signal.reason === PANEL_STOPPED
+      ? finish()
+      : { reason: "shutdown" };
+  }
   await reportStatus("connecting");
   while (!signal?.aborted) {
     let result;

@@ -43,7 +43,7 @@ async function readOwner(path, scope, ports, platform) {
 
 // The server proves it knows the private capability before a client authorizes
 // shutdown. Neither side sends the capability or listener credential over IPC.
-async function contact(owner, stop, timeoutMs = 1000) {
+async function contact(owner, command = null, timeoutMs = 1000) {
   return new Promise((resolveContact) => {
     const challenge = randomBytes(32).toString("hex");
     const socket = createConnection({ host: HOST, port: owner.port });
@@ -70,14 +70,14 @@ async function contact(owner, stop, timeoutMs = 1000) {
           finish(false); return;
         }
         authenticated = true;
-        if (!stop) { finish(true); return; }
-        socket.write(`${JSON.stringify({ op: "stop", proof: proof(owner.capability, `stop:${challenge}`) })}\n`);
+        if (!command) { finish(true); return; }
+        socket.write(`${JSON.stringify({ op: command, proof: proof(owner.capability, `${command}:${challenge}`) })}\n`);
       } else finish(message.stopping === true);
     });
   });
 }
 
-function controlServer(scope, capability, onTakeover, makeServer) {
+function controlServer(scope, capability, onTakeover, onShutdown, makeServer) {
   const sockets = new Set();
   const server = makeServer((socket) => {
     sockets.add(socket);
@@ -101,11 +101,19 @@ function controlServer(scope, capability, onTakeover, makeServer) {
           challenge = message.challenge;
           socket.write(`${JSON.stringify({ scope, proof: proof(capability, `server:${challenge}`) })}\n`);
         } else {
-          if (message.op !== "stop" || !matches(message.proof, proof(capability, `stop:${challenge}`))) { socket.destroy(); return; }
-          // End the control exchange before shutdown drains and closes the
-          // mutex, so server.close cannot deadlock waiting for this socket.
-          socket.end(`${JSON.stringify({ stopping: true })}\n`);
-          onTakeover();
+          if (message.op === "stop" && matches(message.proof, proof(capability, `stop:${challenge}`))) {
+            // End the control exchange before shutdown drains and closes the
+            // mutex, so server.close cannot deadlock waiting for this socket.
+            socket.end(`${JSON.stringify({ stopping: true })}\n`);
+            onTakeover();
+            return;
+          }
+          if (message.op === "shutdown" && matches(message.proof, proof(capability, `shutdown:${challenge}`))) {
+            socket.end(`${JSON.stringify({ stopping: true })}\n`);
+            (onShutdown ?? onTakeover)();
+            return;
+          }
+          socket.destroy();
           return;
         }
       }
@@ -115,8 +123,8 @@ function controlServer(scope, capability, onTakeover, makeServer) {
   return { server, sockets };
 }
 
-async function bind(port, scope, capability, onTakeover, makeServer) {
-  const owner = controlServer(scope, capability, onTakeover, makeServer);
+async function bind(port, scope, capability, onTakeover, onShutdown, makeServer) {
+  const owner = controlServer(scope, capability, onTakeover, onShutdown, makeServer);
   return new Promise((resolveBind, reject) => {
     const onError = (error) => {
       owner.server.removeListener("listening", onListen);
@@ -137,15 +145,68 @@ async function closeAll(owners) {
   })));
 }
 
-export async function probeMonitorOwnership({ home, documentId, platform = process.platform }) {
+export async function probeMonitorOwnership({ home, documentId, ports: testPorts, platform = process.platform }) {
   try {
     const { path, scope } = await location(home, documentId);
-    const owner = await readOwner(path, scope, ownershipPorts(scope), platform);
-    return owner && await contact(owner, false) ? { pid: owner.pid, ownerId: ownerId(owner.capability) } : null;
+    const owner = await readOwner(path, scope, testPorts ?? ownershipPorts(scope), platform);
+    return owner && await contact(owner, null) ? { pid: owner.pid, ownerId: ownerId(owner.capability) } : null;
   } catch { return null; }
 }
 
-export async function acquireMonitorOwnership({ home, documentId, signal, onTakeover,
+/**
+ * Authenticates the live local owner for `documentId` and asks it to shut down
+ * silently without emitting a takeover message. Tries the authenticated loopback
+ * `shutdown` op first; for older already-running listeners that predate `shutdown`,
+ * verifies HMAC ownership before sending SIGTERM (POSIX) or authenticated `stop`
+ * (Windows), then waits up to `timeoutMs` for ownership ports to close.
+ */
+export async function stopMonitorOwnership({
+  home,
+  documentId,
+  expectedOwnerId = null,
+  timeoutMs = 3000,
+  ports: testPorts,
+  platform = process.platform,
+  signalProcess = (pid, sig) => process.kill(pid, sig),
+} = {}) {
+  try {
+    const { path, scope } = await location(home, documentId);
+    const ports = testPorts ?? ownershipPorts(scope);
+    const owner = await readOwner(path, scope, ports, platform);
+    if (!owner) return false;
+    const targetOwnerId = ownerId(owner.capability);
+    if (expectedOwnerId && targetOwnerId !== expectedOwnerId) return false;
+
+    const askedShutdown = await contact(owner, "shutdown");
+    if (!askedShutdown) {
+      const stillLive = await contact(owner, null);
+      if (!stillLive) return false;
+      if (platform !== "win32" && owner.pid !== process.pid) {
+        try {
+          signalProcess(owner.pid, "SIGTERM");
+        } catch (err) {
+          if (err?.code !== "ESRCH") return false;
+        }
+      } else {
+        const askedStop = await contact(owner, "stop");
+        if (!askedStop) return false;
+      }
+    }
+
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (Date.now() < deadline) {
+      const remaining = await probeMonitorOwnership({ home, documentId, ports, platform });
+      if (!remaining) return true;
+      if (remaining.ownerId !== targetOwnerId) return false;
+      await pause(40);
+    }
+    return !(await probeMonitorOwnership({ home, documentId, ports, platform }));
+  } catch {
+    return false;
+  }
+}
+
+export async function acquireMonitorOwnership({ home, documentId, signal, onTakeover, onShutdown,
   timeoutMs = 10000, ports: testPorts, beforePublish, createServer: makeServer = createServer, platform = process.platform } = {}) {
   const { path, scope } = await location(home, documentId);
   const ports = testPorts ?? ownershipPorts(scope);
@@ -160,10 +221,10 @@ export async function acquireMonitorOwnership({ home, documentId, signal, onTake
   try {
     while (!signal?.aborted && Date.now() < deadline) {
       const previous = await readOwner(path, scope, ports, platform);
-      if (previous) await contact(previous, true);
+      if (previous) await contact(previous, "stop");
       if (signal?.aborted) break;
       for (const port of ports) {
-        const owner = await bind(port, scope, capability, onTakeover, makeServer);
+        const owner = await bind(port, scope, capability, onTakeover, onShutdown, makeServer);
         if (owner) claimed.push(owner);
         if (claimed.length === 3 || signal?.aborted) break;
       }

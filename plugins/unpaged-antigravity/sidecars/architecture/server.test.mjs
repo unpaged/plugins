@@ -9,6 +9,7 @@ import { POINTER_RELATIVE } from "../../monitors/architecture-core.mjs";
 import { canonicalPath, saveVerdictForRepo } from "../../monitors/architecture.mjs";
 import { readSharedState } from "../../monitors/auto-architecture-store.mjs";
 import { KEY_DIR_RELATIVE } from "../../monitors/listen-core.mjs";
+import { runMonitor } from "../../monitors/listen.mjs";
 import { upsertRepoPlan } from "../../monitors/plan-state.mjs";
 import {
   createArchitectureSidecarServer,
@@ -987,6 +988,196 @@ test("unified sidecar exposes plan & listening state on /api/status and enforces
       assert.equal(revokeData.prompt.includes("evil.example"), false);
     } finally {
       await app.close();
+    }
+  });
+});
+
+test("/api/listen/stop stops external terminal listeners individually and via stop-all, while app.close preserves them", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await writeFile(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+
+    const keyDir = join(homeDir, KEY_DIR_RELATIVE);
+    await mkdir(keyDir, { recursive: true, mode: 0o700 });
+    for (const [docId, key, title] of [
+      [DOC_1, "C".repeat(43), "Terminal Canvas One"],
+      [DOC_2, "D".repeat(43), "Terminal Canvas Two"],
+    ]) {
+      await writeFile(
+        join(keyDir, `${docId}.json`),
+        JSON.stringify({
+          pollUrl: "https://mcp.unpaged.io/events/poll",
+          key,
+          documentId: docId,
+          keyId: `key-${docId.slice(0, 4)}`,
+          title,
+          cwd: repo,
+          createdAt: "2026-11-29T10:00:00.000Z",
+        }),
+        { mode: 0o600 }
+      );
+    }
+
+    const cli1Ctrl = new AbortController();
+    const cli2Ctrl = new AbortController();
+    let polled1 = false;
+    let polled2 = false;
+    const cli1Lines = [];
+    const cli2Lines = [];
+    const cli1 = runMonitor(DOC_1, {
+      home: homeDir,
+      once: true,
+      signal: cli1Ctrl.signal,
+      pollIntervalMs: 50,
+      poll: async () => { polled1 = true; return { events: [], nextCursor: "c1" }; },
+      say: async (line) => { cli1Lines.push(line); },
+    });
+    const cli2 = runMonitor(DOC_2, {
+      home: homeDir,
+      once: true,
+      signal: cli2Ctrl.signal,
+      pollIntervalMs: 50,
+      poll: async () => { polled2 = true; return { events: [], nextCursor: "c2" }; },
+      say: async (line) => { cli2Lines.push(line); },
+    });
+
+    const authToken = "stop-external-token";
+    const app1 = createArchitectureSidecarServer({
+      port: 0,
+      token: authToken,
+      preloadJs: "// preload\n",
+      homeDir,
+      enableScheduler: false,
+      enableListenerWatcher: false,
+      writeRuntimeFile: false,
+      checkRunLiveness: null,
+      listenerOptions: {
+        poll: async () => ({ events: [], nextCursor: "p1" }),
+        pollIntervalMs: 100,
+      },
+    });
+    let app2 = null;
+
+    try {
+      const port1 = await app1.listen();
+      const base1 = `http://127.0.0.1:${port1}`;
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Sidecar-Token": authToken,
+      };
+      const workspaceUris = [pathToFileURL(repo).href];
+
+      // Wait until both external CLI listeners are active in /api/status.
+      let statusData = null;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (polled1 && polled2) {
+          const r = await fetch(`${base1}/api/status`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+          });
+          statusData = await r.json();
+          if (statusData.listening?.active?.length === 2) break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(statusData?.listening?.active?.length, 2);
+      assert.ok(statusData.listening.active.every((item) => item.externalCli === true));
+
+      // Closing the sidecar server must NOT kill external terminal listeners.
+      await app1.close();
+
+      // Reopen a fresh sidecar server and verify both external listeners are still live.
+      app2 = createArchitectureSidecarServer({
+        port: 0,
+        token: authToken,
+        preloadJs: "// preload\n",
+        homeDir,
+        enableScheduler: false,
+        enableListenerWatcher: false,
+        writeRuntimeFile: false,
+        checkRunLiveness: null,
+        listenerOptions: {
+          poll: async () => ({ events: [], nextCursor: "p2" }),
+          pollIntervalMs: 100,
+        },
+      });
+      const port2 = await app2.listen();
+      const base2 = `http://127.0.0.1:${port2}`;
+
+      const afterRestart = await (await fetch(`${base2}/api/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+      })).json();
+      assert.equal(afterRestart.listening.active.length, 2);
+
+      // Stop a single external listener via /api/listen/stop { documentId }.
+      const stopOneRes = await fetch(`${base2}/api/listen/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          documentId: DOC_1,
+          conversationId: "conv-1",
+          repoRoot: repo,
+          workspaceUris,
+        }),
+      });
+      assert.equal(stopOneRes.status, 200);
+      const stopOneData = await stopOneRes.json();
+      assert.equal(stopOneData.ok, true);
+      assert.equal(stopOneData.listening.active.length, 1);
+      assert.equal(stopOneData.listening.active[0].documentId, DOC_2);
+      assert.equal(stopOneData.listening.inactiveForRepo.some((item) => item.documentId === DOC_1), true);
+      assert.equal((await cli1).reason, "panel-stopped");
+      assert.equal(cli1Lines.length, 1);
+      assert.match(cli1Lines[0], /The Unpaged side panel stopped listening/);
+
+      // /api/listen/stop with dismiss: true must NOT stop a live external listener.
+      const dismissRes = await fetch(`${base2}/api/listen/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          documentId: DOC_2,
+          dismiss: true,
+          conversationId: "conv-1",
+          repoRoot: repo,
+          workspaceUris,
+        }),
+      });
+      assert.equal(dismissRes.status, 200);
+      const dismissData = await dismissRes.json();
+      assert.equal(dismissData.listening.active.length, 1);
+      assert.equal(dismissData.listening.active[0].documentId, DOC_2);
+
+      // Stop remaining external listener via /api/listen/stop { all: true }.
+      const stopAllRes = await fetch(`${base2}/api/listen/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          all: true,
+          conversationId: "conv-1",
+          repoRoot: repo,
+          workspaceUris,
+        }),
+      });
+      assert.equal(stopAllRes.status, 200);
+      const stopAllData = await stopAllRes.json();
+      assert.equal(stopAllData.ok, true);
+      assert.equal(stopAllData.listening.active.length, 0);
+      assert.equal(stopAllData.listening.inactiveForRepo.length, 2);
+      assert.equal((await cli2).reason, "panel-stopped");
+      assert.equal(cli2Lines.length, 1);
+      assert.match(cli2Lines[0], /The Unpaged side panel stopped listening/);
+    } finally {
+      cli1Ctrl.abort();
+      cli2Ctrl.abort();
+      await Promise.allSettled([cli1, cli2]);
+      await app1.close().catch(() => {});
+      if (app2) await app2.close().catch(() => {});
     }
   });
 });
