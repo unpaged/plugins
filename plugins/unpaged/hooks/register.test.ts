@@ -1062,4 +1062,32 @@ describe('pull request previews for visual plans', () => {
     const secondPr = await $.tool.call({ tool: 'Bash', command: 'gh pr create --title "Second" --body "Body"' } as never)
     expect((secondPr as { context?: string[] }).context).toBeUndefined()
   })
+
+  test('shows one quiet startup toast when a newer plugin version is available and reuses 24h cache', async ($, on) => {
+    const w = world(on, { latestPluginVersion: '1.99.0' })
+    await $.session.start({ cwd: '/repo' })
+    await until(() => w.calls.toasts.length > 0)
+    expect(w.calls.updateFetches).toHaveLength(1)
+    expect(w.calls.toasts).toEqual([
+      expect.stringContaining('Unpaged plugin update available'),
+    ])
+    expect(w.calls.toasts[0]).toContain('npx unpaged-cli update')
+    expect(w.store.get('updateCheck')).toEqual(expect.objectContaining({ latestVersion: '1.99.0' }))
+  })
+
+  test('reuses fresh shared ~/.unpaged/update-check.json without fetching and stays silent when up to date', async ($, on) => {
+    const now = Date.parse('2026-12-01T12:00:00Z')
+    const w = world(on, { now, env: { HOME: '/home/dev' }, latestPluginVersion: '9.9.9' })
+    w.files.set(
+      '/home/dev/.unpaged/update-check.json',
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: { unpaged: { latestVersion: '1.24.0', checkedAt: now - 60_000 } },
+      }),
+    )
+    await $.session.start({ cwd: '/repo' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(w.calls.updateFetches).toEqual([])
+    expect(w.calls.toasts).toEqual([])
+  })
 })

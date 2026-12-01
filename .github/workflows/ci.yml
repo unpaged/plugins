@@ -51,6 +51,9 @@ jobs:
       - name: Codex marketplace and package references
         run: node scripts/validate-codex-marketplace.mjs
 
+      - name: Bundled MCP bridge parity
+        run: node scripts/check-bridge-parity.mjs
+
       - name: Commands and Antigravity skills have frontmatter
         run: |
           node -e '
@@ -109,14 +112,14 @@ jobs:
             process.exit(bad ? 1 : 0);
           '
 
-      - name: Listener syntax
+      - name: Listener and bridge syntax
         run: |
-          for f in plugins/unpaged/monitors/*.mjs plugins/unpaged/extensions/unpaged/*.mjs plugins/unpaged-antigravity/monitors/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.js; do
+          for f in packages/unpaged-cli/src/*.mjs plugins/unpaged/monitors/*.mjs plugins/unpaged/extensions/unpaged/*.mjs plugins/unpaged-antigravity/monitors/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.js; do
             node --check "$f" || exit 1
           done
 
       - name: Tests
-        run: node --test 'plugins/unpaged/monitors/*.test.mjs' 'plugins/unpaged/extensions/unpaged/*.test.mjs' 'plugins/unpaged-antigravity/monitors/*.test.mjs' 'plugins/unpaged-antigravity/sidecars/architecture/*.test.mjs'
+        run: node --test 'packages/unpaged-cli/src/*.test.mjs' 'plugins/unpaged/monitors/*.test.mjs' 'plugins/unpaged/extensions/unpaged/*.test.mjs' 'plugins/unpaged-antigravity/monitors/*.test.mjs' 'plugins/unpaged-antigravity/sidecars/architecture/*.test.mjs' 'scripts/*.test.mjs'
 
   mod:
     runs-on: ubuntu-latest

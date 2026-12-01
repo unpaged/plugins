@@ -10,7 +10,12 @@ It is an experimental integration, with the recovery boundaries below.
   bookkeeping and detached-worker launch. Installed Linux pickup of the released
   0.5.0 and restart recovery still need verification. Windows is not a supported pilot host.
 - Node.js 24 or newer, available to Codex, its local MCP servers and hooks.
-  Node 24 is the tested support floor; no npm dependencies are required.
+  Node 24 is the tested support floor; no npm dependencies are required. Behind
+  a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional
+  `NODE_EXTRA_CA_CERTS`), use **Node.js 24.5+** so Node honors
+  `NODE_USE_ENV_PROXY=1` (`.mcp.json` forwards the proxy and CA environment
+  variables to the bundled `unpaged` bridge, which enables `NODE_USE_ENV_PROXY=1`
+  automatically at startup).
 - Codex with local stdio MCP, native per-call task/workspace metadata, the
   public `queue` command and native `hooks/list` support. These source contracts
   were verified in native `0.155.0-alpha.9.2`; missing metadata fails closed.
@@ -51,18 +56,19 @@ Run these commands with a supported Codex CLI:
 ```sh
 codex plugin marketplace add unpaged/plugins
 codex plugin add unpaged-codex@unpaged
-codex mcp login unpaged
+npx unpaged-cli login
 ```
 
 The [Codex catalog](../../.agents/plugins/marketplace.json) is named `unpaged`
 and points to this package, which contains all three skills, the startup hook,
-the local runtime, the remote `unpaged` connection to `https://mcp.unpaged.io/mcp`,
+the local runtime, the bundled stdio `unpaged` MCP bridge to `https://mcp.unpaged.io/mcp`
+(reading the shared sign-in at `~/.unpaged/auth.json`),
 and the local stdio `unpaged_review` server. Its `review` tool performs local
 setup and review bookkeeping; remote Unpaged tools read and change the canvas.
 You do not need a personal registration ID, a generated artifact or another
 manual MCP connection.
 
-Complete Unpaged sign-in through the explicit `codex mcp login unpaged` command;
+Complete Unpaged sign-in once with `npx unpaged-cli login` (or `npx unpaged-cli`);
 plugin installation does not complete this step. Then review and trust the
 SessionStart hook as described below before listening. Start a fresh Codex task
 and invoke `visual-plan`; the agent verifies the tools actually available before

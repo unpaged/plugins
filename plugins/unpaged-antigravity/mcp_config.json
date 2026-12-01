@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "unpaged": {
-      "serverUrl": "https://mcp.unpaged.io/mcp",
-      "url": "https://mcp.unpaged.io/mcp"
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/monitors/mcp-bridge.mjs"]
     }
   }
 }

@@ -1,8 +1,21 @@
 {
   "mcpServers": {
     "unpaged": {
-      "type": "http",
-      "url": "https://mcp.unpaged.io/mcp"
+      "type": "stdio",
+      "command": "node",
+      "args": ["runtime/mcp-bridge.mjs"],
+      "cwd": ".",
+      "env_vars": [
+        "HOME",
+        "USERPROFILE",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "NODE_EXTRA_CA_CERTS"
+      ]
     },
     "unpaged_review": {
       "type": "stdio",

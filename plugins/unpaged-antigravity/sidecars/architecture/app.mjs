@@ -46,7 +46,10 @@ import {
   readRepoPointer,
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
-import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
+import {
+  buildCliSpawnPlan,
+  createTwoStageWorker,
+} from "../../monitors/auto-architecture-worker.mjs";
 import { isDocumentId } from "../../monitors/listen-core.mjs";
 import {
   createPanelListenerManager,
@@ -62,13 +65,101 @@ import {
   readRepoPlanStatus,
   resolveGitRepoContext,
 } from "../../monitors/plan-state.mjs";
+import {
+  checkForPluginUpdate,
+  clearPluginUpdateCache,
+  isNewerVersion,
+  readCachedPluginUpdate,
+} from "../../monitors/update-check.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = "127.0.0.1";
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 const AGENTAPI_TIMEOUT_MS = 15 * 1000;
 const AGENTAPI_MAX_BUFFER = 4 * 1024 * 1024;
+const PLUGIN_UPDATE_TIMEOUT_MS = 120 * 1000;
+const UPDATE_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 const SAFE_ID_SHAPE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+export const ANTIGRAVITY_PLUGIN_INSTALL_URL =
+  "https://github.com/unpaged/plugins/tree/main/plugins/unpaged-antigravity";
+
+function loadInstalledPluginVersion() {
+  try {
+    const manifestPath = join(__dirname, "..", "..", "plugin.json");
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version : "0.11.0";
+  } catch {
+    return "0.11.0";
+  }
+}
+
+export function buildPluginUpdateSpawnPlan({
+  env = process.env,
+  homeDir = homedir(),
+  platform = process.platform,
+  isFileFn,
+} = {}) {
+  let agyCandidate = "agy";
+  if (platform !== "win32") {
+    const pathDirs = String(env?.PATH || "").split(":").filter(Boolean);
+    const inPath = pathDirs.some((dir) => existsSync(join(dir, "agy")));
+    if (!inPath) {
+      const found = [join(homeDir, ".local", "bin", "agy"), "/usr/local/bin/agy"].find((candidate) =>
+        existsSync(candidate)
+      );
+      if (found) agyCandidate = found;
+    }
+  }
+  return buildCliSpawnPlan(
+    agyCandidate,
+    ["plugin", "install", ANTIGRAVITY_PLUGIN_INSTALL_URL],
+    {
+      cwd: tmpdir(),
+      env,
+      platform,
+      ...(typeof isFileFn === "function" ? { isFileFn } : {}),
+    }
+  );
+}
+
+export function defaultRunPluginUpdate({ env = process.env, homeDir = homedir(), platform = process.platform } = {}) {
+  return new Promise((resolvePromise) => {
+    const plan = buildPluginUpdateSpawnPlan({ env, homeDir, platform });
+    if (plan.notFound) {
+      resolvePromise({ ok: false, error: "Antigravity CLI (agy) not found on PATH." });
+      return;
+    }
+
+    execFile(
+      plan.command,
+      plan.args,
+      {
+        cwd: plan.options.cwd,
+        encoding: "utf8",
+        env: plan.options.env,
+        timeout: PLUGIN_UPDATE_TIMEOUT_MS,
+        maxBuffer: AGENTAPI_MAX_BUFFER,
+        windowsHide: true,
+        ...(plan.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      },
+      (error, stdout, stderr) => {
+        try {
+          plan.cleanup?.();
+        } catch {
+          // Best-effort cleanup.
+        }
+        if (error) {
+          const combined = `${stderr || ""}\n${stdout || ""}\n${error.message || ""}`.trim();
+          const firstLine = combined.split(/\r?\n/).find((line) => line.trim()) || "Plugin update failed.";
+          resolvePromise({ ok: false, error: firstLine.slice(0, 240) });
+          return;
+        }
+        resolvePromise({ ok: true });
+      }
+    );
+  });
+}
 
 const FALLBACK_PRELOAD_JS = `// Fallback preload stub outside Antigravity
 (function() {
@@ -484,6 +575,10 @@ export function createArchitectureSidecarServer({
   listenerWatchIntervalMs = 1000,
   writeRuntimeFile = true,
   listenerOptions = {},
+  pluginVersion = loadInstalledPluginVersion(),
+  enableUpdateCheck = true,
+  checkPluginUpdateFn = null,
+  runPluginUpdateFn = defaultRunPluginUpdate,
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
@@ -495,6 +590,96 @@ export function createArchitectureSidecarServer({
   const activeBackgroundRuns = new Set();
   const knownWorkspaceRoots = new Set();
   const startRunQueues = new Map();
+
+  const pluginUpdateState = {
+    currentVersion: pluginVersion,
+    latestVersion: null,
+    updating: false,
+    updatedToVersion: null,
+    needsRestart: false,
+    error: null,
+  };
+  let updateCheckInFlight = false;
+  let updateCheckPromise = null;
+  let updateCheckController = null;
+  let serverClosed = false;
+  let lastUpdateAttemptMs = -Infinity;
+
+  function buildPluginUpdateSnapshot() {
+    const effectiveCurrent = pluginUpdateState.updatedToVersion || pluginUpdateState.currentVersion;
+    const updateAvailable = Boolean(
+      pluginUpdateState.latestVersion &&
+        !pluginUpdateState.needsRestart &&
+        isNewerVersion(pluginUpdateState.latestVersion, effectiveCurrent)
+    );
+    return {
+      currentVersion: pluginUpdateState.currentVersion,
+      latestVersion: pluginUpdateState.latestVersion,
+      updateAvailable,
+      updating: pluginUpdateState.updating,
+      updatedToVersion: pluginUpdateState.updatedToVersion,
+      needsRestart: pluginUpdateState.needsRestart,
+      error: pluginUpdateState.error,
+    };
+  }
+
+  async function refreshPluginUpdateStatus() {
+    const cached = await readCachedPluginUpdate({
+      pluginKey: "unpaged-antigravity",
+      currentVersion: pluginUpdateState.currentVersion,
+      homeDir,
+      now,
+    }).catch(() => null);
+    if (cached?.latestVersion) {
+      pluginUpdateState.latestVersion = cached.latestVersion;
+    }
+    if (
+      serverClosed ||
+      !enableUpdateCheck ||
+      cached?.fresh ||
+      updateCheckInFlight ||
+      now() - lastUpdateAttemptMs < UPDATE_RETRY_BACKOFF_MS
+    ) {
+      return buildPluginUpdateSnapshot();
+    }
+    updateCheckInFlight = true;
+    lastUpdateAttemptMs = now();
+    const controller = new AbortController();
+    updateCheckController = controller;
+    const runCheck =
+      typeof checkPluginUpdateFn === "function"
+        ? () =>
+            checkPluginUpdateFn({
+              pluginKey: "unpaged-antigravity",
+              currentVersion: pluginUpdateState.currentVersion,
+              homeDir,
+              now,
+              signal: controller.signal,
+            })
+        : () =>
+            checkForPluginUpdate({
+              pluginKey: "unpaged-antigravity",
+              currentVersion: pluginUpdateState.currentVersion,
+              homeDir,
+              now,
+              signal: controller.signal,
+            });
+    updateCheckPromise = Promise.resolve()
+      .then(runCheck)
+      .then((res) => {
+        if (!serverClosed && res?.latestVersion) {
+          pluginUpdateState.latestVersion = res.latestVersion;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        updateCheckInFlight = false;
+        if (updateCheckController === controller) {
+          updateCheckController = null;
+        }
+      });
+    return buildPluginUpdateSnapshot();
+  }
 
   function runSerializedStart(lockKey, task) {
     const prev = startRunQueues.get(lockKey) || Promise.resolve();
@@ -702,7 +887,75 @@ export function createArchitectureSidecarServer({
             repos.length > 0
               ? repos[0].listening
               : await listeners.getSnapshot({ commonRepoId: null, currentConversationId });
-          sendJson(res, 200, { repos, listening, now: now() });
+          const pluginUpdate = await refreshPluginUpdateStatus();
+          sendJson(res, 200, { repos, listening, pluginUpdate, now: now() });
+          return;
+        }
+        case "/api/plugin/update": {
+          // Strict fixed-command endpoint: never accept URLs, commands, or CLI args from the request.
+          for (const forbidden of ["url", "command", "cmd", "args", "argv", "target", "package"]) {
+            if (Object.hasOwn(body, forbidden)) {
+              sendJson(res, 400, { error: "Unexpected parameter" });
+              return;
+            }
+          }
+          if (pluginUpdateState.updating) {
+            sendJson(res, 409, {
+              ok: false,
+              error: "An Unpaged plugin update is already running.",
+              pluginUpdate: buildPluginUpdateSnapshot(),
+            });
+            return;
+          }
+          const listeningSnap = await listeners.getSnapshot({ commonRepoId: null, currentConversationId: null });
+          const activeListeners = (listeningSnap?.active || []).filter((item) => item.state !== "stopped").length;
+          const activeAutoRuns = activeBackgroundRuns.size;
+          if ((activeListeners > 0 || activeAutoRuns > 0) && body.force !== true) {
+            const warning =
+              activeListeners > 0 && activeAutoRuns > 0
+                ? "A live canvas listener and a background architecture update are running."
+                : activeListeners > 0
+                  ? "A live canvas listener is running."
+                  : "A background architecture update is running.";
+            sendJson(res, 409, {
+              ok: false,
+              needsConfirm: true,
+              warning,
+              activeListeners,
+              activeAutoRuns,
+              pluginUpdate: buildPluginUpdateSnapshot(),
+            });
+            return;
+          }
+          pluginUpdateState.updating = true;
+          pluginUpdateState.error = null;
+          let result;
+          try {
+            result = await runPluginUpdateFn({ homeDir });
+          } catch (error) {
+            result = { ok: false, error: error?.message || "Plugin update failed." };
+          } finally {
+            pluginUpdateState.updating = false;
+          }
+          if (result?.ok) {
+            pluginUpdateState.updatedToVersion =
+              pluginUpdateState.latestVersion || pluginUpdateState.currentVersion;
+            pluginUpdateState.needsRestart = true;
+            pluginUpdateState.error = null;
+            await clearPluginUpdateCache("unpaged-antigravity", {
+              homeDir,
+              latestVersion: pluginUpdateState.updatedToVersion,
+              now,
+            }).catch(() => {});
+            sendJson(res, 200, { ok: true, pluginUpdate: buildPluginUpdateSnapshot() });
+            return;
+          }
+          pluginUpdateState.error = result?.error || "Could not update the Unpaged plugin.";
+          sendJson(res, 500, {
+            ok: false,
+            error: pluginUpdateState.error,
+            pluginUpdate: buildPluginUpdateSnapshot(),
+          });
           return;
         }
         case "/api/plan/action": {
@@ -1003,6 +1256,13 @@ export function createArchitectureSidecarServer({
       });
     },
     async close() {
+      serverClosed = true;
+      if (updateCheckController) {
+        updateCheckController.abort();
+      }
+      if (updateCheckPromise) {
+        await updateCheckPromise.catch(() => {});
+      }
       if (schedulerTimer) {
         clearInterval(schedulerTimer);
         schedulerTimer = null;

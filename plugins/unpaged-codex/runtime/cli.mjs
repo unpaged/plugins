@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { constants, existsSync, openSync, closeSync, realpathSync } from "node:fs";
+import { constants, existsSync, openSync, closeSync, readFileSync, realpathSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -13,11 +13,20 @@ import { UUID } from "./protocol.mjs";
 import { processIdentity, workerIsAlive } from "./process-identity.mjs";
 import { inspectSetup } from "./setup.mjs";
 import { buildSplicedPrBody, lookupBranchPlan, recordBranchPlan } from "./pr-preview.mjs";
+import { checkForPluginUpdate } from "./update-check.mjs";
 
 const run = promisify(execFile);
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const fail = (code) => { throw new Error(code); };
 const pluginRoot = fileURLToPath(new URL("../", import.meta.url));
+const CODEX_PLUGIN_VERSION = (() => {
+  try {
+    const parsed = JSON.parse(readFileSync(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version : "0.15.0";
+  } catch {
+    return "0.15.0";
+  }
+})();
 
 export function parseArgs(args) {
   const result = { command: args[0], positionals: [] };
@@ -219,11 +228,29 @@ export async function executeCli(argv, options = {}) {
   }
   const dbPath = join(directory, "reviews.sqlite");
   let hook;
+  let updateNotice = null;
   if (args.command === "session-start") {
     hook = await readJson(input);
     if (hook.agent_id || hook.agent_type || hook.hook_event_name !== "SessionStart" ||
         !["startup", "resume", "compact"].includes(hook.source) || !UUID.test(hook.session_id || "") ||
-        (env.CODEX_THREAD_ID && hook.session_id !== env.CODEX_THREAD_ID) || !existsSync(dbPath)) return null;
+        (env.CODEX_THREAD_ID && hook.session_id !== env.CODEX_THREAD_ID)) return null;
+    if (hook.source === "startup" && options.checkUpdate !== false) {
+      const updateHome = env.HOME || env.USERPROFILE || homedir();
+      const checked = await checkForPluginUpdate({
+        pluginKey: "unpaged-codex",
+        currentVersion: options.pluginVersion ?? CODEX_PLUGIN_VERSION,
+        homeDir: updateHome,
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+        timeoutMs: 2500,
+      }).catch(() => null);
+      if (checked?.updateAvailable && checked.notice) {
+        updateNotice = checked.notice;
+      }
+    }
+    if (!existsSync(dbPath)) {
+      return updateNotice ? { systemMessage: updateNotice } : null;
+    }
   }
   const store = new Store(dbPath);
   try {
@@ -241,9 +268,12 @@ export async function executeCli(argv, options = {}) {
         (row.status === "active" || row.cleanupRequired || row.eventCounts.processing || row.eventCounts.effect_uncertain));
       const results = [];
       for (const binding of bindings) results.push(await ensureWorker(store, binding.documentId, directory, options));
-      if (!results.length) return null;
-      return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext:
-        "Unpaged has existing plan bindings for this task. Use the bundled review-plan skill for events and recovery. Preserve each planPhase and its recorded task-user authorization; acceptance alone never permits implementation. For executing plans keep appending Decision log rows while implementing. No new boards were armed. Read status before claiming listening or completion. " + JSON.stringify(results) } };
+      if (!results.length) return updateNotice ? { systemMessage: updateNotice } : null;
+      return {
+        ...(updateNotice ? { systemMessage: updateNotice } : {}),
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext:
+          "Unpaged has existing plan bindings for this task. Use the bundled review-plan skill for events and recovery. Preserve each planPhase and its recorded task-user authorization; acceptance alone never permits implementation. For executing plans keep appending Decision log rows while implementing. No new boards were armed. Read status before claiming listening or completion. " + JSON.stringify(results) },
+      };
     }
     if (args.command === "arm") {
       store.bind(armConfig);

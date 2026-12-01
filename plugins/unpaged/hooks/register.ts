@@ -96,6 +96,19 @@ import {
   normalizeSharedState,
   shouldTriggerCheckForCommand,
 } from '../monitors/auto-architecture-core.mjs'
+import {
+  PLUGIN_MANIFEST_URLS,
+  UPDATE_CACHE_RELATIVE,
+  UPDATE_CHECK_TTL_MS,
+  UPDATE_FETCH_TIMEOUT_MS,
+  extractManifestVersion,
+  formatUpdateNotice,
+  isCacheFresh,
+  isNewerVersion,
+  normalizeUpdateCache,
+} from '../monitors/update-check-core.mjs'
+
+const PLUGIN_VERSION = '1.24.0'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>
@@ -1835,6 +1848,76 @@ function stopArchitecture() {
   stopAutoWatch()
 }
 
+async function checkPluginUpdate($: Api): Promise<void> {
+  try {
+    const nowMs = await $.clock.now()
+    const home = await resolveHomeDir($)
+    let latestVersion: string | null = null
+
+    if (home) {
+      const sharedPath = `${home}/${UPDATE_CACHE_RELATIVE}`
+      if (await $.fs.exists(sharedPath)) {
+        const shared = normalizeUpdateCache(await $.fs.read(sharedPath)) as {
+          plugins?: Record<string, { latestVersion: string; checkedAt: number }>
+        }
+        const entry = shared.plugins?.unpaged
+        if (entry && isCacheFresh(entry, nowMs, UPDATE_CHECK_TTL_MS)) {
+          latestVersion = entry.latestVersion
+        }
+      }
+    }
+
+    if (!latestVersion) {
+      const stored = (await $.store.get('updateCheck')) as
+        | { latestVersion?: string; checkedAt?: number }
+        | undefined
+      if (stored && isCacheFresh(stored, nowMs, UPDATE_CHECK_TTL_MS) && stored.latestVersion) {
+        latestVersion = stored.latestVersion
+      }
+    }
+
+    if (!latestVersion) {
+      let rejectLate: (error: Error) => void = () => {}
+      const timedOut = new Promise<never>((_resolve, reject) => {
+        rejectLate = reject
+      })
+      const deadline = $.clock.after(UPDATE_FETCH_TIMEOUT_MS, () =>
+        rejectLate(new Error('update_check_timeout')),
+      )
+      try {
+        const response = await Promise.race([
+          $.http.fetch(PLUGIN_MANIFEST_URLS.unpaged, {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'unpaged-plugin-update-check',
+            },
+          }),
+          timedOut,
+        ])
+        if (response.status === 200) {
+          const parsed = extractManifestVersion(response.text)
+          if (parsed) {
+            latestVersion = parsed
+            await $.store
+              .set('updateCheck', { latestVersion: parsed, checkedAt: nowMs })
+              .catch(() => undefined)
+          }
+        }
+      } finally {
+        deadline.cancel()
+      }
+    }
+
+    if (latestVersion && isNewerVersion(latestVersion, PLUGIN_VERSION)) {
+      $.ui.toast(formatUpdateNotice({ currentVersion: PLUGIN_VERSION, latestVersion }), {
+        timeoutMs: 10000,
+      })
+    }
+  } catch {
+    // Fail completely silently when offline or restricted.
+  }
+}
+
 export const register: Register = on => {
   // The architecture line's own hook: its report tool.
   on('tool.call', { tool: 'mcp__unpaged__architecture_report' }, async ($, e) => {
@@ -1920,6 +2003,7 @@ export const register: Register = on => {
     // The line from the pointer file and this machine's record; the canvas is
     // read after the session is up, where the rules allow it.
     void startArchitecture($)
+    void checkPluginUpdate($)
     return started
   })
 

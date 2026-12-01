@@ -6,6 +6,22 @@ Claude Code, GitHub Copilot, Codex, and Google Antigravity plugins by [Unpaged](
 
 Watch the 45-second demo and read the full walkthrough on the Unpaged blog: [Review your coding agent's plan before it writes the code](https://unpaged.io/blog/review-your-coding-agents-plan) · Explore a live visual plan with no account required: [Public API rate limiting example](https://unpaged.io/share/f93886b9-50cc-4815-9577-271501f816d6).
 
+## Quick install (all coding agents, one sign-in)
+
+Install Unpaged across Claude Code, Google Antigravity, OpenAI Codex, and GitHub Copilot with one command and a single shared browser sign-in (requires Node.js 22+; Node.js 24+ on macOS or Linux for Codex):
+
+```sh
+npx unpaged-cli
+```
+
+It signs you in once (storing the credential privately at `~/.unpaged/auth.json`, mode `0600`), detects which coding agents are installed, and installs the Unpaged plugin into each one using each tool's official CLI. Update every installed Unpaged plugin anytime without signing in again:
+
+```sh
+npx unpaged-cli update
+```
+
+Manage your shared sign-in with `npx unpaged-cli login`, `npx unpaged-cli status`, or `npx unpaged-cli logout`.
+
 ## Install for Claude Code
 
 ```
@@ -28,7 +44,7 @@ Or from a terminal with the Copilot CLI:
 copilot plugin marketplace add unpaged/plugins && copilot plugin install unpaged@unpaged
 ```
 
-On first use, sign in to the bundled **unpaged** server (**Customize → Installed → Sign in** in the GitHub Copilot app, or `/mcp` in the Copilot CLI) with your Unpaged account. Then run `/unpaged:visual-plan`, `/unpaged:as-built`, `/unpaged:architecture`, or `/unpaged:listen`.
+On first use (if you did not install with `npx unpaged-cli`), sign in once in a terminal with `npx unpaged-cli login` (requires Node.js 22+ on `PATH`; shared across all coding agents). Then run `/unpaged:visual-plan`, `/unpaged:as-built`, `/unpaged:architecture`, or `/unpaged:listen`.
 
 ## Install for Google Antigravity
 
@@ -36,9 +52,10 @@ Install [Unpaged for Google Antigravity](plugins/unpaged-antigravity/README.md) 
 
 ```sh
 agy plugin install https://github.com/unpaged/plugins/tree/main/plugins/unpaged-antigravity
+npx unpaged-cli login
 ```
 
-On first use, authenticate the bundled **unpaged** MCP server in Antigravity with your Unpaged account. Then use the unified **Unpaged** side panel (or chat) to create and track visual plans (`visual-plan`), listen quietly for `@agent` canvas comments (`listen`), keep your repo's architecture canvas synced (`architecture`), or compile an as-built record (`as-built`).
+Sign in once with `npx unpaged-cli login` (shared across Antigravity, Claude Code, Codex, and GitHub Copilot). Then use the unified **Unpaged** side panel (or chat) to create and track visual plans (`visual-plan`), listen quietly for `@agent` canvas comments (`listen`), keep your repo's architecture canvas synced (`architecture`), or compile an as-built record (`as-built`).
 
 ## Install for Codex — preview
 
@@ -62,11 +79,10 @@ Use a supported Codex CLI:
 ```sh
 codex plugin marketplace add unpaged/plugins
 codex plugin add unpaged-codex@unpaged
-codex mcp login unpaged
+npx unpaged-cli login
 ```
 
-Complete Unpaged sign-in through the last command; plugin installation does not
-complete this step. Then start Codex, open `/hooks`, and review and trust the
+Complete Unpaged sign-in once with `npx unpaged-cli login` (shared across Codex, Claude Code, Antigravity, and GitHub Copilot); plugin installation alone does not complete this step. Then start Codex, open `/hooks`, and review and trust the
 Unpaged plugin's **SessionStart** hook before listening. Keep the hook enabled,
 then invoke `visual-plan` in a fresh task. Desktop users can instead use the
 [hook settings](plugins/unpaged-codex/README.md#hook-approval-before-listening).

@@ -30,8 +30,14 @@ different prefixes. Never automatically add a duplicate direct MCP connection.
 
 Missing tools and failed authentication are separate problems. Inspect the
 current connection/catalog before attributing missing tools to the server.
+When the bundled `unpaged` stdio MCP bridge is in standby and lists only
+`unpaged_login_status`, call `unpaged_login_status` first — if the user
+already signed in, that loads all Unpaged tools without restarting; if sign-in
+is still missing, ask the user to run `npx unpaged-cli login` once in a
+terminal and then call `unpaged_login_status` again.
 For authentication failures, use the host's native Unpaged plugin connection
-or sign-in prompt when supported. If no prompt is available, report the exact
+or sign-in prompt when supported, or `npx unpaged-cli login` for the bundled
+bridge. If no prompt is available, report the exact
 blocked operation and the required connection action; do not claim sign-in
 appeared or succeeded. Pause dependent board actions until the connection works.
 Do not repeatedly ask for authentication after every operation or silently fall

@@ -12,6 +12,8 @@ import { KEY_DIR_RELATIVE } from "../../monitors/listen-core.mjs";
 import { runMonitor } from "../../monitors/listen.mjs";
 import { upsertRepoPlan } from "../../monitors/plan-state.mjs";
 import {
+  ANTIGRAVITY_PLUGIN_INSTALL_URL,
+  buildPluginUpdateSpawnPlan,
   createArchitectureSidecarServer,
   createConversationLivenessChecker,
   createDefaultAgentApi,
@@ -1180,4 +1182,145 @@ test("/api/listen/stop stops external terminal listeners individually and via st
       if (app2) await app2.close().catch(() => {});
     }
   });
+});
+
+test("sidecar plugin update enforces token auth, warns when listeners are active, preserves auth.json, and surfaces cached SessionStart notice", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const unpagedDir = join(homeDir, ".unpaged");
+    await mkdir(unpagedDir, { recursive: true });
+    const authPath = join(unpagedDir, "auth.json");
+    const authPayload = JSON.stringify({ schemaVersion: 1, accessToken: "keep-me" });
+    await writeFile(authPath, authPayload, "utf8");
+
+    const nowMs = Date.parse("2026-12-01T14:00:00Z");
+    await writeFile(
+      join(unpagedDir, "update-check.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: { "unpaged-antigravity": { latestVersion: "0.99.0", checkedAt: nowMs - 60_000 } },
+      }),
+      "utf8"
+    );
+
+    let activeListenerState = [{ documentId: DOC_1, state: "listening" }];
+    let updateRuns = 0;
+    const mockListeners = {
+      async syncRequestedBindings() {},
+      async getSnapshot() {
+        return { active: activeListenerState, inactiveForRepo: [], otherActiveCount: 0 };
+      },
+      async stopAll() {},
+    };
+
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "update-secret",
+      preloadJs: "// stub\n",
+      homeDir,
+      now: () => nowMs,
+      enableScheduler: false,
+      enableListenerWatcher: false,
+      writeRuntimeFile: false,
+      panelListeners: mockListeners,
+      pluginVersion: "0.11.0",
+      runPluginUpdateFn: async () => {
+        updateRuns++;
+        return { ok: true };
+      },
+    });
+
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "update-secret" };
+    try {
+      // Unauthenticated POST is rejected.
+      const unauth = await fetch(`${base}/api/plugin/update`, { method: "POST", body: "{}" });
+      assert.equal(unauth.status, 401);
+
+      // Arbitrary command/url arguments are rejected.
+      const badParam = await fetch(`${base}/api/plugin/update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ url: "https://evil.example/plugin" }),
+      });
+      assert.equal(badParam.status, 400);
+
+      // /api/status surfaces the cached update cleanly.
+      const statusData = await (
+        await fetch(`${base}/api/status`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ workspaceUris: [] }),
+        })
+      ).json();
+      assert.equal(statusData.pluginUpdate.updateAvailable, true);
+      assert.equal(statusData.pluginUpdate.currentVersion, "0.11.0");
+      assert.equal(statusData.pluginUpdate.latestVersion, "0.99.0");
+
+      // Active listener triggers 409 confirmation warning before running.
+      const warnRes = await fetch(`${base}/api/plugin/update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ force: false }),
+      });
+      assert.equal(warnRes.status, 409);
+      const warnData = await warnRes.json();
+      assert.equal(warnData.needsConfirm, true);
+      assert.match(warnData.warning, /listener/i);
+      assert.equal(updateRuns, 0);
+
+      // Confirmed update (force: true) runs fixed installer and preserves ~/.unpaged/auth.json.
+      const okRes = await fetch(`${base}/api/plugin/update`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ force: true }),
+      });
+      assert.equal(okRes.status, 200);
+      const okData = await okRes.json();
+      assert.equal(okData.ok, true);
+      assert.equal(okData.pluginUpdate.needsRestart, true);
+      assert.equal(okData.pluginUpdate.updateAvailable, false);
+      assert.equal(updateRuns, 1);
+      assert.equal(await readFile(authPath, "utf8"), authPayload);
+    } finally {
+      await app.close().catch(() => {});
+    }
+
+    // Zero-network SessionStart hook surfaces cached update notice with sidecar pill.
+    const { buildSessionStartOutput } = await import("../../monitors/session-start.mjs");
+    await writeFile(
+      join(unpagedDir, "update-check.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: { "unpaged-antigravity": { latestVersion: "0.99.0", checkedAt: nowMs - 60_000 } },
+      }),
+      "utf8"
+    );
+    const startOut = await buildSessionStartOutput({ workspacePaths: [] }, { homeDir, now: () => nowMs });
+    const md = startOut?.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? "";
+    assert.match(md, /Unpaged plugin update available/);
+    assert.match(md, /sidecar:\/\/unpaged\/architecture\//);
+  });
+});
+
+test("buildPluginUpdateSpawnPlan wraps Windows agy.cmd batch shims via cmd.exe without EINVAL", () => {
+  const plan = buildPluginUpdateSpawnPlan({
+    platform: "win32",
+    env: {
+      PATH: "C:\\Users\\dev\\AppData\\Roaming\\npm",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    },
+    isFileFn: (candidate) => candidate.toLowerCase().endsWith("\\agy.cmd"),
+  });
+  assert.equal(plan.notFound, false);
+  assert.equal(plan.isBatch, true);
+  assert.equal(plan.command, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(plan.options.windowsVerbatimArguments, true);
+  assert.equal(plan.args[0], "/d");
+  assert.equal(plan.args[1], "/s");
+  assert.equal(plan.args[2], "/c");
+  assert.ok(plan.args[3].includes("agy.cmd"));
+  assert.ok(plan.args[3].includes(ANTIGRAVITY_PLUGIN_INSTALL_URL));
 });

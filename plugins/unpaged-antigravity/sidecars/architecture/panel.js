@@ -17,6 +17,9 @@ const consentEyebrow = document.getElementById("consent-eyebrow");
 let workspaceUris = [];
 let repos = [];
 let topListening = { active: [], inactiveForRepo: [], otherActiveCount: 0 };
+let pluginUpdate = null;
+let pendingUpdateConfirm = null;
+let dismissedUpdateBanner = false;
 let selectedRepoRoot = null;
 let lastError = null;
 let pendingAction = null;
@@ -176,6 +179,9 @@ function computeSignature() {
     workspaceUris,
     repos,
     topListening,
+    pluginUpdate,
+    pendingUpdateConfirm,
+    dismissedUpdateBanner,
     selectedRepoRoot,
     lastError,
     pendingAction,
@@ -185,9 +191,109 @@ function computeSignature() {
   });
 }
 
+function buildPluginUpdateBanner() {
+  if (!pluginUpdate) return null;
+  const showBanner =
+    pluginUpdate.updating ||
+    Boolean(pluginUpdate.error) ||
+    Boolean(pendingUpdateConfirm) ||
+    (pluginUpdate.needsRestart && !dismissedUpdateBanner) ||
+    Boolean(pluginUpdate.updateAvailable);
+  if (!showBanner) return null;
+
+  const tone = pluginUpdate.error
+    ? "update-banner-error"
+    : pluginUpdate.needsRestart
+      ? "update-banner-done"
+      : pendingUpdateConfirm
+        ? "update-banner-warn"
+        : "update-banner-info";
+  const banner = el("section", `update-banner ${tone}`);
+
+  if (pluginUpdate.needsRestart && !pluginUpdate.updating) {
+    const row = el("div", "update-banner-row");
+    const text = el("div", "update-banner-text");
+    const ver = pluginUpdate.updatedToVersion ? `v${pluginUpdate.updatedToVersion}` : "latest version";
+    text.appendChild(el("strong", "update-banner-title", `Updated to ${ver}`));
+    text.appendChild(
+      el("span", "update-banner-sub", "Reload Antigravity if changes do not appear right away. Your Unpaged sign-in stays saved.")
+    );
+    row.appendChild(text);
+    const dismissBtn = el("button", "btn-link btn-link-muted", "Dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.addEventListener("click", () => {
+      dismissedUpdateBanner = true;
+      renderPanel(true);
+    });
+    row.appendChild(dismissBtn);
+    banner.appendChild(row);
+    return banner;
+  }
+
+  if (pendingUpdateConfirm && !pluginUpdate.updating) {
+    const text = el("div", "update-banner-text");
+    text.appendChild(el("strong", "update-banner-title", "Update while work is running?"));
+    text.appendChild(
+      el(
+        "span",
+        "update-banner-sub",
+        `${pendingUpdateConfirm.warning} Updating may restart this panel — your Unpaged sign-in stays saved.`
+      )
+    );
+    banner.appendChild(text);
+    const actions = el("div", "update-banner-actions");
+    const confirmBtn = el("button", "btn btn-amber btn-compact", "Update anyway");
+    confirmBtn.type = "button";
+    confirmBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    confirmBtn.addEventListener("click", () => handlePluginUpdate(true));
+    const cancelBtn = el("button", "btn btn-secondary btn-compact", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      pendingUpdateConfirm = null;
+      renderPanel(true);
+    });
+    actions.appendChild(confirmBtn);
+    actions.appendChild(cancelBtn);
+    banner.appendChild(actions);
+    return banner;
+  }
+
+  const row = el("div", "update-banner-row");
+  const text = el("div", "update-banner-text");
+  if (pluginUpdate.updating) {
+    text.appendChild(el("strong", "update-banner-title", "Updating Unpaged plugin…"));
+    text.appendChild(el("span", "update-banner-sub", "Your Unpaged sign-in stays saved."));
+  } else if (pluginUpdate.error) {
+    text.appendChild(el("strong", "update-banner-title", "Plugin update failed"));
+    text.appendChild(el("span", "update-banner-sub", `${pluginUpdate.error} Or run: npx unpaged-cli update`));
+  } else {
+    const versions =
+      pluginUpdate.currentVersion && pluginUpdate.latestVersion
+        ? `v${pluginUpdate.currentVersion} → v${pluginUpdate.latestVersion}`
+        : "New version";
+    text.appendChild(el("strong", "update-banner-title", `Update available · ${versions}`));
+    text.appendChild(el("span", "update-banner-sub", "Keeps your shared Unpaged sign-in."));
+  }
+  row.appendChild(text);
+
+  const btnLabel = pluginUpdate.updating ? "Updating…" : pluginUpdate.error ? "Retry" : "Update";
+  const btnClass = pluginUpdate.error ? "btn btn-secondary btn-compact" : "btn btn-primary btn-compact";
+  const updateBtn = el("button", btnClass, btnLabel);
+  updateBtn.type = "button";
+  updateBtn.disabled = Boolean(pluginUpdate.updating) || pendingAction !== null || pendingAutoToggle;
+  updateBtn.addEventListener("click", () => handlePluginUpdate(false));
+  row.appendChild(updateBtn);
+  banner.appendChild(row);
+  return banner;
+}
+
 function renderEmpty(title, subtitle) {
   clearElement(appEl);
   const stack = el("div", "panel-stack");
+  const updateBanner = buildPluginUpdateBanner();
+  if (updateBanner) {
+    stack.appendChild(updateBanner);
+  }
   const card = el("section", "panel-card");
   const header = el("header", "panel-header");
   header.appendChild(el("span", "eyebrow", "UNPAGED"));
@@ -759,6 +865,11 @@ function renderPanel(force = false) {
   topbar.appendChild(meta);
   stack.appendChild(topbar);
 
+  const updateBanner = buildPluginUpdateBanner();
+  if (updateBanner) {
+    stack.appendChild(updateBanner);
+  }
+
   const listening = activeListeningState(repo);
   stack.appendChild(buildVisualPlanSection(repo, listening));
   stack.appendChild(buildListeningSection(repo, listening));
@@ -821,6 +932,9 @@ async function refreshStatus() {
     if (data?.listening) {
       topListening = data.listening;
     }
+    if (data?.pluginUpdate) {
+      pluginUpdate = data.pluginUpdate;
+    }
     renderPanel();
     scheduleNextPoll();
   } catch (error) {
@@ -828,6 +942,49 @@ async function refreshStatus() {
     renderPanel(true);
   } finally {
     refreshInFlight = false;
+  }
+}
+
+async function handlePluginUpdate(force = false) {
+  if (pendingAction || pluginUpdate?.updating) return;
+  pendingAction = "plugin:update";
+  pendingUpdateConfirm = null;
+  dismissedUpdateBanner = false;
+  lastError = null;
+  if (pluginUpdate) {
+    pluginUpdate = { ...pluginUpdate, updating: true, error: null };
+  }
+  renderPanel(true);
+  try {
+    const res = await sidecarFetch("/api/plugin/update", { force: Boolean(force) });
+    if (res?.pluginUpdate) {
+      pluginUpdate = res.pluginUpdate;
+    }
+    scheduleNextPoll();
+  } catch (error) {
+    if (error?.status === 409 && error?.data?.needsConfirm) {
+      if (error.data.pluginUpdate) {
+        pluginUpdate = error.data.pluginUpdate;
+      } else if (pluginUpdate) {
+        pluginUpdate = { ...pluginUpdate, updating: false };
+      }
+      pendingUpdateConfirm = {
+        warning: error.data.warning || "Active background work is running.",
+      };
+    } else {
+      if (error?.data?.pluginUpdate) {
+        pluginUpdate = error.data.pluginUpdate;
+      } else if (pluginUpdate) {
+        pluginUpdate = {
+          ...pluginUpdate,
+          updating: false,
+          error: error?.message || "Could not update the Unpaged plugin.",
+        };
+      }
+    }
+  } finally {
+    pendingAction = null;
+    renderPanel(true);
   }
 }
 

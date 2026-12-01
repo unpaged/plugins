@@ -50,11 +50,13 @@ hardenWindowsCurrentDirectoryLookup();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = dirname(__dirname);
 const GUARD_SCRIPT_PATH = join(__dirname, "auto-lock-guard.mjs");
+const BRIDGE_SCRIPT_PATH = join(__dirname, "mcp-bridge.mjs");
 const DEFAULT_UNPAGED_MCP_CONFIG = Object.freeze({
   mcpServers: {
     unpaged: {
-      type: "http",
-      url: "https://mcp.unpaged.io/mcp",
+      type: "stdio",
+      command: "node",
+      args: [BRIDGE_SCRIPT_PATH],
     },
   },
 });
@@ -561,7 +563,7 @@ export async function runClaudeHeadless({
 
   // `--restricted` ignores user `enabledPlugins`, so explicitly load this
   // plugin directory (when running from the Claude Code plugin) or fall back
-  // to an explicit Unpaged HTTP MCP config so the worker has Unpaged tools.
+  // to an explicit Unpaged stdio MCP bridge config so the worker has Unpaged tools.
   let effectivePluginDir = pluginDir;
   let effectiveMcpConfig = mcpConfig;
   if (effectivePluginDir === undefined && effectiveMcpConfig === undefined) {

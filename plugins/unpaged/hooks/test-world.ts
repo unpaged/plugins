@@ -67,6 +67,8 @@ export function world(
     agents?: Array<{ id: string; status: string; type?: string; description?: string; teammateId?: string }>
     /** Optional environment variables (e.g. HOME) exposed to `$.env`. */
     env?: Record<string, string>
+    /** Optional latest Unpaged plugin version returned for daily update checks. */
+    latestPluginVersion?: string
   } = {},
 ) {
   const clock = mock.clock(on, { now: settings.now ?? 1_000_000 })
@@ -91,6 +93,7 @@ export function world(
     process: [] as { argv: string[]; stdin?: string }[],
     mcp: [] as { tool: string; args: Record<string, unknown> }[],
     fetch: [] as { url: string; authorization?: string }[],
+    updateFetches: [] as string[],
     submits: [] as string[],
     /** How many prompts had been submitted when each comment_reply reached the server. */
     submitsAtReply: [] as number[],
@@ -206,6 +209,20 @@ export function world(
   })
   let served = 0
   on('http.fetch', (_$, e) => {
+    if (e.url.startsWith('https://raw.githubusercontent.com/unpaged/plugins/')) {
+      calls.updateFetches.push(e.url)
+      if (!settings.latestPluginVersion) {
+        return { value: { status: 204, ok: false, headers: {}, text: '' } }
+      }
+      return {
+        value: {
+          status: 200,
+          ok: true,
+          headers: {},
+          text: JSON.stringify({ name: 'unpaged', version: settings.latestPluginVersion }),
+        },
+      }
+    }
     if (settings.hangPolls) {
       calls.fetch.push({ url: e.url, authorization: e.init?.headers?.Authorization })
       return new Promise(() => {}) as never

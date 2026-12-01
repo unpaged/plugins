@@ -17,7 +17,7 @@ Resolve what to render, in this order:
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin. If its tools (e.g. `document_create`) are missing or return an authentication error, tell the user to run `/mcp` (or open **Customize → Installed** and choose **Sign in** on **unpaged** in the GitHub Copilot app), authenticate the **unpaged** server (sign in with their Unpaged account — free tier works), and re-run `/unpaged:visual-plan`. Do not fall back to ASCII art, Mermaid in chat, or a local file.
+The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge (requires Node.js 22+ on `PATH`). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `document_create`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once across Claude Code, GitHub Copilot, Antigravity, and Codex — free tier works) and re-run `/unpaged:visual-plan` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to ASCII art, Mermaid in chat, or a local file.
 
 ## Mocks (only when they already exist)
 

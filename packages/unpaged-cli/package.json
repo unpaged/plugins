@@ -1,0 +1,51 @@
+{
+  "name": "unpaged-cli",
+  "version": "0.1.0",
+  "description": "Install, sign in once, and update Unpaged plugins across Claude Code, Antigravity, Codex, and GitHub Copilot.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "unpaged-cli": "./bin/unpaged-cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/agents.mjs",
+    "src/auth-store.mjs",
+    "src/cli.mjs",
+    "src/mcp-bridge.mjs",
+    "src/oauth-client.mjs",
+    "src/update-check-core.mjs",
+    "src/update-check.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "author": {
+    "name": "Unpaged",
+    "url": "https://unpaged.io"
+  },
+  "homepage": "https://unpaged.io/mcp",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unpaged/plugins.git",
+    "directory": "packages/unpaged-cli"
+  },
+  "bugs": {
+    "url": "https://github.com/unpaged/plugins/issues"
+  },
+  "keywords": [
+    "unpaged",
+    "mcp",
+    "claude-code",
+    "antigravity",
+    "codex",
+    "copilot",
+    "plugins",
+    "whiteboard"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
