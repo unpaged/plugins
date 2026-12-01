@@ -23,3 +23,15 @@ jobs:
         run: node --test packages/unpaged-cli/src/*.test.mjs plugins/unpaged/monitors/*.test.mjs plugins/unpaged/extensions/unpaged/*.test.mjs plugins/unpaged-antigravity/monitors/*.test.mjs plugins/unpaged-antigravity/sidecars/architecture/*.test.mjs plugins/unpaged-codex/runtime/*.test.mjs scripts/*.test.mjs
       - name: Check whitespace
         run: git diff --check
+
+  cli-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Test unpaged-cli and bridge parity on Windows
+        run: |
+          node scripts/check-bridge-parity.mjs
+          node --test packages/unpaged-cli/src/*.test.mjs scripts/check-bridge-parity.test.mjs
