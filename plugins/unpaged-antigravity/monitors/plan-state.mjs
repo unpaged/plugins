@@ -34,7 +34,7 @@ import {
   resolveCommonGitDir,
   resolveGitDirPointer,
 } from "./pr-preview-core.mjs";
-import { extractPrUrlsFromText } from "./pr-status-core.mjs";
+import { extractCreatedPrUrlsFromOutput } from "./pr-status-core.mjs";
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const MAX_GIT_CONFIG_BYTES = 256 * 1024;
@@ -414,13 +414,7 @@ export async function extractPrUrlsFromTranscript(transcriptPath, stepIdx) {
   }
   const extractFromEntry = (record) => {
     if (!record || typeof record !== "object") return [];
-    const contentText =
-      typeof record.content === "string"
-        ? record.content
-        : record.content !== undefined && record.content !== null
-          ? JSON.stringify(record.content)
-          : "";
-    return extractPrUrlsFromText(contentText).map((item) => item.url);
+    return extractCreatedPrUrlsFromOutput(record.content).map((item) => item.url);
   };
 
   let prUrls = extractFromEntry(entry);

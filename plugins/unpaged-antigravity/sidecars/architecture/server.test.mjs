@@ -1383,6 +1383,7 @@ test("sidecar /api/status resolves real repoName for worktrees, merges multi-rep
                 url: "https://github.com/iliedanila/unpaged/pull/1153",
                 state: "OPEN",
                 isDraft: false,
+                headRepositoryOwner: { login: "iliedanila" },
                 createdAt: "2026-12-01T18:00:00Z",
                 updatedAt: "2026-12-01T21:00:00Z",
                 statusCheckRollup: [
@@ -1394,11 +1395,22 @@ test("sidecar /api/status resolves real repoName for worktrees, merges multi-rep
                 url: "https://github.com/iliedanila/unpaged/pull/1154",
                 state: "OPEN",
                 isDraft: true,
+                headRepositoryOwner: { login: "iliedanila" },
                 createdAt: "2026-12-01T20:00:00Z",
                 updatedAt: "2026-12-01T20:00:00Z",
                 statusCheckRollup: [
                   { __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" },
                 ],
+              },
+              {
+                // Fork PR from another owner sharing the branch name must never appear.
+                url: "https://github.com/iliedanila/unpaged/pull/999",
+                state: "OPEN",
+                isDraft: false,
+                headRepositoryOwner: { login: "other-fork-user" },
+                createdAt: "2026-12-01T20:30:00Z",
+                updatedAt: "2026-12-01T20:30:00Z",
+                statusCheckRollup: [],
               },
             ],
           };

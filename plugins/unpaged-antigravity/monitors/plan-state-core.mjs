@@ -43,7 +43,7 @@ export function deriveRepoName(repoTopLevel, commonGitDir = null) {
   const commonParts = pathSegments(commonGitDir);
   if (commonParts.length > 0) {
     const commonBase = commonParts[commonParts.length - 1];
-    if (commonBase === ".git") {
+    if (commonBase.startsWith(".")) {
       if (commonParts.length >= 2) {
         return commonParts[commonParts.length - 2];
       }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  extractCreatedPrUrlsFromOutput,
   extractPrUrlsFromText,
   isPrCreateCommand,
   isPrStateChangingCommand,
@@ -43,12 +44,15 @@ test("parsePrUrlInfo validates strict HTTPS pull request URLs and rejects unsafe
   }
 });
 
-test("extractPrUrlsFromText deduplicates valid URLs and skips dry-run output", () => {
+test("extractPrUrlsFromText and extractCreatedPrUrlsFromOutput capture created PRs only and ignore prose, body links, hints, and dry-run", () => {
   const out = extractPrUrlsFromText(
     [
       "Creating pull request for feat/x into main",
       "https://github.com/iliedanila/unpaged/pull/1153",
-      "Also opened https://github.com/unpaged/plugins/pull/68 and duplicate https://GITHUB.COM/iliedanila/unpaged/pull/1153",
+      "    gh event listen --resource https://github.com/iliedanila/unpaged/pull/999 --event com.github.pull_request.state.changed.v1",
+      "Follow-up to https://github.com/acme/app/pull/17",
+      "https://github.com/unpaged/plugins/pull/68",
+      "https://GITHUB.COM/iliedanila/unpaged/pull/1153",
     ].join("\n")
   );
   assert.deepEqual(
@@ -57,6 +61,53 @@ test("extractPrUrlsFromText deduplicates valid URLs and skips dry-run output", (
       "https://github.com/iliedanila/unpaged/pull/1153",
       "https://github.com/unpaged/plugins/pull/68",
     ]
+  );
+
+  // Structured MCP PR response ignores PR links inside `body`.
+  const fromObj = extractCreatedPrUrlsFromOutput({
+    html_url: "https://github.com/acme/app/pull/42",
+    body: "Follow-up to https://github.com/acme/app/pull/17 and depends on https://github.com/acme/lib/pull/5",
+  });
+  assert.deepEqual(
+    fromObj.map((item) => item.url),
+    ["https://github.com/acme/app/pull/42"]
+  );
+
+  // MCP content[].text wrapped JSON and _links.html.href also ignore `body`.
+  const fromMcpContent = extractCreatedPrUrlsFromOutput({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          _links: { html: { href: "https://github.com/acme/app/pull/43" } },
+          body: "Supersedes https://github.com/acme/app/pull/10",
+        }),
+      },
+    ],
+  });
+  assert.deepEqual(
+    fromMcpContent.map((item) => item.url),
+    ["https://github.com/acme/app/pull/43"]
+  );
+
+  // Pretty-printed JSON wrapped after Antigravity transcript headers ignores `body`.
+  const fromWrappedJson = extractCreatedPrUrlsFromOutput(
+    [
+      "Created At: 2026-12-02T00:00:00Z",
+      "Completed At: 2026-12-02T00:00:01Z",
+      JSON.stringify(
+        {
+          html_url: "https://github.com/acme/app/pull/44",
+          body: "Relates to https://github.com/acme/app/pull/12",
+        },
+        null,
+        2
+      ),
+    ].join("\n")
+  );
+  assert.deepEqual(
+    fromWrappedJson.map((item) => item.url),
+    ["https://github.com/acme/app/pull/44"]
   );
 
   assert.deepEqual(
@@ -234,6 +285,7 @@ test("createPrStatusTracker caches open vs merged TTLs, seeds from branch list, 
         return { ok: false, unavailable: true, error: "not logged into any GitHub hosts" };
       }
       if (args[0] === "pr" && args[1] === "list") {
+        assert.ok(args[args.indexOf("--json") + 1].includes("headRepositoryOwner"));
         return {
           ok: true,
           data: [
@@ -241,9 +293,20 @@ test("createPrStatusTracker caches open vs merged TTLs, seeds from branch list, 
               url: "https://github.com/iliedanila/unpaged/pull/1153",
               state: "OPEN",
               isDraft: false,
+              headRepositoryOwner: { login: "iliedanila" },
               createdAt: "2026-12-01T18:00:00Z",
               updatedAt: "2026-12-01T21:00:00Z",
               statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+            },
+            {
+              // Fork PR from a different owner sharing the same branch name must be excluded.
+              url: "https://github.com/iliedanila/unpaged/pull/999",
+              state: "OPEN",
+              isDraft: false,
+              headRepositoryOwner: { login: "someone-else" },
+              createdAt: "2026-12-01T18:30:00Z",
+              updatedAt: "2026-12-01T21:00:00Z",
+              statusCheckRollup: [],
             },
           ],
         };
@@ -277,13 +340,23 @@ test("createPrStatusTracker caches open vs merged TTLs, seeds from branch list, 
     );
     assert.equal(calls.length, 0);
 
-    // 2. Non-default branch triggers background gh pr list and seeds per-URL cache.
+    // 2. Non-default branch triggers background gh pr list, filters out other fork owners, and seeds per-URL cache.
     assert.deepEqual(
       tracker.getBranchPrs({ repoRoot: "/repo", branch: "feat/x", isDefaultBranch: false, originSlug: "iliedanila/unpaged" }),
       []
     );
     await tracker.whenIdle();
     assert.equal(calls.length, 1);
+    const branchPrs = tracker.getBranchPrs({
+      repoRoot: "/repo",
+      branch: "feat/x",
+      isDefaultBranch: false,
+      originSlug: "iliedanila/unpaged",
+    });
+    assert.deepEqual(
+      branchPrs.map((p) => p.number),
+      [1153]
+    );
 
     const seeded = tracker.getPrSnapshot([
       "https://github.com/iliedanila/unpaged/pull/1153",

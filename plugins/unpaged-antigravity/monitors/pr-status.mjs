@@ -12,6 +12,7 @@ import { buildCliSpawnPlan } from "./auto-architecture-worker.mjs";
 import { normalizePrStatus, parsePrUrlInfo } from "./pr-status-core.mjs";
 
 const GH_JSON_FIELDS = "number,url,state,isDraft,createdAt,updatedAt,statusCheckRollup";
+const GH_BRANCH_LIST_JSON_FIELDS = `${GH_JSON_FIELDS},headRepositoryOwner`;
 const GH_TIMEOUT_MS = 12 * 1000;
 const GH_MAX_BUFFER = 2 * 1024 * 1024;
 const DEFAULT_OPEN_TTL_MS = 30 * 1000;
@@ -251,14 +252,19 @@ export function createPrStatusTracker({
     });
   }
 
-  function scheduleBranchFetch(repoRoot, branch, cacheKey) {
+  function scheduleBranchFetch(repoRoot, branch, originSlug, cacheKey) {
     if (closed || !enabled || inFlightBranches.has(cacheKey)) return;
     if (now() < ghUnavailableUntil) return;
+    const expectedOwner =
+      typeof originSlug === "string" && originSlug.includes("/")
+        ? originSlug.split("/")[0].trim().toLowerCase()
+        : "";
+    if (!expectedOwner) return;
     inFlightBranches.add(cacheKey);
     enqueue(async (signal) => {
       try {
         const res = await execGh(
-          ["pr", "list", "--head", branch, "--state", "all", "--limit", "10", "--json", GH_JSON_FIELDS],
+          ["pr", "list", "--head", branch, "--state", "all", "--limit", "10", "--json", GH_BRANCH_LIST_JSON_FIELDS],
           { cwd: repoRoot, signal }
         );
         if (closed || res?.aborted) return;
@@ -266,6 +272,11 @@ export function createPrStatusTracker({
         if (res?.ok && Array.isArray(res.data)) {
           const items = [];
           for (const raw of res.data) {
+            const headOwner =
+              typeof raw?.headRepositoryOwner?.login === "string"
+                ? raw.headRepositoryOwner.login.trim().toLowerCase()
+                : "";
+            if (!headOwner || headOwner !== expectedOwner) continue;
             const normalized = normalizePrStatus(raw);
             if (!normalized) continue;
             items.push(normalized);
@@ -308,12 +319,14 @@ export function createPrStatusTracker({
       if (!enabled || closed || isDefaultBranch || !repoRoot || !branch || !originSlug) {
         return [];
       }
-      const cacheKey = `${repoRoot}\n${branch}`;
+      const cleanSlug = String(originSlug).trim().toLowerCase();
+      if (!cleanSlug.includes("/")) return [];
+      const cacheKey = `${repoRoot}\n${branch}\n${cleanSlug}`;
       const nowMs = now();
       const minFreshMs = parseMinFreshMs(minFreshAt);
       const cached = branchCache.get(cacheKey);
       if (!isBranchFresh(cached, nowMs, minFreshMs)) {
-        scheduleBranchFetch(repoRoot, branch, cacheKey);
+        scheduleBranchFetch(repoRoot, branch, cleanSlug, cacheKey);
       }
       return cached?.items ? [...cached.items] : [];
     },

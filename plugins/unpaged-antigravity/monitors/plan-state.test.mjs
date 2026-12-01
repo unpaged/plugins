@@ -365,6 +365,10 @@ test("deriveRepoName resolves real repo name for linked worktrees and migrates l
     deriveRepoName("C:\\worktrees\\feat-x", "C:\\repos\\unpaged\\.git"),
     "unpaged"
   );
+  assert.equal(
+    deriveRepoName("/Users/dev/project/feature-x", "/Users/dev/project/.bare"),
+    "project"
+  );
   assert.equal(deriveRepoName("/tmp/wt", "/srv/unpaged.git"), "unpaged");
   assert.equal(deriveRepoName("/tmp/standalone", null), "standalone");
 
@@ -534,7 +538,7 @@ test("post-tool-state captures multi-PR and cross-repo PRs from direct output, t
       JSON.stringify({
         step_index: 55,
         type: "GENERIC",
-        content: "Opened https://github.com/unpaged/plugins/pull/69\n",
+        content: "Creating pull request...\n\nhttps://github.com/unpaged/plugins/pull/69\n",
       }) + "\n",
       "utf8"
     );
@@ -558,7 +562,7 @@ test("post-tool-state captures multi-PR and cross-repo PRs from direct output, t
     );
     assert.deepEqual(rDry, { action: "noop" });
 
-    // 5. GitHub MCP PR creation tool also captures PR URL.
+    // 5. GitHub MCP PR creation tool captures only html_url, never PR URLs mentioned in body.
     const rMcp = await handlePostToolState(
       {
         conversationId: "conv-1",
@@ -568,11 +572,15 @@ test("post-tool-state captures multi-PR and cross-repo PRs from direct output, t
           name: "call_mcp_tool",
           args: { ServerName: "github", ToolName: "create_pull_request", Arguments: {} },
         },
-        toolResponse: { html_url: "https://github.com/iliedanila/unpaged/pull/1156" },
+        toolResponse: {
+          html_url: "https://github.com/iliedanila/unpaged/pull/1156",
+          body: "Follow-up to https://github.com/iliedanila/unpaged/pull/17 and https://github.com/acme/lib/pull/5",
+        },
       },
       { homeDir: home }
     );
     assert.equal(rMcp.action, "pr-captured");
+    assert.deepEqual(rMcp.prUrls, ["https://github.com/iliedanila/unpaged/pull/1156"]);
 
     // 6. gh pr merge bumps prInvalidatedAt.
     const mergeNow = Date.parse("2026-12-02T01:00:00Z");

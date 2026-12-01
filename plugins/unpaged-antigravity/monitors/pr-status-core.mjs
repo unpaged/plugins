@@ -8,7 +8,6 @@ export const MAX_PRS_PER_PLAN = 20;
 export const DISCOVERED_CLOSED_PR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PLAN_PR_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
-const PR_URL_GLOBAL = /https:\/\/[^\s"'<>)\]]+\/pull\/[1-9]\d*/g;
 const SAFE_HOST = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 const SAFE_PR_PATH = /^\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d{0,9})\/?$/;
 const DRY_RUN_FLAG = /(?:^|[\s=])--dry-run(?:=\S+)?(?=$|[\s;&|)`"'])/;
@@ -81,9 +80,77 @@ export function parsePrUrlInfo(rawUrl) {
   };
 }
 
+function collectStructuredPrUrls(value, seen, results, depth = 0) {
+  if (depth > 4 || results.length >= MAX_PRS_PER_PLAN || !value) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        collectStructuredPrUrls(JSON.parse(trimmed), seen, results, depth + 1);
+        return;
+      } catch {
+        // Fall through to standalone-line extraction for plain text.
+      }
+    }
+    for (const item of extractPrUrlsFromText(trimmed)) {
+      const key = item.url.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(item);
+      if (results.length >= MAX_PRS_PER_PLAN) break;
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectStructuredPrUrls(item, seen, results, depth + 1);
+      if (results.length >= MAX_PRS_PER_PLAN) break;
+    }
+    return;
+  }
+  if (typeof value !== "object") return;
+
+  const addCandidateUrl = (raw) => {
+    const info = parsePrUrlInfo(raw);
+    if (!info) return;
+    const key = info.url.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(info);
+  };
+
+  // Prefer canonical created-PR URL fields only; never scan `body` or prose descriptions.
+  addCandidateUrl(value.html_url);
+  addCandidateUrl(value.htmlUrl);
+  addCandidateUrl(value.url);
+  if (value._links && typeof value._links === "object") {
+    addCandidateUrl(value._links.html?.href);
+  }
+  if (value.pull_request && typeof value.pull_request === "object") {
+    collectStructuredPrUrls(value.pull_request, seen, results, depth + 1);
+  }
+  if (value.pullRequest && typeof value.pullRequest === "object") {
+    collectStructuredPrUrls(value.pullRequest, seen, results, depth + 1);
+  }
+  if (value.data && typeof value.data === "object") {
+    collectStructuredPrUrls(value.data, seen, results, depth + 1);
+  }
+  if (Array.isArray(value.content)) {
+    for (const block of value.content) {
+      if (block && typeof block === "object" && typeof block.text === "string") {
+        collectStructuredPrUrls(block.text, seen, results, depth + 1);
+      }
+      if (results.length >= MAX_PRS_PER_PLAN) break;
+    }
+  }
+}
+
 /**
- * Extracts all unique valid HTTPS pull request URLs from command or tool
- * output text, ignoring `gh pr create --dry-run` previews.
+ * Extracts created pull request URLs from plain command output text by keeping
+ * only valid PR URLs that sit alone on their own line (as `gh pr create`
+ * prints them), ignoring PR links mentioned inside prose, hints, or dry-run
+ * previews.
  */
 export function extractPrUrlsFromText(text) {
   if (typeof text !== "string" || !text || DRY_RUN_HEADER.test(text)) {
@@ -91,14 +158,80 @@ export function extractPrUrlsFromText(text) {
   }
   const seen = new Set();
   const results = [];
-  for (const match of text.matchAll(PR_URL_GLOBAL)) {
-    const info = parsePrUrlInfo(match[0]);
+  for (const rawLine of text.split(/\r?\n/)) {
+    const info = parsePrUrlInfo(rawLine.trim());
     if (!info) continue;
     const key = info.url.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     results.push(info);
     if (results.length >= MAX_PRS_PER_PLAN) break;
+  }
+  return results;
+}
+
+/**
+ * Extracts created pull request URLs from either a structured tool/MCP response
+ * object (reading only canonical PR URL fields, never `body`) or plain/wrapped
+ * command output text (keeping standalone PR URL lines or embedded JSON PR
+ * payloads while skipping `--dry-run` output).
+ */
+export function extractCreatedPrUrlsFromOutput(payload) {
+  if (payload === null || payload === undefined) return [];
+  const seen = new Set();
+  const results = [];
+
+  if (typeof payload === "string") {
+    if (!payload.trim() || DRY_RUN_HEADER.test(payload)) return [];
+    const trimmed = payload.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        collectStructuredPrUrls(JSON.parse(trimmed), seen, results, 0);
+        return results;
+      } catch {
+        // Not a single JSON payload; inspect lines below.
+      }
+    }
+    // Check standalone PR URL lines and single-line JSON payloads.
+    for (const rawLine of payload.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const standalone = parsePrUrlInfo(line);
+      if (standalone) {
+        const key = standalone.url.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push(standalone);
+        }
+        if (results.length >= MAX_PRS_PER_PLAN) break;
+        continue;
+      }
+      if (line.startsWith("{") || line.startsWith("[")) {
+        try {
+          collectStructuredPrUrls(JSON.parse(line), seen, results, 0);
+        } catch {
+          // Ignore non-JSON lines.
+        }
+        if (results.length >= MAX_PRS_PER_PLAN) break;
+      }
+    }
+    // Handle multi-line pretty-printed JSON following transcript metadata headers.
+    if (results.length === 0) {
+      const jsonBlockStart = payload.search(/(?:^|\r?\n)\s*\{/);
+      if (jsonBlockStart >= 0) {
+        const slice = payload.slice(jsonBlockStart).trim();
+        try {
+          collectStructuredPrUrls(JSON.parse(slice), seen, results, 0);
+        } catch {
+          // Ignore non-JSON trailing text.
+        }
+      }
+    }
+    return results;
+  }
+
+  if (typeof payload === "object") {
+    collectStructuredPrUrls(payload, seen, results, 0);
   }
   return results;
 }

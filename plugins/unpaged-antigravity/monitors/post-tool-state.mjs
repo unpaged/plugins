@@ -35,7 +35,7 @@ import {
 } from "./plan-state.mjs";
 import { GITHUB_PR_CREATE_TOOL } from "./pr-preview-core.mjs";
 import {
-  extractPrUrlsFromText,
+  extractCreatedPrUrlsFromOutput,
   isPrCreateCommand,
   isPrStateChangingCommand,
   parsePrUrlInfo,
@@ -95,7 +95,7 @@ function sessionWorkspacePaths(input, toolArgs) {
   return out;
 }
 
-function extractDirectResponseText(input) {
+function extractDirectResponsePrUrls(input) {
   const candidates = [
     input?.toolResponse,
     input?.tool_response,
@@ -103,17 +103,11 @@ function extractDirectResponseText(input) {
     input?.result,
   ];
   for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) return candidate;
-    if (candidate && typeof candidate === "object") {
-      try {
-        const serialized = JSON.stringify(candidate);
-        if (serialized && serialized !== "{}") return serialized;
-      } catch {
-        // Ignore non-serializable values.
-      }
-    }
+    if (candidate === null || candidate === undefined) continue;
+    const found = extractCreatedPrUrlsFromOutput(candidate).map((item) => item.url);
+    if (found.length > 0) return found;
   }
-  return "";
+  return [];
 }
 
 function isGitHubPrCreateCall(toolName, toolArgs) {
@@ -131,7 +125,7 @@ async function captureCreatedPullRequests(input, toolArgs, { homeDir, now }) {
   const workspaceDirs = sessionWorkspacePaths(input, toolArgs);
   if (workspaceDirs.length === 0) return { action: "noop" };
 
-  let prUrls = extractPrUrlsFromText(extractDirectResponseText(input)).map((item) => item.url);
+  let prUrls = extractDirectResponsePrUrls(input);
   const transcriptPath = normalizeCandidatePath(input?.transcriptPath);
   const stepIdx = Number.isSafeInteger(input?.stepIdx) && input.stepIdx >= 0 ? input.stepIdx : null;
 
