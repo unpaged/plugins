@@ -5,6 +5,7 @@
 // bridge across Claude Code, Antigravity, Codex, and GitHub Copilot.
 // Zero external dependencies; requires Node.js 22+.
 
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
@@ -504,4 +505,136 @@ export async function ensureFreshAuth({
         : "credential_store_error";
     return { status: "transient_error", reason };
   }
+}
+
+const PROXY_ENV_NAMES = new Set(["HTTP_PROXY", "HTTPS_PROXY"]);
+
+/**
+ * Normalizes an HTTP_PROXY / HTTPS_PROXY value to a form Node's startup
+ * `NODE_USE_ENV_PROXY=1` parser (undici `EnvHttpProxyAgent`) accepts without
+ * throwing at process startup. Prefixes `http://` when no scheme is present
+ * (matching curl/git/Go) and rejects unsupported protocols, non-root paths,
+ * queries, hashes, or malformed URLs.
+ */
+export function normalizeProxyUrl(rawValue) {
+  if (typeof rawValue !== "string") return null;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return null;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname &&
+      parsed.pathname === "/" &&
+      !parsed.search &&
+      !parsed.hash
+    ) {
+      return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes a sanitized child environment with `NODE_USE_ENV_PROXY=1` when at
+ * least one valid HTTP/HTTPS proxy variable is configured and the process has
+ * not already opted in or explicitly opted out (`NODE_USE_ENV_PROXY=0`).
+ * Invalid proxy entries are dropped so Node's startup parser cannot crash.
+ * Returns `null` when no re-exec is needed.
+ */
+export function buildProxyReexecEnv(env = process.env, execArgv = process.execArgv) {
+  if (Array.isArray(execArgv) && execArgv.includes("--use-env-proxy")) return null;
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "NODE_USE_ENV_PROXY" && env[key] !== undefined) return null;
+    if (
+      upper === "NODE_OPTIONS" &&
+      typeof env[key] === "string" &&
+      /(^|\s)--use-env-proxy(\s|$)/.test(env[key])
+    ) {
+      return null;
+    }
+  }
+
+  let hasAnyProxyVar = false;
+  let hasValidProxy = false;
+  const nextEnv = { ...env };
+  for (const key of Object.keys(nextEnv)) {
+    if (!PROXY_ENV_NAMES.has(key.toUpperCase())) continue;
+    const raw = nextEnv[key];
+    if (typeof raw !== "string" || !raw.trim()) {
+      delete nextEnv[key];
+      continue;
+    }
+    hasAnyProxyVar = true;
+    const normalized = normalizeProxyUrl(raw);
+    if (normalized) {
+      nextEnv[key] = normalized;
+      hasValidProxy = true;
+    } else {
+      delete nextEnv[key];
+    }
+  }
+
+  if (!hasAnyProxyVar || !hasValidProxy) return null;
+  nextEnv.NODE_USE_ENV_PROXY = "1";
+  return nextEnv;
+}
+
+/**
+ * Re-executes the current Node entrypoint with `childEnv` and `stdio: "inherit"`,
+ * forwarding termination signals and exit status cleanly.
+ */
+export function reexecWithEnv(childEnv, { label = "unpaged" } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
+      env: childEnv,
+      stdio: "inherit",
+    });
+    const onSigTerm = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore if the child already exited.
+      }
+    };
+    const onSigInt = () => {
+      if (!process.stdin.isTTY) {
+        try {
+          child.kill("SIGINT");
+        } catch {
+          // Ignore if the child already exited.
+        }
+      }
+    };
+    process.on("SIGTERM", onSigTerm);
+    process.on("SIGINT", onSigInt);
+    const cleanup = () => {
+      process.off("SIGTERM", onSigTerm);
+      process.off("SIGINT", onSigInt);
+    };
+    child.on("error", (err) => {
+      cleanup();
+      process.stderr.write(`${label}: failed to start with proxy support: ${err.message}\n`);
+      process.exitCode = 1;
+      resolve();
+    });
+    child.on("exit", (code, signal) => {
+      cleanup();
+      if (signal) {
+        try {
+          process.kill(process.pid, signal);
+        } catch {
+          process.exitCode = 1;
+        }
+      } else {
+        process.exitCode = code ?? 1;
+      }
+      resolve();
+    });
+  });
 }

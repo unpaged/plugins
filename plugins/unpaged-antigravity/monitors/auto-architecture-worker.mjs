@@ -57,9 +57,6 @@ const DEFAULT_UNPAGED_MCP_CONFIG = Object.freeze({
       type: "stdio",
       command: "node",
       args: [BRIDGE_SCRIPT_PATH],
-      env: {
-        NODE_USE_ENV_PROXY: "1",
-      },
     },
   },
 });

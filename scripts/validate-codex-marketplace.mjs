@@ -36,7 +36,6 @@ export async function validateUnpagedPackage(source, manifest) {
     command: "node",
     args: ["runtime/mcp-bridge.mjs"],
     cwd: ".",
-    env: { NODE_USE_ENV_PROXY: "1" },
     env_vars: [
       "HOME",
       "USERPROFILE",
@@ -48,7 +47,7 @@ export async function validateUnpagedPackage(source, manifest) {
       "no_proxy",
       "NODE_EXTRA_CA_CERTS",
     ],
-  }, "Unpaged MCP bridge must use the fixed package entry point, proxy flag, and home/proxy environment");
+  }, "Unpaged MCP bridge must use the fixed package entry point and home/proxy environment");
   await component(source, "./runtime/mcp-bridge.mjs");
   await component(source, "./runtime/auth-store.mjs");
   assert.deepEqual(connection.mcpServers.unpaged_review, {

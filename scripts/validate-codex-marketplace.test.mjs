@@ -87,11 +87,11 @@ test("Unpaged requires its declared bundled MCP bridge, transport and entry poin
     {},
     { mcpServers: {} },
     { mcpServers: { unpaged: { type: "http", url: "https://mcp.unpaged.io/mcp" } } },
-    { mcpServers: { unpaged: { type: "stdio", command: "sh", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env: { NODE_USE_ENV_PROXY: "1" }, env_vars: validEnvVars } } },
-    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/other.mjs"], cwd: ".", env: { NODE_USE_ENV_PROXY: "1" }, env_vars: validEnvVars } } },
-    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: validEnvVars } } },
-    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env: { NODE_USE_ENV_PROXY: "1" }, env_vars: ["HOME", "USERPROFILE"] } } },
-    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env: { NODE_USE_ENV_PROXY: "1" }, env_vars: [] } } }
+    { mcpServers: { unpaged: { type: "stdio", command: "sh", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: validEnvVars } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/other.mjs"], cwd: ".", env_vars: validEnvVars } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env: { NODE_USE_ENV_PROXY: "1" }, env_vars: validEnvVars } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: ["HOME", "USERPROFILE"] } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: [] } } }
   ];
   for (const value of invalid) {
     const root = await fixture(t);

@@ -8,8 +8,13 @@ import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { AUTH_SCHEMA_VERSION, writeAuthRecord } from "./auth-store.mjs";
-import { CLI_VERSION, parseCliArgs, runCli, shouldReexecWithEnvProxy } from "./cli.mjs";
+import {
+  AUTH_SCHEMA_VERSION,
+  buildProxyReexecEnv,
+  normalizeProxyUrl,
+  writeAuthRecord,
+} from "./auth-store.mjs";
+import { CLI_VERSION, parseCliArgs, runCli } from "./cli.mjs";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN_PATH = fileURLToPath(new URL("../bin/unpaged-cli.mjs", import.meta.url));
@@ -265,35 +270,79 @@ describe("runCli flows", () => {
 });
 
 describe("proxy startup environment handling", () => {
-  it("re-execs only when a proxy var is set and NODE_USE_ENV_PROXY / --use-env-proxy are absent", () => {
-    assert.equal(shouldReexecWithEnvProxy({}, []), false);
-    assert.equal(shouldReexecWithEnvProxy({ HTTPS_PROXY: "   " }, []), false);
-    assert.equal(shouldReexecWithEnvProxy({ HTTPS_PROXY: "http://proxy:8080" }, []), true);
-    assert.equal(shouldReexecWithEnvProxy({ https_proxy: "http://proxy:8080" }, []), true);
-    assert.equal(shouldReexecWithEnvProxy({ HTTP_PROXY: "http://proxy:8080" }, []), true);
-    assert.equal(shouldReexecWithEnvProxy({ http_proxy: "http://proxy:8080" }, []), true);
+  it("normalizes scheme-less proxy values and rejects unsupported or malformed URLs", () => {
+    assert.equal(normalizeProxyUrl("http://proxy.corp:8080"), "http://proxy.corp:8080");
+    assert.equal(normalizeProxyUrl("https://proxy.corp:8443/"), "https://proxy.corp:8443/");
+    assert.equal(normalizeProxyUrl("proxy.corp:3128"), "http://proxy.corp:3128");
+    assert.equal(normalizeProxyUrl("user:pass@proxy.corp:3128"), "http://user:pass@proxy.corp:3128");
+    assert.equal(normalizeProxyUrl("[::1]:8080"), "http://[::1]:8080");
+    assert.equal(normalizeProxyUrl("   "), null);
+    assert.equal(normalizeProxyUrl("socks5://proxy.corp:1080"), null);
+    assert.equal(normalizeProxyUrl("http://proxy.corp:8080/path"), null);
+    assert.equal(normalizeProxyUrl("http://proxy.corp:8080?q=1"), null);
+    assert.equal(normalizeProxyUrl("http://proxy.corp:8080#frag"), null);
+    assert.equal(normalizeProxyUrl(":::garbage:::"), null);
+  });
+
+  it("builds a sanitized NODE_USE_ENV_PROXY=1 child env only when a valid HTTP(S) proxy is present", () => {
+    assert.equal(buildProxyReexecEnv({}, []), null);
+    assert.equal(buildProxyReexecEnv({ HTTPS_PROXY: "   " }, []), null);
+    assert.equal(buildProxyReexecEnv({ HTTP_PROXY: "socks5://proxy:1080" }, []), null);
+    assert.equal(buildProxyReexecEnv({ HTTP_PROXY: ":::bad:::" }, []), null);
     assert.equal(
-      shouldReexecWithEnvProxy({ HTTPS_PROXY: "http://proxy:8080", NODE_USE_ENV_PROXY: "1" }, []),
-      false,
+      buildProxyReexecEnv({ HTTPS_PROXY: "http://proxy:8080", NODE_USE_ENV_PROXY: "1" }, []),
+      null,
     );
     assert.equal(
-      shouldReexecWithEnvProxy({ HTTPS_PROXY: "http://proxy:8080", NODE_USE_ENV_PROXY: "0" }, []),
-      false,
+      buildProxyReexecEnv({ HTTPS_PROXY: "http://proxy:8080", NODE_USE_ENV_PROXY: "0" }, []),
+      null,
     );
     assert.equal(
-      shouldReexecWithEnvProxy({ HTTPS_PROXY: "http://proxy:8080" }, ["--use-env-proxy"]),
-      false,
+      buildProxyReexecEnv({ HTTPS_PROXY: "http://proxy:8080" }, ["--use-env-proxy"]),
+      null,
     );
     assert.equal(
-      shouldReexecWithEnvProxy(
+      buildProxyReexecEnv(
         { HTTPS_PROXY: "http://proxy:8080", NODE_OPTIONS: "--use-env-proxy" },
         [],
       ),
-      false,
+      null,
     );
+
+    const cleaned = buildProxyReexecEnv(
+      {
+        HTTPS_PROXY: "proxy.corp:8443",
+        HTTP_PROXY: "http://bad.example:8080/path",
+        http_proxy: "proxy.corp:3128",
+        NO_PROXY: "localhost,127.0.0.1",
+      },
+      [],
+    );
+    assert.ok(cleaned);
+    assert.equal(cleaned.NODE_USE_ENV_PROXY, "1");
+    assert.equal(cleaned.HTTPS_PROXY, "http://proxy.corp:8443");
+    assert.equal(cleaned.http_proxy, "http://proxy.corp:3128");
+    assert.equal("HTTP_PROXY" in cleaned, false);
+    assert.equal(cleaned.NO_PROXY, "localhost,127.0.0.1");
   });
 
-  it("re-execs bin/unpaged-cli.mjs with NODE_USE_ENV_PROXY=1 so login routes through HTTPS_PROXY", async (t) => {
+  it("runs bin/unpaged-cli.mjs --version cleanly with scheme-less and malformed proxy vars", async () => {
+    for (const proxyEnv of [
+      { HTTP_PROXY: "proxy.example:3128" },
+      { HTTPS_PROXY: "proxy.example:8443", HTTP_PROXY: "http://bad.example/path" },
+      { HTTP_PROXY: ":::garbage:::" },
+    ]) {
+      const env = { PATH: process.env.PATH, ...proxyEnv };
+      if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+      const { stdout } = await execFileAsync(process.execPath, [CLI_BIN_PATH, "--version"], {
+        env,
+        timeout: 10_000,
+      });
+      assert.equal(stdout.trim(), CLI_VERSION);
+    }
+  });
+
+  it("normalizes scheme-less HTTPS_PROXY and routes login through it via CONNECT", async (t) => {
     const [major, minor] = process.versions.node.split(".").map(Number);
     const supportsEnvProxy =
       major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21);
@@ -320,7 +369,10 @@ describe("proxy startup environment handling", () => {
           PATH: process.env.PATH,
           HOME: homeDir,
           USERPROFILE: homeDir,
-          HTTPS_PROXY: `http://127.0.0.1:${port}`,
+          // Scheme-less HTTPS_PROXY plus a malformed HTTP_PROXY that would
+          // crash Node if passed directly without normalization/dropping.
+          HTTPS_PROXY: `127.0.0.1:${port}`,
+          HTTP_PROXY: "http://bad.example:8080/path",
         };
         if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
         let failed = false;

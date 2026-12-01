@@ -5,9 +5,6 @@
       "command": "node",
       "args": ["runtime/mcp-bridge.mjs"],
       "cwd": ".",
-      "env": {
-        "NODE_USE_ENV_PROXY": "1"
-      },
       "env_vars": [
         "HOME",
         "USERPROFILE",

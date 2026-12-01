@@ -15,9 +15,11 @@ import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_MCP_URL,
+  buildProxyReexecEnv,
   ensureFreshAuth,
   normalizeAllowedOrigin,
   readAuthRecord,
+  reexecWithEnv,
 } from "./auth-store.mjs";
 
 export const BRIDGE_VERSION = "0.1.0";
@@ -819,11 +821,16 @@ export async function serveStdio({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  process.umask?.(0o077);
-  try {
-    await serveStdio();
-  } catch {
-    process.stderr.write("unpaged-mcp-bridge: fatal transport error\n");
-    process.exitCode = 1;
+  const proxyEnv = buildProxyReexecEnv();
+  if (proxyEnv) {
+    await reexecWithEnv(proxyEnv, { label: "unpaged-mcp-bridge" });
+  } else {
+    process.umask?.(0o077);
+    try {
+      await serveStdio();
+    } catch {
+      process.stderr.write("unpaged-mcp-bridge: fatal transport error\n");
+      process.exitCode = 1;
+    }
   }
 }

@@ -13,8 +13,9 @@ It is an experimental integration, with the recovery boundaries below.
   Node 24 is the tested support floor; no npm dependencies are required. Behind
   a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional
   `NODE_EXTRA_CA_CERTS`), use **Node.js 24.5+** so Node honors
-  `NODE_USE_ENV_PROXY=1` (`.mcp.json` sets `NODE_USE_ENV_PROXY=1` and forwards
-  the proxy and CA environment variables to the bundled `unpaged` bridge).
+  `NODE_USE_ENV_PROXY=1` (`.mcp.json` forwards the proxy and CA environment
+  variables to the bundled `unpaged` bridge, which enables `NODE_USE_ENV_PROXY=1`
+  automatically at startup).
 - Codex with local stdio MCP, native per-call task/workspace metadata, the
   public `queue` command and native `hooks/list` support. These source contracts
   were verified in native `0.155.0-alpha.9.2`; missing metadata fails closed.

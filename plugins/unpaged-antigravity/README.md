@@ -23,7 +23,7 @@ See the plan before the code. The `visual-plan` skill renders the plan Antigravi
 ## Requirements
 
 - **Google Antigravity** (`agy` CLI / Antigravity IDE) with plugin support, and the `agy` CLI on your `PATH` to install the plugin.
-- **Node.js 22 or newer** on your `PATH` (uses Node's built-in `fetch`; zero npm dependencies). Behind a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional `NODE_EXTRA_CA_CERTS`), use **Node.js 22.21+ or 24.5+** so Node honors `NODE_USE_ENV_PROXY=1` (set automatically by `mcp_config.json` and `unpaged-cli`).
+- **Node.js 22 or newer** on your `PATH` (uses Node's built-in `fetch`; zero npm dependencies). Behind a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional `NODE_EXTRA_CA_CERTS`), use **Node.js 22.21+ or 24.5+** so Node honors `NODE_USE_ENV_PROXY=1` (enabled automatically at startup by `mcp-bridge.mjs` and `unpaged-cli`).
 - **An Unpaged account** — the free tier works. Putting mock pictures on a plan needs Premium; a link to a mocks canvas does not.
 
 ## Install

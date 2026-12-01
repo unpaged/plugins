@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const BRIDGE_BIN_PATH = fileURLToPath(new URL("./mcp-bridge.mjs", import.meta.url));
 import {
   AUTH_REFRESH_TIMEOUT_MS,
   AUTH_SCHEMA_VERSION,
@@ -622,6 +626,131 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       });
     } finally {
       await mock.close();
+    }
+  });
+
+  it("answers initialize cleanly when started with scheme-less or malformed proxy env vars", async () => {
+    for (const proxyEnv of [
+      { HTTP_PROXY: "proxy.example:3128" },
+      { HTTPS_PROXY: "proxy.example:8443", HTTP_PROXY: "http://bad.example/path" },
+      { HTTP_PROXY: ":::garbage:::" },
+    ]) {
+      await withTempHome(async (homeDir) => {
+        const env = {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          ...proxyEnv,
+        };
+        if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+
+        const { code, stdout, stderr } = await new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [BRIDGE_BIN_PATH], {
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (d) => (out += d.toString("utf8")));
+          child.stderr.on("data", (d) => (err += d.toString("utf8")));
+          child.on("error", reject);
+          child.on("exit", (exitCode) => resolve({ code: exitCode, stdout: out, stderr: err }));
+          child.stdin.end(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: { protocolVersion: "2025-03-26", capabilities: {} },
+            })}\n`,
+          );
+        });
+
+        assert.equal(code, 0, `bridge exited ${code}, stderr: ${stderr}`);
+        const lines = stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        assert.equal(lines.length, 1);
+        assert.equal(lines[0].id, 1);
+        assert.equal(lines[0].result.serverInfo.name, "unpaged-bridge");
+      });
+    }
+  });
+
+  it("routes bridge HTTPS traffic through a scheme-less HTTPS_PROXY via CONNECT", async (t) => {
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    const supportsEnvProxy =
+      major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21);
+    if (!supportsEnvProxy) {
+      t.skip(`Node ${process.versions.node} does not support NODE_USE_ENV_PROXY`);
+      return;
+    }
+
+    const connectTargets = [];
+    const proxyServer = createServer((_req, res) => {
+      res.writeHead(502, { Connection: "close" });
+      res.end("Mock proxy rejects non-CONNECT");
+    });
+    proxyServer.on("connect", (req, socket) => {
+      connectTargets.push(req.url);
+      socket.end("HTTP/1.1 502 MockProxySawConnect\r\n\r\n");
+    });
+    await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const port = proxyServer.address().port;
+
+    try {
+      await withTempHome(async (homeDir) => {
+        await writeAuthRecord(
+          {
+            version: AUTH_SCHEMA_VERSION,
+            serverOrigin: "https://mcp.unpaged.io",
+            clientId: "cid",
+            accessToken: "valid-token",
+            refreshToken: "rt",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir },
+        );
+
+        const env = {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          HTTPS_PROXY: `127.0.0.1:${port}`,
+          HTTP_PROXY: "http://bad.example:8080/path",
+        };
+        if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+
+        const { code, stdout, stderr } = await new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [BRIDGE_BIN_PATH], {
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (d) => (out += d.toString("utf8")));
+          child.stderr.on("data", (d) => (err += d.toString("utf8")));
+          child.on("error", reject);
+          child.on("exit", (exitCode) => resolve({ code: exitCode, stdout: out, stderr: err }));
+          child.stdin.end(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: { protocolVersion: "2025-03-26", capabilities: {} },
+            })}\n`,
+          );
+        });
+
+        assert.equal(code, 0, `bridge exited ${code}, stderr: ${stderr}`);
+        assert.ok(
+          connectTargets.includes("mcp.unpaged.io:443"),
+          `expected proxy CONNECT for mcp.unpaged.io:443, got: ${JSON.stringify(connectTargets)}`,
+        );
+        const lines = stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        assert.equal(lines.length, 1);
+        assert.equal(lines[0].id, 1);
+      });
+    } finally {
+      proxyServer.closeAllConnections?.();
+      await new Promise((resolve) => proxyServer.close(resolve));
     }
   });
 });
