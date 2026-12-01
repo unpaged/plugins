@@ -288,6 +288,17 @@ test("architecture.mjs handles worktree .git files, atomic mode-0600 verdicts, r
     }
     await assert.rejects(() => readFile(runPath, "utf8"));
 
+    // Linked git worktree with a real commondir resolves the parent repository name, not the worktree folder name.
+    const mainRepo = join(dir, "unpaged");
+    const linkedWt = join(dir, "one_click_plugin_installer");
+    const linkedGitDir = join(mainRepo, ".git", "worktrees", "one_click_plugin_installer");
+    await mkdir(linkedGitDir, { recursive: true });
+    await mkdir(linkedWt, { recursive: true });
+    await writeFile(join(linkedWt, ".git"), `gitdir: ${linkedGitDir}\n`, "utf8");
+    await writeFile(join(linkedGitDir, "commondir"), "../..\n", "utf8");
+    const wtStatus = await readRepositoryStatus(linkedWt, { homeDir });
+    assert.equal(wtStatus.repoName, "unpaged");
+
     const finalStatus = await readRepositoryStatus(subDir, { homeDir, now: () => Date.parse("2026-11-25T10:02:00Z") });
     assert.equal(finalStatus.shown, "behind");
     assert.equal(finalStatus.color, "yellow");

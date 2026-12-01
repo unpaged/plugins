@@ -22,9 +22,11 @@ import {
 } from "./plan-state-core.mjs";
 import {
   readRepoPlanStatus,
+  recordRepoPullRequests,
   updatePlanByDocumentId,
   upsertRepoPlan,
 } from "./plan-state.mjs";
+import { parsePrUrlInfo } from "./pr-status-core.mjs";
 import {
   AMBIGUOUS_PR_SECTION_MESSAGE,
   BRANCH_PLAN_MAX_AGE_MS,
@@ -287,6 +289,7 @@ async function updatePlanStatus(documentId, rawStage) {
     ...(meta.asBuiltDate !== undefined ? { asBuiltDate: meta.asBuiltDate } : {}),
     ...(meta.prNumber !== undefined ? { prNumber: meta.prNumber } : {}),
     ...(meta.prUrl !== undefined ? { prUrl: meta.prUrl } : {}),
+    ...(Array.isArray(meta.prs) ? { prs: meta.prs } : {}),
   };
   try {
     const updated = await updatePlanByDocumentId(documentId, patch, {
@@ -294,6 +297,58 @@ async function updatePlanStatus(documentId, rawStage) {
       cwd: process.cwd(),
     });
     say(updated ? `updated ${cleanStage}` : "skipped no-repo");
+    return 0;
+  } catch (error) {
+    const code = error && typeof error.code === "string" ? error.code : "write-failed";
+    say(`error ${code}`);
+    return 1;
+  }
+}
+
+async function addPullRequest(firstArg, secondArg) {
+  const prUrls = [];
+  let documentId = null;
+
+  if (typeof firstArg === "string" && firstArg && firstArg !== "-") {
+    const info = parsePrUrlInfo(firstArg);
+    if (!info) {
+      say("error invalid pr url");
+      return 1;
+    }
+    prUrls.push(info.url);
+    if (isDocumentId(secondArg)) {
+      documentId = secondArg;
+    }
+  } else {
+    const meta = await readOptionalJsonStdin();
+    if (typeof meta.prUrl === "string") {
+      const info = parsePrUrlInfo(meta.prUrl);
+      if (info) prUrls.push(info.url);
+    }
+    if (Array.isArray(meta.prs)) {
+      for (const item of meta.prs) {
+        const info = parsePrUrlInfo(typeof item === "string" ? item : item?.url);
+        if (info) prUrls.push(info.url);
+      }
+    }
+    if (isDocumentId(meta.documentId)) {
+      documentId = meta.documentId;
+    } else if (isDocumentId(secondArg)) {
+      documentId = secondArg;
+    }
+  }
+
+  if (prUrls.length === 0) {
+    say("error invalid pr url");
+    return 1;
+  }
+  try {
+    const res = await recordRepoPullRequests(
+      process.cwd(),
+      { prUrls, documentId },
+      { homeDir: home }
+    );
+    say(res ? `recorded-pr ${prUrls.length}` : "skipped no-repo");
     return 0;
   } catch (error) {
     const code = error && typeof error.code === "string" ? error.code : "write-failed";
@@ -456,6 +511,8 @@ async function main() {
       return recordPlan(first);
     case "status":
       return updatePlanStatus(first, second);
+    case "add-pr":
+      return addPullRequest(first, second);
     case "list-repo":
       return listRepoPlans(first);
     case "check":
@@ -465,7 +522,7 @@ async function main() {
     case "splice":
       return spliceFromStdin(first, second);
     default:
-      say("usage: plans.mjs record <documentId> | status <documentId> <stage> | list-repo [path] | check | forget <documentId>|all | splice <url> [previewUrl]");
+      say("usage: plans.mjs record <documentId> | status <documentId> <stage> | add-pr <prUrl> [documentId] | list-repo [path] | check | forget <documentId>|all | splice <url> [previewUrl]");
       return 1;
   }
 }

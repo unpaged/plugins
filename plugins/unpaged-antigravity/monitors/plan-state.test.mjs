@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { registerLockedSession } from "./auto-architecture-store.mjs";
 import {
   MAX_RECENT_PLANS_PER_REPO,
+  deriveRepoName,
   extractKeysStoreDocumentId,
+  normalizePlanEntry,
   parseStageFromStatusText,
   planActionPrompt,
   selectRepoPlanView,
@@ -17,6 +19,8 @@ import {
 import {
   readListenerBinding,
   readRepoPlanStatus,
+  resolveGitRepoContext,
+  resolvePendingPrCaptures,
   upsertRepoPlan,
   writeListenerBinding,
 } from "./plan-state.mjs";
@@ -346,5 +350,264 @@ test("post-tool-state captures Unpaged status stamp edits and keys.mjs store bin
     );
     assert.deepEqual(rWrongLs, { action: "noop" });
     assert.equal(await readListenerBinding(DOC_2, { homeDir: home }), null);
+  });
+});
+
+test("deriveRepoName resolves real repo name for linked worktrees and migrates legacy single-PR entries", async () => {
+  assert.equal(
+    deriveRepoName(
+      "/Users/ilie/.gemini/antigravity/worktrees/unpaged/one_click_plugin_installer",
+      "/Users/ilie/workspace/unpaged/.git"
+    ),
+    "unpaged"
+  );
+  assert.equal(
+    deriveRepoName("C:\\worktrees\\feat-x", "C:\\repos\\unpaged\\.git"),
+    "unpaged"
+  );
+  assert.equal(
+    deriveRepoName("/Users/dev/project/feature-x", "/Users/dev/project/.bare"),
+    "project"
+  );
+  assert.equal(deriveRepoName("/tmp/wt", "/srv/unpaged.git"), "unpaged");
+  assert.equal(deriveRepoName("/tmp/standalone", null), "standalone");
+
+  const migrated = normalizePlanEntry({
+    documentId: DOC_1,
+    title: "Legacy plan",
+    branch: "one_click_plugin_installer",
+    stage: "executing",
+    prNumber: 1153,
+    prUrl: "https://github.com/iliedanila/unpaged/pull/1153",
+    prAttachedAt: "2026-12-01T18:28:08.086Z",
+    updatedAt: "2026-12-01T18:28:08.086Z",
+  });
+  assert.equal(migrated?.prs.length, 1);
+  assert.equal(migrated?.prs[0].number, 1153);
+  assert.equal(migrated?.prs[0].repoSlug, "iliedanila/unpaged");
+
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    const mainRepo = join(dir, "unpaged");
+    const wtRepo = join(dir, "one_click_plugin_installer");
+    const wtGitDir = join(mainRepo, ".git", "worktrees", "one_click_plugin_installer");
+
+    await mkdir(join(mainRepo, ".git", "refs", "remotes", "origin"), { recursive: true });
+    await writeFile(join(mainRepo, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(
+      join(mainRepo, ".git", "config"),
+      '[remote "origin"]\n\turl = git@github.com:iliedanila/unpaged.git\n',
+      "utf8"
+    );
+    await mkdir(wtGitDir, { recursive: true });
+    await mkdir(wtRepo, { recursive: true });
+    await writeFile(join(wtRepo, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    await writeFile(join(wtGitDir, "commondir"), "../..\n", "utf8");
+    await writeFile(join(wtGitDir, "HEAD"), "ref: refs/heads/one_click_plugin_installer\n", "utf8");
+
+    const ctx = await resolveGitRepoContext(wtRepo);
+    assert.equal(ctx?.repoName, "unpaged");
+    assert.equal(ctx?.originSlug, "iliedanila/unpaged");
+    assert.equal(ctx?.branch, "one_click_plugin_installer");
+
+    const env = { ...process.env, HOME: home, USERPROFILE: home };
+    spawnSync(process.execPath, [PLANS_SCRIPT, "record", DOC_1], {
+      cwd: wtRepo,
+      env,
+      input: JSON.stringify({ title: "One-command installer", stage: "executing" }),
+      encoding: "utf8",
+    });
+    spawnSync(process.execPath, [PLANS_SCRIPT, "status", DOC_1, "pr-attached"], {
+      cwd: wtRepo,
+      env,
+      input: JSON.stringify({ prNumber: 1153, prUrl: "https://github.com/iliedanila/unpaged/pull/1153" }),
+      encoding: "utf8",
+    });
+    const addSecond = spawnSync(
+      process.execPath,
+      [PLANS_SCRIPT, "add-pr", "https://github.com/unpaged/plugins/pull/68"],
+      { cwd: wtRepo, env, encoding: "utf8" }
+    );
+    assert.equal(addSecond.status, 0);
+    assert.equal(addSecond.stdout.trim(), "recorded-pr 1");
+
+    const status = await readRepoPlanStatus(wtRepo, { homeDir: home });
+    assert.equal(status.repoName, "unpaged");
+    assert.equal(status.originSlug, "iliedanila/unpaged");
+    assert.deepEqual(
+      status.prs.map((p) => `${p.repoSlug}#${p.number}`),
+      ["iliedanila/unpaged#1153", "unpaged/plugins#68"]
+    );
+    assert.equal(status.current?.prs.length, 2);
+  });
+});
+
+test("post-tool-state captures multi-PR and cross-repo PRs from direct output, transcript, and deferred flush", async () => {
+  await withTempDir(async (dir) => {
+    const home = join(dir, "home");
+    const mainRepo = join(dir, "unpaged");
+    const otherRepo = join(dir, "unpaged-claude-plugins");
+    await mkdir(join(mainRepo, ".git"), { recursive: true });
+    await writeFile(join(mainRepo, ".git", "HEAD"), "ref: refs/heads/feat/multi-pr\n", "utf8");
+    await writeFile(
+      join(mainRepo, ".git", "config"),
+      '[remote "origin"]\n\turl = https://github.com/iliedanila/unpaged.git\n',
+      "utf8"
+    );
+    await mkdir(join(otherRepo, ".git"), { recursive: true });
+    await writeFile(join(otherRepo, ".git", "HEAD"), "ref: refs/heads/feat/plugin-part\n", "utf8");
+
+    await upsertRepoPlan(
+      mainRepo,
+      { documentId: DOC_1, title: "Multi-PR plan", stage: "executing" },
+      { homeDir: home }
+    );
+
+    // 1. Direct response capture on same-repo gh pr create.
+    const r1 = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "gh pr create --title 'Main change' --body 'body'" },
+        },
+        toolResponse: "https://github.com/iliedanila/unpaged/pull/1153\n",
+      },
+      { homeDir: home }
+    );
+    assert.equal(r1.action, "pr-captured");
+
+    // 2. Cross-repo PR opened from otherRepo via transcript.jsonl step match records onto mainRepo session!
+    const transcriptPath = join(dir, "transcript.jsonl");
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 42,
+        type: "GENERIC",
+        content: "Command exited with code 0.\nhttps://github.com/unpaged/plugins/pull/68\n",
+      }) + "\n",
+      "utf8"
+    );
+    const r2 = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        transcriptPath,
+        stepIdx: 42,
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "cd ../unpaged-claude-plugins && gh pr create --fill", Cwd: otherRepo },
+        },
+      },
+      { homeDir: home }
+    );
+    assert.equal(r2.action, "pr-captured");
+    assert.deepEqual(r2.prUrls, ["https://github.com/unpaged/plugins/pull/68"]);
+
+    // 3. Unflushed transcript step queues deferred capture and resolves once flushed.
+    const rQueued = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        transcriptPath,
+        stepIdx: 55,
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "gh pr create --fill" },
+        },
+      },
+      { homeDir: home }
+    );
+    assert.deepEqual(rQueued, { action: "pr-capture-queued", stepIdx: 55 });
+
+    // Append step 55 with truncated_fields and write full output to transcript_full.jsonl.
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 42, type: "GENERIC", content: "old" }) +
+        "\n" +
+        JSON.stringify({ step_index: 55, type: "GENERIC", content: "truncated...", truncated_fields: ["content"] }) +
+        "\n",
+      "utf8"
+    );
+    await writeFile(
+      join(dir, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 55,
+        type: "GENERIC",
+        content: "Creating pull request...\n\nhttps://github.com/unpaged/plugins/pull/69\n",
+      }) + "\n",
+      "utf8"
+    );
+    const resolved = await resolvePendingPrCaptures(mainRepo, { homeDir: home });
+    assert.equal(resolved.resolved, 1);
+    assert.deepEqual(resolved.addedUrls, ["https://github.com/unpaged/plugins/pull/69"]);
+
+    // 4. --dry-run is ignored.
+    const rDry = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "gh pr create --dry-run --fill" },
+        },
+        toolResponse: "https://github.com/iliedanila/unpaged/pull/9999\n",
+      },
+      { homeDir: home }
+    );
+    assert.deepEqual(rDry, { action: "noop" });
+
+    // 5. GitHub MCP PR creation tool captures only html_url, never PR URLs mentioned in body.
+    const rMcp = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "github", ToolName: "create_pull_request", Arguments: {} },
+        },
+        toolResponse: {
+          html_url: "https://github.com/iliedanila/unpaged/pull/1156",
+          body: "Follow-up to https://github.com/iliedanila/unpaged/pull/17 and https://github.com/acme/lib/pull/5",
+        },
+      },
+      { homeDir: home }
+    );
+    assert.equal(rMcp.action, "pr-captured");
+    assert.deepEqual(rMcp.prUrls, ["https://github.com/iliedanila/unpaged/pull/1156"]);
+
+    // 6. gh pr merge bumps prInvalidatedAt.
+    const mergeNow = Date.parse("2026-12-02T01:00:00Z");
+    const rMerge = await handlePostToolState(
+      {
+        conversationId: "conv-1",
+        workspacePaths: [mainRepo],
+        cwd: mainRepo,
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "gh pr merge 1153 --merge" },
+        },
+      },
+      { homeDir: home, now: () => mergeNow }
+    );
+    assert.deepEqual(rMerge, { action: "pr-invalidated" });
+
+    const finalView = await readRepoPlanStatus(mainRepo, { homeDir: home });
+    assert.deepEqual(
+      finalView.prs.map((p) => `${p.repoSlug}#${p.number}`),
+      [
+        "iliedanila/unpaged#1153",
+        "unpaged/plugins#68",
+        "unpaged/plugins#69",
+        "iliedanila/unpaged#1156",
+      ]
+    );
+    assert.equal(finalView.prInvalidatedAt, "2026-12-02T01:00:00.000Z");
   });
 });

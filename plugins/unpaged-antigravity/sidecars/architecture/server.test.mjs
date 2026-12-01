@@ -573,6 +573,11 @@ test("panel.css supports both light and dark host themes for Auto-update switch,
   assert.ok(css.includes(".attention-banner"));
   assert.ok(css.includes(".drawer::details-content"));
   assert.ok(css.includes("prefers-reduced-motion: reduce"));
+  assert.ok(css.includes(".panel-branchbar"));
+  assert.ok(css.includes(".branch-icon"));
+  assert.ok(css.includes(".pr-list"));
+  assert.ok(css.includes(".pr-state-merged"));
+  assert.ok(css.includes(".pr-checks-failing"));
 });
 
 test("sidecar shares manual run state across worktrees, returns 409 on concurrent start, and clears when chat ends", async () => {
@@ -1323,4 +1328,174 @@ test("buildPluginUpdateSpawnPlan wraps Windows agy.cmd batch shims via cmd.exe w
   assert.equal(plan.args[2], "/c");
   assert.ok(plan.args[3].includes("agy.cmd"));
   assert.ok(plan.args[3].includes(ANTIGRAVITY_PLUGIN_INSTALL_URL));
+});
+
+test("sidecar /api/status resolves real repoName for worktrees, merges multi-repo session PRs, and returns live state + checks", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const mainRepo = join(dir, "unpaged");
+    const wtRepo = join(dir, "one_click_plugin_installer");
+    const wtGitDir = join(mainRepo, ".git", "worktrees", "one_click_plugin_installer");
+    await mkdir(join(mainRepo, ".git", "refs", "remotes", "origin"), { recursive: true });
+    await writeFile(
+      join(mainRepo, ".git", "config"),
+      '[remote "origin"]\n\turl = git@github.com:iliedanila/unpaged.git\n',
+      "utf8"
+    );
+    await writeFile(join(mainRepo, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await mkdir(wtGitDir, { recursive: true });
+    await mkdir(wtRepo, { recursive: true });
+    await writeFile(join(wtRepo, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    await writeFile(join(wtGitDir, "commondir"), "../..\n", "utf8");
+    await writeFile(join(wtGitDir, "HEAD"), "ref: refs/heads/one_click_plugin_installer\n", "utf8");
+
+    await upsertRepoPlan(
+      wtRepo,
+      {
+        documentId: DOC_1,
+        title: "unpaged: One-command plugin installer",
+        stage: "executing",
+        prs: [
+          { url: "https://github.com/iliedanila/unpaged/pull/1153", addedAt: "2026-12-01T18:00:00Z" },
+          { url: "https://github.com/unpaged/plugins/pull/68", addedAt: "2026-12-01T19:00:00Z" },
+        ],
+      },
+      { homeDir, now: () => Date.parse("2026-12-01T19:00:00Z") }
+    );
+
+    const app = createArchitectureSidecarServer({
+      port: 0,
+      token: "pr-status-secret",
+      preloadJs: "// stub\n",
+      homeDir,
+      now: () => Date.parse("2026-12-02T00:00:00Z"),
+      enableScheduler: false,
+      enableListenerWatcher: false,
+      enableUpdateCheck: false,
+      writeRuntimeFile: false,
+      checkRunLiveness: null,
+      execGhFn: async (args) => {
+        if (args[0] === "pr" && args[1] === "list") {
+          return {
+            ok: true,
+            data: [
+              {
+                url: "https://github.com/iliedanila/unpaged/pull/1153",
+                state: "OPEN",
+                isDraft: false,
+                headRepositoryOwner: { login: "iliedanila" },
+                createdAt: "2026-12-01T18:00:00Z",
+                updatedAt: "2026-12-01T21:00:00Z",
+                statusCheckRollup: [
+                  { __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" },
+                  { __typename: "CheckRun", status: "IN_PROGRESS", conclusion: "" },
+                ],
+              },
+              {
+                url: "https://github.com/iliedanila/unpaged/pull/1154",
+                state: "OPEN",
+                isDraft: true,
+                headRepositoryOwner: { login: "iliedanila" },
+                createdAt: "2026-12-01T20:00:00Z",
+                updatedAt: "2026-12-01T20:00:00Z",
+                statusCheckRollup: [
+                  { __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" },
+                ],
+              },
+              {
+                // Fork PR from another owner sharing the branch name must never appear.
+                url: "https://github.com/iliedanila/unpaged/pull/999",
+                state: "OPEN",
+                isDraft: false,
+                headRepositoryOwner: { login: "other-fork-user" },
+                createdAt: "2026-12-01T20:30:00Z",
+                updatedAt: "2026-12-01T20:30:00Z",
+                statusCheckRollup: [],
+              },
+            ],
+          };
+        }
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "https://github.com/unpaged/plugins/pull/68") {
+          return {
+            ok: true,
+            data: {
+              url: "https://github.com/unpaged/plugins/pull/68",
+              state: "MERGED",
+              isDraft: false,
+              createdAt: "2026-12-01T19:00:00Z",
+              updatedAt: "2026-12-01T19:30:00Z",
+              statusCheckRollup: [],
+            },
+          };
+        }
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "https://github.com/iliedanila/unpaged/pull/1153") {
+          return {
+            ok: true,
+            data: {
+              url: "https://github.com/iliedanila/unpaged/pull/1153",
+              state: "OPEN",
+              isDraft: false,
+              createdAt: "2026-12-01T18:00:00Z",
+              updatedAt: "2026-12-01T21:00:00Z",
+              statusCheckRollup: [
+                { __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" },
+                { __typename: "CheckRun", status: "IN_PROGRESS", conclusion: "" },
+              ],
+            },
+          };
+        }
+        return { ok: false, unavailable: false, error: "not mocked" };
+      },
+    });
+
+    const boundPort = await app.listen();
+    const base = `http://127.0.0.1:${boundPort}`;
+    const headers = { "Content-Type": "application/json", "X-Sidecar-Token": "pr-status-secret" };
+    const workspaceUris = [pathToFileURL(wtRepo).href];
+
+    try {
+      // First status poll kicks off non-blocking gh fetches and returns recorded PRs immediately.
+      const first = await (
+        await fetch(`${base}/api/status`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+        })
+      ).json();
+      assert.equal(first.repos.length, 1);
+      assert.equal(first.repos[0].repoName, "unpaged");
+      assert.equal(first.repos[0].plan.branch, "one_click_plugin_installer");
+      assert.equal(first.repos[0].plan.prs.length, 2);
+
+      // Once background gh fetches complete, next poll carries live state + checks + discovered PR.
+      await app.prTracker.whenIdle();
+      const second = await (
+        await fetch(`${base}/api/status`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ workspaceUris, conversationId: "conv-1" }),
+        })
+      ).json();
+      const prs = second.repos[0].plan.prs;
+      assert.equal(prs.length, 3);
+      assert.equal(prs[0].number, 1153);
+      assert.equal(prs[0].isCrossRepo, false);
+      assert.equal(prs[0].state, "open");
+      assert.equal(prs[0].checks.state, "running");
+      assert.equal(prs[0].checks.passed, 1);
+      assert.equal(prs[0].checks.pending, 1);
+
+      assert.equal(prs[1].number, 68);
+      assert.equal(prs[1].repoName, "plugins");
+      assert.equal(prs[1].isCrossRepo, true);
+      assert.equal(prs[1].state, "merged");
+
+      assert.equal(prs[2].number, 1154);
+      assert.equal(prs[2].isCrossRepo, false);
+      assert.equal(prs[2].state, "draft");
+      assert.equal(prs[2].checks.state, "failing");
+    } finally {
+      await app.close();
+    }
+  });
 });

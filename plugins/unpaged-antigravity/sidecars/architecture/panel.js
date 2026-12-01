@@ -315,18 +315,125 @@ function renderEmpty(title, subtitle) {
   appEl.appendChild(stack);
 }
 
+function prStateLabel(state) {
+  if (state === "open") return "Open";
+  if (state === "draft") return "Draft";
+  if (state === "merged") return "Merged";
+  if (state === "closed") return "Closed";
+  return "";
+}
+
+function prChecksLabel(checks) {
+  if (!checks || typeof checks !== "object") return "";
+  if (checks.state === "passing") return "Passed";
+  if (checks.state === "running") return "Running";
+  if (checks.state === "failing") return "Failing";
+  return "";
+}
+
+function prChecksTitle(checks) {
+  if (!checks || typeof checks !== "object") return "";
+  const total = Number.isSafeInteger(checks.total) ? checks.total : 0;
+  const passed = Number.isSafeInteger(checks.passed) ? checks.passed : 0;
+  const pending = Number.isSafeInteger(checks.pending) ? checks.pending : 0;
+  const failed = Number.isSafeInteger(checks.failed) ? checks.failed : 0;
+  if (checks.state === "passing") {
+    return total === 1 ? "1 check passing" : `All ${total} checks passing`;
+  }
+  if (checks.state === "running") {
+    const base = `${pending} of ${total} checks running`;
+    return passed > 0 ? `${base} (${passed} passed)` : base;
+  }
+  if (checks.state === "failing") {
+    const base = `${failed} of ${total} checks failing`;
+    return pending > 0 ? `${base}, ${pending} running` : base;
+  }
+  return "";
+}
+
+function resolvePlanPullRequests(planState) {
+  const rawList = Array.isArray(planState?.prs)
+    ? planState.prs
+    : Array.isArray(planState?.current?.prs)
+      ? planState.current.prs
+      : [];
+  const valid = rawList.filter(
+    (item) => item && isSafePrUrl(item.url) && Number.isSafeInteger(item.number) && item.number > 0
+  );
+  if (valid.length > 0) return valid;
+  const current = planState?.current;
+  if (current && isSafePrUrl(current.prUrl) && Number.isSafeInteger(current.prNumber) && current.prNumber > 0) {
+    return [{ number: current.prNumber, url: current.prUrl, isCrossRepo: false, state: null, checks: null }];
+  }
+  return [];
+}
+
+function buildPrList(prs, folded = false) {
+  if (!Array.isArray(prs) || prs.length === 0) return null;
+  const list = el("div", folded ? "pr-list pr-list-folded" : "pr-list");
+  list.setAttribute("role", "list");
+  list.setAttribute("aria-label", "Pull requests");
+
+  for (const pr of prs) {
+    const row = el("div", "pr-row");
+    row.setAttribute("role", "listitem");
+
+    const label = pr.isCrossRepo && pr.repoName ? `${pr.repoName}#${pr.number} ↗` : `PR #${pr.number} ↗`;
+    const link = el("a", "pr-link", label);
+    link.href = pr.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = pr.repoSlug ? `${pr.repoSlug}#${pr.number}` : `Pull request #${pr.number}`;
+    row.appendChild(link);
+
+    const stateText = prStateLabel(pr.state);
+    const showChecks =
+      (pr.state === "open" || pr.state === "draft") &&
+      pr.checks &&
+      ["passing", "running", "failing"].includes(pr.checks.state);
+
+    if (stateText || showChecks) {
+      const badges = el("div", "pr-badges");
+      if (stateText) {
+        badges.appendChild(el("span", `pr-pill pr-state-${pr.state}`, stateText));
+      }
+      if (showChecks) {
+        const summary = prChecksTitle(pr.checks);
+        const checkPill = el("span", `pr-pill pr-checks-${pr.checks.state}`);
+        if (summary) {
+          checkPill.title = summary;
+          checkPill.setAttribute("aria-label", summary);
+        }
+        const icon = el("span", `pr-check-icon pr-check-icon-${pr.checks.state}`);
+        icon.setAttribute("aria-hidden", "true");
+        checkPill.appendChild(icon);
+        const text = el("span", "pr-check-label", prChecksLabel(pr.checks));
+        text.setAttribute("aria-hidden", "true");
+        checkPill.appendChild(text);
+        badges.appendChild(checkPill);
+      }
+      row.appendChild(badges);
+    }
+
+    list.appendChild(row);
+  }
+  return list;
+}
+
 function buildVisualPlanSection(repo, listening) {
   const card = el("section", "panel-card");
   const planState = repo.plan || {
     branch: null,
     isDefaultBranch: false,
     current: null,
+    prs: [],
     promotedFromPending: false,
     pendingOnDefault: false,
     recent: [],
   };
   const current = planState.current;
   const recent = Array.isArray(planState.recent) ? planState.recent : [];
+  const prs = resolvePlanPullRequests(planState);
 
   const header = el("header", "panel-header");
   header.appendChild(el("span", "eyebrow", "VISUAL PLAN"));
@@ -355,6 +462,11 @@ function buildVisualPlanSection(repo, listening) {
     createBtn.addEventListener("click", () => handlePlanAction(repo, "create"));
     folded.appendChild(createBtn);
     card.appendChild(folded);
+
+    const foldedPrList = buildPrList(prs, true);
+    if (foldedPrList) {
+      card.appendChild(foldedPrList);
+    }
   } else {
     const body = el("div", "section-body");
 
@@ -370,14 +482,13 @@ function buildVisualPlanSection(repo, listening) {
     }
 
     const hasAsBuilt = isSafeBoardUrl(current.asBuiltUrl);
-    const hasPr = isSafePrUrl(current.prUrl) && Number.isSafeInteger(current.prNumber);
     const pendingNote = planState.pendingOnDefault
       ? "Drafted on default branch · will follow your next branch"
       : planState.promotedFromPending
         ? "Carried over from default branch"
         : "";
 
-    if (hasAsBuilt || hasPr || pendingNote) {
+    if (hasAsBuilt || pendingNote) {
       const meta = el("div", "meta-links");
       if (hasAsBuilt) {
         const abLink = el(
@@ -390,17 +501,15 @@ function buildVisualPlanSection(repo, listening) {
         abLink.rel = "noopener noreferrer";
         meta.appendChild(abLink);
       }
-      if (hasPr) {
-        const prLink = el("a", "canvas-link", `PR #${current.prNumber} ↗`);
-        prLink.href = current.prUrl;
-        prLink.target = "_blank";
-        prLink.rel = "noopener noreferrer";
-        meta.appendChild(prLink);
-      }
       if (pendingNote) {
         meta.appendChild(el("span", "meta-note", pendingNote));
       }
       body.appendChild(meta);
+    }
+
+    const prList = buildPrList(prs, false);
+    if (prList) {
+      body.appendChild(prList);
     }
 
     const btnRow = el("div", "btn-row");
@@ -837,19 +946,26 @@ function renderPanel(force = false) {
   clearElement(appEl);
   const stack = el("div", "panel-stack");
 
-  const topbar = el("header", "panel-topbar");
+  const heading = el("header", "panel-heading");
+  const topbar = el("div", "panel-topbar");
   topbar.appendChild(el("span", "eyebrow", "UNPAGED"));
   const meta = el("div", "topbar-meta");
-  if (repo.plan?.branch) {
-    meta.appendChild(el("span", "branch-chip", repo.plan.branch));
-  }
   if (repos.length > 1) {
+    const nameCounts = new Map();
+    for (const item of repos) {
+      nameCounts.set(item.repoName, (nameCounts.get(item.repoName) || 0) + 1);
+    }
     const select = el("select", "repo-select");
     select.setAttribute("aria-label", "Select repository");
+    select.title = `Repository: ${repo.repoName}`;
     repos.forEach((item, index) => {
       const option = document.createElement("option");
       option.value = item.repoRoot;
-      option.textContent = `${item.repoName} (${index + 1}/${repos.length})`;
+      const hasDupName = (nameCounts.get(item.repoName) || 0) > 1;
+      option.textContent =
+        hasDupName && item.plan?.branch
+          ? `${item.repoName} · ${item.plan.branch}`
+          : `${item.repoName} (${index + 1}/${repos.length})`;
       if (item.repoRoot === repo.repoRoot) option.selected = true;
       select.appendChild(option);
     });
@@ -860,10 +976,27 @@ function renderPanel(force = false) {
     });
     meta.appendChild(select);
   } else {
-    meta.appendChild(el("span", "repo-badge", repo.repoName));
+    const repoBadge = el("span", "repo-badge", repo.repoName);
+    repoBadge.title = `Repository: ${repo.repoName}`;
+    meta.appendChild(repoBadge);
   }
   topbar.appendChild(meta);
-  stack.appendChild(topbar);
+  heading.appendChild(topbar);
+
+  if (repo.plan?.branch) {
+    const branchBar = el("div", "panel-branchbar");
+    branchBar.title = `Branch: ${repo.plan.branch}`;
+    const branchIcon = el("span", "branch-icon");
+    branchIcon.setAttribute("aria-hidden", "true");
+    branchBar.appendChild(branchIcon);
+    const branchName = el("span", "branch-name");
+    branchName.setAttribute("aria-label", `Branch: ${repo.plan.branch}`);
+    branchName.appendChild(el("span", "", repo.plan.branch));
+    branchBar.appendChild(branchName);
+    heading.appendChild(branchBar);
+  }
+
+  stack.appendChild(heading);
 
   const updateBanner = buildPluginUpdateBanner();
   if (updateBanner) {
