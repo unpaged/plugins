@@ -33,7 +33,7 @@ npx unpaged-cli logout
 
 `npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards all tool calls to `https://mcp.unpaged.io/mcp`.
 
-Requires Node.js 22+ (Node.js 24+ on macOS or Linux for the Codex preview plugin).
+Requires Node.js 22+ (Node.js 24+ on macOS or Linux for the Codex preview plugin). Behind a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional `NODE_EXTRA_CA_CERTS`), use Node.js 22.21+ or 24.5+ — `unpaged-cli` and every bundled MCP bridge enable `NODE_USE_ENV_PROXY=1` automatically.
 
 ## License
 

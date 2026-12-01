@@ -10,7 +10,11 @@ It is an experimental integration, with the recovery boundaries below.
   bookkeeping and detached-worker launch. Installed Linux pickup of the released
   0.5.0 and restart recovery still need verification. Windows is not a supported pilot host.
 - Node.js 24 or newer, available to Codex, its local MCP servers and hooks.
-  Node 24 is the tested support floor; no npm dependencies are required.
+  Node 24 is the tested support floor; no npm dependencies are required. Behind
+  a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional
+  `NODE_EXTRA_CA_CERTS`), use **Node.js 24.5+** so Node honors
+  `NODE_USE_ENV_PROXY=1` (`.mcp.json` sets `NODE_USE_ENV_PROXY=1` and forwards
+  the proxy and CA environment variables to the bundled `unpaged` bridge).
 - Codex with local stdio MCP, native per-call task/workspace metadata, the
   public `queue` command and native `hooks/list` support. These source contracts
   were verified in native `0.155.0-alpha.9.2`; missing metadata fails closed.

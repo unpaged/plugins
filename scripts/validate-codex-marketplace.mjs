@@ -32,8 +32,23 @@ export async function validateUnpagedPackage(source, manifest) {
   assert.deepEqual(Object.keys(connection.mcpServers ?? {}).sort(), ["unpaged", "unpaged_review"],
     "Unpaged must bundle exactly its shared-login MCP bridge and local review adapter");
   assert.deepEqual(connection.mcpServers.unpaged, {
-    type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: ["HOME", "USERPROFILE"]
-  }, "Unpaged MCP bridge must use the fixed package entry point and home environment");
+    type: "stdio",
+    command: "node",
+    args: ["runtime/mcp-bridge.mjs"],
+    cwd: ".",
+    env: { NODE_USE_ENV_PROXY: "1" },
+    env_vars: [
+      "HOME",
+      "USERPROFILE",
+      "HTTPS_PROXY",
+      "https_proxy",
+      "HTTP_PROXY",
+      "http_proxy",
+      "NO_PROXY",
+      "no_proxy",
+      "NODE_EXTRA_CA_CERTS",
+    ],
+  }, "Unpaged MCP bridge must use the fixed package entry point, proxy flag, and home/proxy environment");
   await component(source, "./runtime/mcp-bridge.mjs");
   await component(source, "./runtime/auth-store.mjs");
   assert.deepEqual(connection.mcpServers.unpaged_review, {

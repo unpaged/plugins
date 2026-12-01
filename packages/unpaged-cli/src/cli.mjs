@@ -34,6 +34,23 @@ const AGENT_TO_PLUGIN_KEY = Object.freeze({
 
 export const CLI_VERSION = "0.1.0";
 
+const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+
+/**
+ * Node's built-in `fetch` ignores HTTP(S)_PROXY unless `NODE_USE_ENV_PROXY=1`
+ * (or `--use-env-proxy`) is present at process startup. Returns `true` when a
+ * proxy variable is configured and the current process has not already opted in
+ * or explicitly opted out (`NODE_USE_ENV_PROXY=0`).
+ */
+export function shouldReexecWithEnvProxy(env = process.env, execArgv = process.execArgv) {
+  if (env.NODE_USE_ENV_PROXY !== undefined) return false;
+  if (Array.isArray(execArgv) && execArgv.includes("--use-env-proxy")) return false;
+  if (typeof env.NODE_OPTIONS === "string" && /(^|\s)--use-env-proxy(\s|$)/.test(env.NODE_OPTIONS)) {
+    return false;
+  }
+  return PROXY_ENV_KEYS.some((key) => typeof env[key] === "string" && env[key].trim().length > 0);
+}
+
 const HELP_TEXT = `Usage: npx unpaged-cli [command] [options]
 
 Install, sign in once, and update Unpaged plugins across Claude Code,

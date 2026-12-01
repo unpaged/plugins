@@ -57,6 +57,9 @@ const DEFAULT_UNPAGED_MCP_CONFIG = Object.freeze({
       type: "stdio",
       command: "node",
       args: [BRIDGE_SCRIPT_PATH],
+      env: {
+        NODE_USE_ENV_PROXY: "1",
+      },
     },
   },
 });
@@ -563,7 +566,7 @@ export async function runClaudeHeadless({
 
   // `--restricted` ignores user `enabledPlugins`, so explicitly load this
   // plugin directory (when running from the Claude Code plugin) or fall back
-  // to an explicit Unpaged HTTP MCP config so the worker has Unpaged tools.
+  // to an explicit Unpaged stdio MCP bridge config so the worker has Unpaged tools.
   let effectivePluginDir = pluginDir;
   let effectiveMcpConfig = mcpConfig;
   if (effectivePluginDir === undefined && effectiveMcpConfig === undefined) {

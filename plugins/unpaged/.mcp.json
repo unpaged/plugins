@@ -3,7 +3,10 @@
     "unpaged": {
       "type": "stdio",
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/monitors/mcp-bridge.mjs"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/monitors/mcp-bridge.mjs"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "1"
+      }
     }
   }
 }
