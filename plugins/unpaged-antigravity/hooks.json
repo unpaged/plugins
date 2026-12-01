@@ -39,7 +39,7 @@
   "unpaged-panel-state-sync": {
     "PostToolUse": [
       {
-        "matcher": "call_mcp_tool|run_command|.*element_update.*",
+        "matcher": "call_mcp_tool|run_command|.*element_update.*|.*pull_request.*|.*create_pr$",
         "hooks": [
           {
             "type": "command",

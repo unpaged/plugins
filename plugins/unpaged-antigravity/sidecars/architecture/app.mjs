@@ -64,7 +64,10 @@ import {
 import {
   readRepoPlanStatus,
   resolveGitRepoContext,
+  resolvePendingPrCaptures,
 } from "../../monitors/plan-state.mjs";
+import { mergePullRequests } from "../../monitors/pr-status-core.mjs";
+import { createPrStatusTracker } from "../../monitors/pr-status.mjs";
 import {
   checkForPluginUpdate,
   clearPluginUpdateCache,
@@ -88,9 +91,9 @@ function loadInstalledPluginVersion() {
   try {
     const manifestPath = join(__dirname, "..", "..", "plugin.json");
     const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
-    return typeof parsed?.version === "string" ? parsed.version : "0.11.1";
+    return typeof parsed?.version === "string" ? parsed.version : "0.12.0";
   } catch {
-    return "0.11.1";
+    return "0.12.0";
   }
 }
 
@@ -579,6 +582,9 @@ export function createArchitectureSidecarServer({
   enableUpdateCheck = true,
   checkPluginUpdateFn = null,
   runPluginUpdateFn = defaultRunPluginUpdate,
+  prStatusTracker = null,
+  enablePrStatus = true,
+  execGhFn = null,
 } = {}) {
   const panelHtml = readFileSync(join(assetDir, "panel.html"), "utf8");
   const panelCss = readFileSync(join(assetDir, "panel.css"), "utf8");
@@ -586,6 +592,14 @@ export function createArchitectureSidecarServer({
 
   const resolvedLivenessChecker =
     checkRunLiveness !== undefined ? checkRunLiveness : createConversationLivenessChecker({ now });
+
+  const prTracker =
+    prStatusTracker ||
+    createPrStatusTracker({
+      ...(typeof execGhFn === "function" ? { execGh: execGhFn } : {}),
+      now,
+      enabled: enablePrStatus,
+    });
 
   const activeBackgroundRuns = new Set();
   const knownWorkspaceRoots = new Set();
@@ -863,6 +877,7 @@ export function createArchitectureSidecarServer({
           for (const root of roots) knownWorkspaceRoots.add(root);
           const repos = await Promise.all(
             roots.map(async (repoRoot) => {
+              await resolvePendingPrCaptures(repoRoot, { homeDir, now }).catch(() => {});
               const [arch, plan] = await Promise.all([
                 readRepositoryStatus(repoRoot, {
                   homeDir,
@@ -872,13 +887,42 @@ export function createArchitectureSidecarServer({
                 }),
                 readRepoPlanStatus(repoRoot, { homeDir, now }),
               ]);
+              const canonicalRoot = canonicalPath(repoRoot);
+              const discoveredPrs = prTracker.getBranchPrs({
+                repoRoot: canonicalRoot,
+                branch: plan?.branch ?? null,
+                isDefaultBranch: Boolean(plan?.isDefaultBranch),
+                originSlug: plan?.originSlug ?? null,
+                minFreshAt: plan?.prInvalidatedAt ?? null,
+              });
+              const recordedPrs = Array.isArray(plan?.prs) ? plan.prs : [];
+              const statusByUrl = prTracker.getPrSnapshot(
+                recordedPrs.map((item) => item.url),
+                { minFreshAt: plan?.prInvalidatedAt ?? null }
+              );
+              const mergedPrs = mergePullRequests({
+                recordedPrs,
+                discoveredPrs,
+                statusByUrl,
+                currentRepoSlug: plan?.originSlug ?? null,
+                planCreatedAt: plan?.current?.createdAt ?? null,
+                nowMs: now(),
+              });
+              const enrichedPlan = plan
+                ? {
+                    ...plan,
+                    prs: mergedPrs,
+                    ...(plan.current ? { current: { ...plan.current, prs: mergedPrs } } : {}),
+                  }
+                : plan;
               const listening = await listeners.getSnapshot({
                 commonRepoId: plan?.commonRepoId ?? null,
                 currentConversationId,
               });
               return {
                 ...arch,
-                plan,
+                repoName: plan?.repoName || arch.repoName,
+                plan: enrichedPlan,
                 listening,
               };
             })
@@ -979,8 +1023,11 @@ export function createArchitectureSidecarServer({
             sendJson(res, 400, { error: "No visual plan found to sync." });
             return;
           }
+          if (action === "sync") {
+            prTracker.invalidateRepo(canonicalPath(authorizedRoot));
+          }
           const prompt = planActionPrompt(action, {
-            repoName: basename(authorizedRoot),
+            repoName: planStatus?.repoName || basename(authorizedRoot),
             repoRoot: authorizedRoot,
             branch: planStatus?.branch ?? null,
             documentId: docId,
@@ -1228,6 +1275,7 @@ export function createArchitectureSidecarServer({
   return {
     server,
     listeners,
+    prTracker,
     listen() {
       return new Promise((resolvePromise, rejectPromise) => {
         server.once("error", rejectPromise);
@@ -1257,6 +1305,7 @@ export function createArchitectureSidecarServer({
     },
     async close() {
       serverClosed = true;
+      prTracker.close();
       if (updateCheckController) {
         updateCheckController.abort();
       }

@@ -2,6 +2,15 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [unpaged-antigravity 0.12.0] - 2026-12-02
+
+### Added
+
+- **Dedicated branch row, multi-PR session tracking, and live GitHub PR status + checks in the Unpaged side panel (`plugins/unpaged-antigravity`):**
+  - **Clear repository header and full-width branch row (`monitors/plan-state-core.mjs`, `monitors/plan-state.mjs`, `monitors/architecture.mjs`, `sidecars/architecture/panel.js`, `panel.css`):** Resolves the real repository name from git's common git directory in linked worktrees (instead of repeating the worktree folder name), keeps **UNPAGED** and the repository badge/switcher on the top row, and renders the current branch on its own full-width row underneath with a leading git-branch symbol and hover title/reveal.
+  - **Automatic multi-PR and cross-repo capture (`monitors/plan-state-core.mjs`, `monitors/plan-state.mjs`, `monitors/plans.mjs`, `monitors/post-tool-state.mjs`, `hooks.json`, `rules/AGENTS.md`):** Replaces the single PR slot per plan with a deduplicated PR list (`prs`, keeping backward-compatible `prNumber`/`prUrl` fields), captures every pull request created via `gh pr create` (excluding `--dry-run`) or GitHub MCP PR tools (including multiple PRs on the same branch, PRs opened without a visual plan, and PRs opened in other repositories during the session, with deferred local transcript resolution when `PostToolUse` fires before flush), and adds `plans.mjs add-pr <prUrl>`.
+  - **Live GitHub PR state and check-rollup indicators (`monitors/pr-status-core.mjs`, `monitors/pr-status.mjs`, `sidecars/architecture/app.mjs`, `panel.js`, `panel.css`):** Adds a non-blocking, TTL-cached read-only `gh` CLI tracker (`GH_PROMPT_DISABLED=1`, probing Homebrew/local `gh` paths on macOS/Linux, backing off silently when `gh` is absent, signed out, or offline) that merges branch-discovered PRs (`gh pr list --head <branch>`) with session-recorded PRs (`gh pr view`) and renders **Draft** / **Open** / **Merged** / **Closed** pills plus **Passed** / **Running** / **Failing** check badges (with detailed check counts on hover) next to each PR link.
+
 ## [unpaged-cli 0.1.1] - 2026-12-01
 
 ### Changed

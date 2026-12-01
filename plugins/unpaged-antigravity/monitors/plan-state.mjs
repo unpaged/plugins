@@ -7,26 +7,37 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDocumentId, KEY_DIR_RELATIVE, keyFileFor, parseListenerConfig } from "./listen-core.mjs";
 import {
   LISTENER_BINDINGS_DIR_RELATIVE,
   MAX_PLAN_STATE_BYTES,
+  PENDING_PR_CAPTURE_TTL_MS,
   PLAN_STATUS_DIR_RELATIVE,
+  bumpPrInvalidationInStore,
+  deriveRepoName,
+  enqueuePendingPrCapture,
   normalizeListenerBinding,
   normalizeRepoPlanStore,
+  recordPrInStore,
   selectRepoPlanView,
   upsertPlanEntry,
 } from "./plan-state-core.mjs";
 import {
   isDefaultBranchName,
   parseGitHeadBranch,
+  parseGitHubRepoSlug,
   parseOriginHeadBranch,
+  parseOriginRemoteUrl,
   resolveCommonGitDir,
   resolveGitDirPointer,
 } from "./pr-preview-core.mjs";
+import { extractPrUrlsFromText } from "./pr-status-core.mjs";
+
+const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const MAX_GIT_CONFIG_BYTES = 256 * 1024;
 
 export function canonicalPath(pathStr) {
   const resolved = resolve(String(pathStr || ""));
@@ -57,9 +68,28 @@ async function readOriginDefaultBranch(gitDir, commonGitDir, fs) {
   return null;
 }
 
+async function readOriginRepoSlug(gitDir, commonGitDir, fs) {
+  const candidates = [];
+  if (commonGitDir) candidates.push(join(commonGitDir, "config"));
+  if (gitDir && gitDir !== commonGitDir) candidates.push(join(gitDir, "config"));
+  for (const candidate of candidates) {
+    try {
+      const raw = await fs.readFile(candidate, "utf8");
+      if (!raw || Buffer.byteLength(raw, "utf8") > MAX_GIT_CONFIG_BYTES) continue;
+      const remoteUrl = parseOriginRemoteUrl(raw);
+      const slug = parseGitHubRepoSlug(remoteUrl);
+      if (slug) return slug;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
 /**
  * Resolves the git repository root, canonical common git directory (shared
- * across sibling worktrees), current branch, and default branch.
+ * across sibling worktrees), repository display name, origin slug, current
+ * branch, and default branch.
  */
 export async function resolveGitRepoContext(startDir, fs = { readFile, stat }) {
   if (typeof startDir !== "string" || !startDir.trim()) return null;
@@ -87,10 +117,12 @@ export async function resolveGitRepoContext(startDir, fs = { readFile, stat }) {
       const headRaw = await fs.readFile(join(gitDir, "HEAD"), "utf8");
       const branch = parseGitHeadBranch(headRaw);
       const defaultBranch = await readOriginDefaultBranch(gitDir, commonGitDir, fs);
+      const originSlug = await readOriginRepoSlug(gitDir, commonGitDir, fs);
       const repoTopLevel = canonicalPath(folder);
       return {
         repoTopLevel,
-        repoName: basename(repoTopLevel),
+        repoName: deriveRepoName(repoTopLevel, commonGitDir) || basename(repoTopLevel),
+        originSlug,
         gitDir: canonicalGitDir,
         commonGitDir,
         commonRepoId: commonGitDir,
@@ -238,6 +270,249 @@ export async function updatePlanByDocumentId(
   return null;
 }
 
+export async function recordRepoPullRequests(
+  targetDir,
+  { prUrls = [], prs = [], documentId = null, branch = undefined, isDefaultBranch = undefined } = {},
+  { homeDir = homedir(), now = () => Date.now() } = {}
+) {
+  const ctx = await resolveGitRepoContext(targetDir);
+  if (!ctx) return null;
+  const currentStore = await readRepoPlanStore(ctx.commonGitDir, { homeDir });
+  const nowIso = new Date(now()).toISOString();
+  const nextStore = recordPrInStore(
+    currentStore,
+    {
+      commonRepoId: ctx.commonRepoId,
+      branch: branch !== undefined ? branch : ctx.branch,
+      isDefaultBranch:
+        isDefaultBranch !== undefined
+          ? isDefaultBranch
+          : !ctx.branch || ctx.isDefaultBranch,
+      documentId,
+      prUrls,
+      prs,
+    },
+    nowIso
+  );
+  const { rootDir, dir, filePath } = planStatusFileFor(ctx.commonGitDir, homeDir);
+  await writeAtomicJson(rootDir, dir, filePath, nextStore);
+  return { ctx, store: nextStore };
+}
+
+export async function recordPendingPrCapture(
+  targetDir,
+  { transcriptPath, stepIdx, documentId = null } = {},
+  { homeDir = homedir(), now = () => Date.now() } = {}
+) {
+  const ctx = await resolveGitRepoContext(targetDir);
+  if (!ctx) return null;
+  const currentStore = await readRepoPlanStore(ctx.commonGitDir, { homeDir });
+  const nowIso = new Date(now()).toISOString();
+  const nextStore = enqueuePendingPrCapture(
+    currentStore,
+    {
+      commonRepoId: ctx.commonRepoId,
+      transcriptPath,
+      stepIdx,
+      branch: ctx.branch,
+      isDefaultBranch: !ctx.branch || ctx.isDefaultBranch,
+      documentId,
+    },
+    nowIso
+  );
+  const { rootDir, dir, filePath } = planStatusFileFor(ctx.commonGitDir, homeDir);
+  await writeAtomicJson(rootDir, dir, filePath, nextStore);
+  return { ctx, store: nextStore };
+}
+
+export async function bumpRepoPrInvalidation(
+  targetDir,
+  { homeDir = homedir(), now = () => Date.now() } = {}
+) {
+  const ctx = await resolveGitRepoContext(targetDir);
+  if (!ctx) return null;
+  const currentStore = await readRepoPlanStore(ctx.commonGitDir, { homeDir });
+  if (!currentStore) return null;
+  const nowIso = new Date(now()).toISOString();
+  const nextStore = bumpPrInvalidationInStore(
+    currentStore,
+    { commonRepoId: ctx.commonRepoId },
+    nowIso
+  );
+  const { rootDir, dir, filePath } = planStatusFileFor(ctx.commonGitDir, homeDir);
+  await writeAtomicJson(rootDir, dir, filePath, nextStore);
+  return { ctx, store: nextStore };
+}
+
+async function readTailText(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
+  const info = await stat(filePath);
+  if (!info.isFile() || info.size === 0) return "";
+  if (info.size <= maxBytes) {
+    return readFile(filePath, "utf8");
+  }
+  const fh = await open(filePath, "r");
+  try {
+    const start = Math.max(0, info.size - maxBytes);
+    const len = info.size - start;
+    const buf = Buffer.alloc(len);
+    const { bytesRead } = await fh.read(buf, 0, len, start);
+    const raw = buf.subarray(0, bytesRead).toString("utf8");
+    const firstNewline = raw.indexOf("\n");
+    return firstNewline >= 0 ? raw.slice(firstNewline + 1) : "";
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+function findStepEntryInJsonl(text, stepIdx) {
+  if (!text) return null;
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const idx = parsed.step_index ?? parsed.stepIdx;
+    if (idx === stepIdx) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads a completed tool step from Antigravity's local JSONL transcript file
+ * and extracts any created pull request URLs. Returns `{ foundStep, prUrls }`
+ * so callers can tell an unflushed transcript apart from a step with no PR URL.
+ */
+export async function extractPrUrlsFromTranscript(transcriptPath, stepIdx) {
+  if (
+    typeof transcriptPath !== "string" ||
+    !transcriptPath.trim() ||
+    !transcriptPath.trim().endsWith(".jsonl") ||
+    /[\0\r\n]/.test(transcriptPath) ||
+    !Number.isSafeInteger(stepIdx) ||
+    stepIdx < 0
+  ) {
+    return { foundStep: false, prUrls: [] };
+  }
+  const cleanPath = transcriptPath.trim();
+  let entry = null;
+  try {
+    const tail = await readTailText(cleanPath);
+    entry = findStepEntryInJsonl(tail, stepIdx);
+  } catch {
+    return { foundStep: false, prUrls: [] };
+  }
+  if (!entry) {
+    return { foundStep: false, prUrls: [] };
+  }
+  const extractFromEntry = (record) => {
+    if (!record || typeof record !== "object") return [];
+    const contentText =
+      typeof record.content === "string"
+        ? record.content
+        : record.content !== undefined && record.content !== null
+          ? JSON.stringify(record.content)
+          : "";
+    return extractPrUrlsFromText(contentText).map((item) => item.url);
+  };
+
+  let prUrls = extractFromEntry(entry);
+  if (
+    prUrls.length === 0 &&
+    entry.truncated_fields &&
+    basename(cleanPath) === "transcript.jsonl"
+  ) {
+    try {
+      const fullPath = join(dirname(cleanPath), "transcript_full.jsonl");
+      const fullTail = await readTailText(fullPath, MAX_TRANSCRIPT_TAIL_BYTES * 2);
+      const fullEntry = findStepEntryInJsonl(fullTail, stepIdx);
+      if (fullEntry) {
+        prUrls = extractFromEntry(fullEntry);
+      }
+    } catch {
+      // Optional full transcript missing or unreadable.
+    }
+  }
+  return { foundStep: true, prUrls };
+}
+
+/**
+ * Resolves any deferred transcript PR captures queued when `PostToolUse` fired
+ * before Antigravity flushed the step to `transcript.jsonl`.
+ */
+export async function resolvePendingPrCaptures(
+  targetDir,
+  { homeDir = homedir(), now = () => Date.now() } = {}
+) {
+  const ctx = await resolveGitRepoContext(targetDir);
+  if (!ctx) return { resolved: 0, addedUrls: [] };
+  const store = await readRepoPlanStore(ctx.commonGitDir, { homeDir });
+  if (!store || !Array.isArray(store.pendingPrCaptures) || store.pendingPrCaptures.length === 0) {
+    return { resolved: 0, addedUrls: [] };
+  }
+
+  const nowMs = now();
+  const nowIso = new Date(nowMs).toISOString();
+  const resolvedCaptures = [];
+  const dropKeys = new Set();
+  const addedUrls = [];
+  let resolvedCount = 0;
+
+  for (const item of store.pendingPrCaptures) {
+    const key = `${item.transcriptPath}\n${item.stepIdx}`;
+    const createdMs = Date.parse(item.createdAt || "");
+    if (!Number.isFinite(createdMs) || nowMs - createdMs > PENDING_PR_CAPTURE_TTL_MS) {
+      dropKeys.add(key);
+      continue;
+    }
+    const extracted = await extractPrUrlsFromTranscript(item.transcriptPath, item.stepIdx);
+    if (!extracted.foundStep) {
+      continue;
+    }
+    dropKeys.add(key);
+    resolvedCount += 1;
+    if (extracted.prUrls.length > 0) {
+      resolvedCaptures.push({ item, prUrls: extracted.prUrls });
+      for (const url of extracted.prUrls) addedUrls.push(url);
+    }
+  }
+
+  if (dropKeys.size > 0) {
+    // Re-read the latest store right before writing so concurrent plan/hook updates are preserved.
+    let nextStore = (await readRepoPlanStore(ctx.commonGitDir, { homeDir })) || store;
+    for (const { item, prUrls } of resolvedCaptures) {
+      nextStore = recordPrInStore(
+        nextStore,
+        {
+          commonRepoId: ctx.commonRepoId,
+          branch: item.branch,
+          isDefaultBranch: item.isDefaultBranch,
+          documentId: item.documentId,
+          prUrls,
+        },
+        nowIso
+      );
+    }
+    const remaining = (nextStore.pendingPrCaptures || []).filter(
+      (item) => !dropKeys.has(`${item.transcriptPath}\n${item.stepIdx}`)
+    );
+    nextStore = normalizeRepoPlanStore({
+      ...nextStore,
+      pendingPrCaptures: remaining,
+    });
+    const { rootDir, dir, filePath } = planStatusFileFor(ctx.commonGitDir, homeDir);
+    await writeAtomicJson(rootDir, dir, filePath, nextStore);
+  }
+  return { resolved: resolvedCount, addedUrls };
+}
+
 export async function readRepoPlanStatus(
   targetDir,
   { homeDir = homedir(), now = () => Date.now() } = {}
@@ -247,11 +522,15 @@ export async function readRepoPlanStatus(
     return {
       isGitRepo: false,
       repoTopLevel: null,
+      repoName: null,
+      originSlug: null,
       commonRepoId: null,
       branch: null,
       defaultBranch: null,
       isDefaultBranch: false,
       current: null,
+      prs: [],
+      prInvalidatedAt: null,
       promotedFromPending: false,
       pendingOnDefault: false,
       recent: [],
@@ -266,6 +545,8 @@ export async function readRepoPlanStatus(
   return {
     isGitRepo: true,
     repoTopLevel: ctx.repoTopLevel,
+    repoName: ctx.repoName,
+    originSlug: ctx.originSlug,
     commonRepoId: ctx.commonRepoId,
     branch: ctx.branch,
     defaultBranch: ctx.defaultBranch,

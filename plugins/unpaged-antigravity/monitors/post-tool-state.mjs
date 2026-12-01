@@ -5,6 +5,9 @@
 //      made through Unpaged's `element_update` or `batch_update_elements` tools.
 //   2. Conversation bindings whenever `keys.mjs store <documentId>` succeeds,
 //      so the desktop side panel knows which conversation owns each armed canvas.
+//   3. GitHub pull requests created during the session (`gh pr create` without
+//      `--dry-run` or GitHub MCP PR-creation tools), including multiple PRs and
+//      PRs opened in other repositories, plus PR state-change cache invalidation.
 // Skips locked background auto-architecture workers, never touches the network,
 // never reads key secrets, never blocks, and always outputs `{}`.
 
@@ -21,7 +24,22 @@ import {
   isConversationId,
   parseStageFromStatusText,
 } from "./plan-state-core.mjs";
-import { updatePlanByDocumentId, writeListenerBinding } from "./plan-state.mjs";
+import {
+  bumpRepoPrInvalidation,
+  extractPrUrlsFromTranscript,
+  recordPendingPrCapture,
+  recordRepoPullRequests,
+  resolveGitRepoContext,
+  updatePlanByDocumentId,
+  writeListenerBinding,
+} from "./plan-state.mjs";
+import { GITHUB_PR_CREATE_TOOL } from "./pr-preview-core.mjs";
+import {
+  extractPrUrlsFromText,
+  isPrCreateCommand,
+  isPrStateChangingCommand,
+  parsePrUrlInfo,
+} from "./pr-status-core.mjs";
 
 hardenWindowsCurrentDirectoryLookup();
 
@@ -60,6 +78,134 @@ function firstWorkingPath(input, toolArgs) {
       : []),
   ];
   return candidates.find(Boolean) || null;
+}
+
+function sessionWorkspacePaths(input, toolArgs) {
+  const raw = Array.isArray(input?.workspacePaths) && input.workspacePaths.length > 0
+    ? input.workspacePaths.map(normalizeCandidatePath).filter(Boolean)
+    : [normalizeCandidatePath(input?.cwd), normalizeCandidatePath(toolArgs?.Cwd)].filter(Boolean);
+  const seen = new Set();
+  const out = [];
+  for (const p of raw) {
+    if (!seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function extractDirectResponseText(input) {
+  const candidates = [
+    input?.toolResponse,
+    input?.tool_response,
+    input?.output,
+    input?.result,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
+    if (candidate && typeof candidate === "object") {
+      try {
+        const serialized = JSON.stringify(candidate);
+        if (serialized && serialized !== "{}") return serialized;
+      } catch {
+        // Ignore non-serializable values.
+      }
+    }
+  }
+  return "";
+}
+
+function isGitHubPrCreateCall(toolName, toolArgs) {
+  if (toolName === "call_mcp_tool") {
+    const server = String(toolArgs?.ServerName || "");
+    const inner = String(toolArgs?.ToolName || "").trim();
+    if (!inner) return false;
+    if (GITHUB_PR_CREATE_TOOL.test(inner)) return true;
+    return /github/i.test(server) && /^(create_pull_request|open_pull_request|pull_request_create|create_pr)$/i.test(inner);
+  }
+  return typeof toolName === "string" && GITHUB_PR_CREATE_TOOL.test(toolName);
+}
+
+async function captureCreatedPullRequests(input, toolArgs, { homeDir, now }) {
+  const workspaceDirs = sessionWorkspacePaths(input, toolArgs);
+  if (workspaceDirs.length === 0) return { action: "noop" };
+
+  let prUrls = extractPrUrlsFromText(extractDirectResponseText(input)).map((item) => item.url);
+  const transcriptPath = normalizeCandidatePath(input?.transcriptPath);
+  const stepIdx = Number.isSafeInteger(input?.stepIdx) && input.stepIdx >= 0 ? input.stepIdx : null;
+
+  let foundStep = prUrls.length > 0;
+  if (prUrls.length === 0 && transcriptPath && stepIdx !== null) {
+    const extracted = await extractPrUrlsFromTranscript(transcriptPath, stepIdx);
+    foundStep = extracted.foundStep;
+    prUrls = extracted.prUrls;
+  }
+
+  if (prUrls.length > 0) {
+    if (workspaceDirs.length === 1) {
+      const saved = await recordRepoPullRequests(workspaceDirs[0], { prUrls }, { homeDir, now });
+      return saved ? { action: "pr-captured", prUrls } : { action: "noop" };
+    }
+
+    // Multi-root workspace: route each PR to the matching open repo by origin slug,
+    // falling back to the primary workspace folder (or input.cwd's workspace).
+    const contexts = [];
+    for (const dir of workspaceDirs) {
+      const ctx = await resolveGitRepoContext(dir).catch(() => null);
+      if (ctx) contexts.push({ dir, ctx });
+    }
+    if (contexts.length === 0) return { action: "noop" };
+
+    const inputCwd = normalizeCandidatePath(input?.cwd);
+    const cwdCtx = inputCwd ? await resolveGitRepoContext(inputCwd).catch(() => null) : null;
+    const defaultTarget =
+      (cwdCtx && contexts.find((c) => c.ctx.commonRepoId === cwdCtx.commonRepoId)?.dir) ||
+      contexts[0].dir;
+
+    const byDir = new Map();
+    for (const url of prUrls) {
+      const info = parsePrUrlInfo(url);
+      const matched =
+        info && contexts.find((c) => c.ctx.originSlug && c.ctx.originSlug === info.repoSlug);
+      const targetDir = matched ? matched.dir : defaultTarget;
+      const list = byDir.get(targetDir) || [];
+      list.push(url);
+      byDir.set(targetDir, list);
+    }
+    let anySaved = false;
+    for (const [dir, urls] of byDir.entries()) {
+      const saved = await recordRepoPullRequests(dir, { prUrls: urls }, { homeDir, now });
+      if (saved) anySaved = true;
+    }
+    return anySaved ? { action: "pr-captured", prUrls } : { action: "noop" };
+  }
+
+  // Transcript step not flushed yet: queue a short-lived local capture for the sidecar.
+  if (!foundStep && transcriptPath && stepIdx !== null) {
+    const inputCwd = normalizeCandidatePath(input?.cwd);
+    let targetDir = workspaceDirs[0];
+    if (workspaceDirs.length > 1 && inputCwd) {
+      const cwdCtx = await resolveGitRepoContext(inputCwd).catch(() => null);
+      if (cwdCtx) {
+        for (const dir of workspaceDirs) {
+          const ctx = await resolveGitRepoContext(dir).catch(() => null);
+          if (ctx && ctx.commonRepoId === cwdCtx.commonRepoId) {
+            targetDir = dir;
+            break;
+          }
+        }
+      }
+    }
+    const queued = await recordPendingPrCapture(
+      targetDir,
+      { transcriptPath, stepIdx },
+      { homeDir, now }
+    );
+    return queued ? { action: "pr-capture-queued", stepIdx } : { action: "noop" };
+  }
+
+  return { action: "noop" };
 }
 
 function isUnpagedServerName(serverName) {
@@ -172,7 +318,23 @@ export async function handlePostToolState(
       );
       return binding ? { action: "binding", documentId, conversationId } : { action: "noop" };
     }
+    if (isPrCreateCommand(cmd)) {
+      return captureCreatedPullRequests(input, toolArgs, { homeDir, now });
+    }
+    if (isPrStateChangingCommand(cmd)) {
+      const workspaceDirs = sessionWorkspacePaths(input, toolArgs);
+      let bumped = false;
+      for (const dir of workspaceDirs) {
+        const res = await bumpRepoPrInvalidation(dir, { homeDir, now }).catch(() => null);
+        if (res) bumped = true;
+      }
+      return bumped ? { action: "pr-invalidated" } : { action: "noop" };
+    }
     return { action: "noop" };
+  }
+
+  if (isGitHubPrCreateCall(toolName, toolArgs)) {
+    return captureCreatedPullRequests(input, toolArgs, { homeDir, now });
   }
 
   const mcpCall = extractMcpUnpagedCall(toolName, toolArgs);

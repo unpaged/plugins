@@ -54,6 +54,8 @@ import {
   readSharedState,
   updateSharedState,
 } from "./auto-architecture-store.mjs";
+import { deriveRepoName } from "./plan-state-core.mjs";
+import { resolveCommonGitDir, resolveGitDirPointer } from "./pr-preview-core.mjs";
 
 hardenWindowsCurrentDirectoryLookup();
 
@@ -220,6 +222,31 @@ function pathsFor(homeDir) {
   return { unpagedRoot, verdictDir, runDir };
 }
 
+async function resolveRepoDisplayName(repoRoot, fs) {
+  if (!fs || typeof fs.readFile !== "function") {
+    return basename(repoRoot);
+  }
+  try {
+    const dotGitRaw = await fs.readFile(join(repoRoot, ".git"), "utf8");
+    const gitDir = resolveGitDirPointer(dotGitRaw, repoRoot);
+    if (gitDir) {
+      try {
+        const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
+        const resolvedCommon = resolveCommonGitDir(commonRaw, gitDir);
+        if (resolvedCommon) {
+          const derived = deriveRepoName(repoRoot, canonicalPath(resolvedCommon));
+          if (derived) return derived;
+        }
+      } catch {
+        // Submodule or synthetic gitdir without commondir: fall back to repoRoot basename.
+      }
+    }
+  } catch {
+    // Standard .git directory (EISDIR) or unreadable pointer: fall back to repoRoot basename.
+  }
+  return basename(repoRoot);
+}
+
 export async function readRepositoryStatus(
   targetPath,
   {
@@ -254,7 +281,7 @@ export async function readRepositoryStatus(
     };
   }
 
-  const repoName = basename(repoRoot);
+  const repoName = await resolveRepoDisplayName(repoRoot, fs);
   const { verdictDir, runDir } = pathsFor(homeDir);
   let pointer = null;
   let pointerInvalid = false;
@@ -393,7 +420,7 @@ export async function saveVerdictForRepo(
   }
   const saved = {
     ...normalized,
-    title: normalized.title || pointer.title || basename(repoRoot),
+    title: normalized.title || pointer.title || (await resolveRepoDisplayName(repoRoot, fs)),
     reportedAt: new Date(now()).toISOString(),
   };
   const { unpagedRoot, verdictDir, runDir } = pathsFor(homeDir);
