@@ -2,6 +2,34 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [unpaged-cli 0.1.1] - 2026-12-01
+
+### Changed
+
+- **Release metadata & OIDC Trusted Publishing validation (`packages/unpaged-cli`):**
+  - Bumps `unpaged-cli` to `0.1.1` (alongside `unpaged 1.24.1`, `unpaged-antigravity 0.11.1`, and `unpaged-codex 0.15.1`) to validate automated GitHub Actions OIDC publishing on npm and exercise live plugin update notifications, and documents the Node.js proxy floor (**22.21+ or 24.5+**, **24.5+** for Codex) across the upgrade notes below.
+
+## [1.24.1] - 2026-12-01
+
+### Changed
+
+- **Patch release (`plugins/unpaged`):**
+  - Bumps plugin version to `1.24.1` and documents the corporate HTTP/HTTPS proxy Node.js requirement (**Node.js 22.21+ or 24.5+**) in the upgrade notes below.
+
+## [unpaged-antigravity 0.11.1] - 2026-12-01
+
+### Changed
+
+- **Patch release (`plugins/unpaged-antigravity`):**
+  - Bumps plugin version to `0.11.1` and documents the corporate HTTP/HTTPS proxy Node.js requirement (**Node.js 22.21+ or 24.5+**) in the upgrade notes below.
+
+## [unpaged-codex 0.15.1] - 2026-12-01
+
+### Changed
+
+- **Patch release (`plugins/unpaged-codex`):**
+  - Bumps plugin version to `0.15.1` and documents the corporate HTTP/HTTPS proxy Node.js requirement (**Node.js 24.5+**) in the upgrade notes below.
+
 ## [unpaged-cli 0.1.0] - 2026-12-01
 
 ### Added
@@ -9,7 +37,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 - **One-command installer, shared browser sign-in, and cross-agent updater (`packages/unpaged-cli`):**
   - `npx unpaged-cli` runs a single OAuth 2.1 PKCE + Dynamic Client Registration browser sign-in against `https://mcp.unpaged.io`, stores the shared credential privately at `~/.unpaged/auth.json` (mode `0600`, inside mode-`0700` `~/.unpaged/`), detects installed coding agents (`claude`, `agy`, `codex`, `copilot`), and installs Unpaged into each one via its official CLI.
   - Supports `npx unpaged-cli update` (updates all installed Unpaged plugins while preserving `~/.unpaged/auth.json`), `npx unpaged-cli login` (`--no-browser` supported), `npx unpaged-cli logout` (revokes the token remotely and removes local credentials), and `npx unpaged-cli status` (`--json` supported).
-  - Adds cross-process refresh locking (`~/.unpaged/auth.lock`) around Unpaged's atomic rotating refresh tokens and a zero-dependency local `stdio` MCP bridge (`mcp-bridge.mjs`) supporting concurrent JSON-RPC requests, SSE streaming, binary `node_picture` pass-through, `401` refresh retry, `404` session recovery, account-switch session reset, and unauthenticated standby without auto-opening browser tabs.
+  - Adds cross-process refresh locking (`~/.unpaged/auth.lock`) around Unpaged's atomic rotating refresh tokens and a zero-dependency local `stdio` MCP bridge (`mcp-bridge.mjs`) supporting concurrent JSON-RPC requests, SSE streaming, binary `node_picture` pass-through, `401` refresh retry, `404` session recovery, account-switch session reset, corporate `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` support on Node.js 22.21+ or 24.5+ (with scheme-less proxy normalization), and unauthenticated standby without auto-opening browser tabs.
 
 ## [1.24.0] - 2026-12-01
 
@@ -17,7 +45,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 
 - **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged`):**
   - Replaces the remote HTTP `.mcp.json` entry with the bundled zero-dependency `monitors/mcp-bridge.mjs` + `monitors/auth-store.mjs` so Claude Code and GitHub Copilot share a single browser sign-in (`~/.unpaged/auth.json`) with Antigravity and Codex.
-  - **Upgrade note:** existing users upgrading from pre-1.24.0 need **Node.js 22+ on `PATH`** and must run `npx unpaged-cli login` once in a terminal — previous host-stored HTTP OAuth sessions from `/mcp` or **Customize → Installed → Sign in** do not carry over. Commands and README privacy/requirements/troubleshooting docs are updated accordingly.
+  - **Upgrade note:** existing users upgrading from pre-1.24.0 need **Node.js 22+ on `PATH`** (**22.21+ or 24.5+** behind an HTTP/HTTPS proxy, so the bridge and `unpaged-cli` honor `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`) and must run `npx unpaged-cli login` once in a terminal — previous host-stored HTTP OAuth sessions from `/mcp` or **Customize → Installed → Sign in** do not carry over. Commands and README privacy/requirements/troubleshooting docs are updated accordingly.
 
 ### Added
 
@@ -29,7 +57,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 ### Changed
 
 - **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged-antigravity`):**
-  - Switches `mcp_config.json` and background Auto-update worker MCP config to `${PLUGIN_ROOT}/monitors/mcp-bridge.mjs` sharing `~/.unpaged/auth.json`. Existing users upgrading from earlier versions run `npx unpaged-cli login` once in a terminal.
+  - Switches `mcp_config.json` and background Auto-update worker MCP config to `${PLUGIN_ROOT}/monitors/mcp-bridge.mjs` sharing `~/.unpaged/auth.json`. Existing users upgrading from earlier versions need **Node.js 22+ on `PATH`** (**22.21+ or 24.5+** behind an HTTP/HTTPS proxy) and run `npx unpaged-cli login` once in a terminal.
 
 ### Added
 
@@ -41,7 +69,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 ### Changed
 
 - **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged-codex`):**
-  - Switches `.mcp.json` to `runtime/mcp-bridge.mjs` sharing `~/.unpaged/auth.json` across all coding agents. Existing users upgrading from earlier versions run `npx unpaged-cli login` once instead of `codex mcp login unpaged`.
+  - Switches `.mcp.json` to `runtime/mcp-bridge.mjs` sharing `~/.unpaged/auth.json` across all coding agents. Existing users upgrading from earlier versions need **Node.js 24+** (**24.5+** behind an HTTP/HTTPS proxy) and run `npx unpaged-cli login` once instead of `codex mcp login unpaged`.
 
 ### Added
 

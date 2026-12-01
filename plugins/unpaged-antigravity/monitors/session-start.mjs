@@ -20,9 +20,9 @@ hardenWindowsCurrentDirectoryLookup();
 const INSTALLED_VERSION = (() => {
   try {
     const parsed = JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8"));
-    return typeof parsed?.version === "string" ? parsed.version : "0.11.0";
+    return typeof parsed?.version === "string" ? parsed.version : "0.11.1";
   } catch {
-    return "0.11.0";
+    return "0.11.1";
   }
 })();
 
