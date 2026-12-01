@@ -17,12 +17,15 @@ import {
   DEFAULT_MCP_URL,
   ensureFreshAuth,
   normalizeAllowedOrigin,
+  readAuthRecord,
 } from "./auth-store.mjs";
 
 export const BRIDGE_VERSION = "0.1.0";
 export const MAX_STDIN_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const REQUEST_TIMEOUT_MS = 120 * 1000;
 export const SHUTDOWN_DELETE_TIMEOUT_MS = 1500;
+export const SHUTDOWN_DRAIN_TIMEOUT_MS = 5 * 1000;
+export const SHUTDOWN_MIN_TOKEN_TTL_MS = 5 * 1000;
 
 export const LOGIN_REQUIRED_MESSAGE =
   "Unpaged sign-in is missing or expired. Run `npx unpaged-cli login` in a terminal to sign in once for all agents, then try again.";
@@ -164,6 +167,7 @@ export function createMcpBridge({
   now = () => Date.now(),
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  lockTimeoutMs = undefined,
   emit = async () => {},
 } = {}) {
   let sessionId = null;
@@ -252,7 +256,14 @@ export function createMcpBridge({
   }
 
   async function sendAuthorized(payload, { useSessionId = true } = {}) {
-    let authResult = await ensureFreshAuth({ homeDir, fetchImpl, now, allowLoopback });
+    const authOpts = {
+      homeDir,
+      fetchImpl,
+      now,
+      allowLoopback,
+      ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
+    };
+    let authResult = await ensureFreshAuth(authOpts);
     if (authResult.status === "missing" || authResult.status === "expired") {
       return { kind: "auth_required", reason: authResult.status };
     }
@@ -280,12 +291,9 @@ export function createMcpBridge({
     // so retrying once after a locked refresh is safe.
     if (response.status === 401) {
       authResult = await ensureFreshAuth({
-        homeDir,
+        ...authOpts,
         forceRefresh: true,
         failedAccessToken: authResult.auth.accessToken,
-        fetchImpl,
-        now,
-        allowLoopback,
       });
       if (authResult.status === "missing" || authResult.status === "expired") {
         return { kind: "auth_required", reason: authResult.status };
@@ -320,7 +328,13 @@ export function createMcpBridge({
     // If the user logged in again (possibly under a different Unpaged account),
     // drop the old session so we never send a stale session id to the server.
     if (remoteInitialized && sessionId) {
-      const peek = await ensureFreshAuth({ homeDir, fetchImpl, now, allowLoopback });
+      const peek = await ensureFreshAuth({
+        homeDir,
+        fetchImpl,
+        now,
+        allowLoopback,
+        ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
+      });
       if (peek.status === "missing" || peek.status === "expired") {
         resetRemoteSession();
         return { kind: "auth_required", reason: peek.status };
@@ -642,17 +656,24 @@ export function createMcpBridge({
     sessionId = null;
     remoteInitialized = false;
 
+    // Never refresh or rotate the shared refresh token during EOF shutdown:
+    // the client may send SIGTERM immediately after closing stdin, and an
+    // interrupted rotation would invalidate ~/.unpaged/auth.json for every
+    // other agent. Send the best-effort DELETE only if the stored access token
+    // is already fresh.
     try {
-      const authResult = await ensureFreshAuth({ homeDir, fetchImpl, now, allowLoopback });
-      if (authResult.status !== "ok") return;
-      const url = resolveMcpUrl(authResult.auth.serverOrigin, mcpUrl, allowLoopback);
+      const record = await readAuthRecord({ homeDir, allowLoopback });
+      if (!record?.accessToken || record.expiresAt <= now() + SHUTDOWN_MIN_TOKEN_TTL_MS) {
+        return;
+      }
+      const url = resolveMcpUrl(record.serverOrigin, mcpUrl, allowLoopback);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), SHUTDOWN_DELETE_TIMEOUT_MS);
       try {
         await fetchImpl(url, {
           method: "DELETE",
           headers: {
-            Authorization: `Bearer ${authResult.auth.accessToken}`,
+            Authorization: `Bearer ${record.accessToken}`,
             "Mcp-Session-Id": currentSessionId,
           },
           signal: controller.signal,
@@ -668,13 +689,16 @@ export function createMcpBridge({
   return {
     handleMessage,
     shutdown,
+    replyTransientError,
     getState: () => ({ sessionId, remoteInitialized, standbyMode }),
   };
 }
 
 /**
  * Runs the newline-delimited JSON-RPC stdio server loop. Serializes writes to
- * stdout so interleaved responses never corrupt JSON lines.
+ * stdout so interleaved responses never corrupt JSON lines, sequences
+ * `initialize`, and dispatches subsequent requests concurrently with per-request
+ * error isolation so a transient lock or transport failure never kills the bridge.
  */
 export async function serveStdio({
   input = process.stdin,
@@ -685,6 +709,7 @@ export async function serveStdio({
   now = () => Date.now(),
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  lockTimeoutMs = undefined,
 } = {}) {
   let writeChain = Promise.resolve();
   const emit = (message) => {
@@ -706,8 +731,35 @@ export async function serveStdio({
     now,
     allowLoopback,
     requestTimeoutMs,
+    lockTimeoutMs,
     emit,
   });
+
+  const inFlight = new Set();
+  let initGate = Promise.resolve();
+
+  const dispatchMessage = (parsed) => {
+    const isInit = isPlainObject(parsed) && parsed.method === "initialize";
+    const isPing = isPlainObject(parsed) && parsed.method === "ping";
+    const run = async () => {
+      try {
+        if (!isInit && !isPing) {
+          await initGate;
+        }
+        await bridge.handleMessage(parsed);
+      } catch (error) {
+        await bridge
+          .replyTransientError(parsed, error?.message || "bridge_dispatch_error")
+          .catch(() => undefined);
+      }
+    };
+
+    const task = isInit ? (initGate = initGate.then(run)) : run();
+    inFlight.add(task);
+    task.finally(() => {
+      inFlight.delete(task);
+    });
+  };
 
   let buffered = Buffer.alloc(0);
   let discarding = false;
@@ -743,10 +795,21 @@ export async function serveStdio({
           await emit(makeJsonRpcError(null, -32700, "Parse error"));
           continue;
         }
-        await bridge.handleMessage(parsed);
+        dispatchMessage(parsed);
       }
     }
   } finally {
+    if (inFlight.size > 0) {
+      let drainTimer = null;
+      await Promise.race([
+        Promise.allSettled([...inFlight]),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(resolve, SHUTDOWN_DRAIN_TIMEOUT_MS);
+          if (typeof drainTimer.unref === "function") drainTimer.unref();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
     await bridge.shutdown();
     await writeChain.catch(() => undefined);
   }

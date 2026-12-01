@@ -1,6 +1,52 @@
 # Changelog
 
-All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`.
+All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
+
+## [unpaged-cli 0.1.0] - 2026-12-01
+
+### Added
+
+- **One-command installer, shared browser sign-in, and cross-agent updater (`packages/unpaged-cli`):**
+  - `npx unpaged-cli` runs a single OAuth 2.1 PKCE + Dynamic Client Registration browser sign-in against `https://mcp.unpaged.io`, stores the shared credential privately at `~/.unpaged/auth.json` (mode `0600`, inside mode-`0700` `~/.unpaged/`), detects installed coding agents (`claude`, `agy`, `codex`, `copilot`), and installs Unpaged into each one via its official CLI.
+  - Supports `npx unpaged-cli update` (updates all installed Unpaged plugins while preserving `~/.unpaged/auth.json`), `npx unpaged-cli login` (`--no-browser` supported), `npx unpaged-cli logout` (revokes the token remotely and removes local credentials), and `npx unpaged-cli status` (`--json` supported).
+  - Adds cross-process refresh locking (`~/.unpaged/auth.lock`) around Unpaged's atomic rotating refresh tokens and a zero-dependency local `stdio` MCP bridge (`mcp-bridge.mjs`) supporting concurrent JSON-RPC requests, SSE streaming, binary `node_picture` pass-through, `401` refresh retry, `404` session recovery, account-switch session reset, and unauthenticated standby without auto-opening browser tabs.
+
+## [1.24.0] - 2026-12-01
+
+### Changed
+
+- **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged`):**
+  - Replaces the remote HTTP `.mcp.json` entry with the bundled zero-dependency `monitors/mcp-bridge.mjs` + `monitors/auth-store.mjs` so Claude Code and GitHub Copilot share a single browser sign-in (`~/.unpaged/auth.json`) with Antigravity and Codex.
+  - **Upgrade note:** existing users upgrading from pre-1.24.0 need **Node.js 22+ on `PATH`** and must run `npx unpaged-cli login` once in a terminal — previous host-stored HTTP OAuth sessions from `/mcp` or **Customize → Installed → Sign in** do not carry over. Commands and README privacy/requirements/troubleshooting docs are updated accordingly.
+
+### Added
+
+- **Quiet once-a-day update notice (`plugins/unpaged`):**
+  - Checks `https://raw.githubusercontent.com/unpaged/plugins/main/plugins/unpaged/.claude-plugin/plugin.json` at most once per 24 hours (cached in `~/.unpaged/update-check.json` and Claude Code's plugin store, failing silently offline and spending zero model tokens) and surfaces a single startup toast in Claude Code or ephemeral log line in GitHub Copilot pointing to `npx unpaged-cli update`.
+
+## [unpaged-antigravity 0.11.0] - 2026-12-01
+
+### Changed
+
+- **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged-antigravity`):**
+  - Switches `mcp_config.json` and background Auto-update worker MCP config to `${PLUGIN_ROOT}/monitors/mcp-bridge.mjs` sharing `~/.unpaged/auth.json`. Existing users upgrading from earlier versions run `npx unpaged-cli login` once in a terminal.
+
+### Added
+
+- **Daily update check and one-click side-panel Update button (`plugins/unpaged-antigravity`):**
+  - Checks `https://raw.githubusercontent.com/unpaged/plugins/main/plugins/unpaged-antigravity/plugin.json` at most once per 24 hours (`~/.unpaged/update-check.json`, fails silently offline), shows an **Update available** banner with an **Update** button in the Unpaged side panel (plus a zero-network cached line in `SessionStart`), warns before proceeding if a live canvas listener or background architecture update is running, runs only the fixed `agy plugin install https://github.com/unpaged/plugins/tree/main/plugins/unpaged-antigravity` command (using `buildCliSpawnPlan` for Windows `.cmd` shims), and preserves `~/.unpaged/auth.json`.
+
+## [unpaged-codex 0.15.0] - 2026-12-01
+
+### Changed
+
+- **Bundled shared-login local `stdio` MCP bridge (`plugins/unpaged-codex`):**
+  - Switches `.mcp.json` to `runtime/mcp-bridge.mjs` sharing `~/.unpaged/auth.json` across all coding agents. Existing users upgrading from earlier versions run `npx unpaged-cli login` once instead of `codex mcp login unpaged`.
+
+### Added
+
+- **Quiet once-a-day `SessionStart` update notice (`plugins/unpaged-codex`):**
+  - Checks `https://raw.githubusercontent.com/unpaged/plugins/main/plugins/unpaged-codex/.codex-plugin/plugin.json` at most once per 24 hours on `SessionStart` (`source: "startup"` only, cached in `~/.unpaged/update-check.json`, fails silently offline without creating `reviews.sqlite`) and emits a single user-facing `systemMessage` pointing to `npx unpaged-cli update`.
 
 ## [unpaged-antigravity 0.10.1] - 2026-11-29
 

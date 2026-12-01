@@ -46,7 +46,10 @@ import {
   readRepoPointer,
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
-import { createTwoStageWorker } from "../../monitors/auto-architecture-worker.mjs";
+import {
+  buildCliSpawnPlan,
+  createTwoStageWorker,
+} from "../../monitors/auto-architecture-worker.mjs";
 import { isDocumentId } from "../../monitors/listen-core.mjs";
 import {
   createPanelListenerManager,
@@ -91,39 +94,61 @@ function loadInstalledPluginVersion() {
   }
 }
 
-export function defaultRunPluginUpdate({ env = process.env, homeDir = homedir() } = {}) {
+export function buildPluginUpdateSpawnPlan({
+  env = process.env,
+  homeDir = homedir(),
+  platform = process.platform,
+  isFileFn,
+} = {}) {
+  let agyCandidate = "agy";
+  if (platform !== "win32") {
+    const pathDirs = String(env?.PATH || "").split(":").filter(Boolean);
+    const inPath = pathDirs.some((dir) => existsSync(join(dir, "agy")));
+    if (!inPath) {
+      const found = [join(homeDir, ".local", "bin", "agy"), "/usr/local/bin/agy"].find((candidate) =>
+        existsSync(candidate)
+      );
+      if (found) agyCandidate = found;
+    }
+  }
+  return buildCliSpawnPlan(
+    agyCandidate,
+    ["plugin", "install", ANTIGRAVITY_PLUGIN_INSTALL_URL],
+    {
+      cwd: tmpdir(),
+      env,
+      platform,
+      ...(typeof isFileFn === "function" ? { isFileFn } : {}),
+    }
+  );
+}
+
+export function defaultRunPluginUpdate({ env = process.env, homeDir = homedir(), platform = process.platform } = {}) {
   return new Promise((resolvePromise) => {
-    const safeEnv = withSafeWindowsSpawnEnv(env);
-    let agyFile = "agy";
-    if (process.platform === "win32") {
-      const resolved = resolveWindowsExecutable("agy", safeEnv);
-      if (!resolved.found && resolved.isBareName) {
-        resolvePromise({ ok: false, error: "Antigravity CLI (agy) not found on PATH." });
-        return;
-      }
-      agyFile = resolved.file;
-    } else {
-      const extraCandidates = [join(homeDir, ".local", "bin", "agy"), "/usr/local/bin/agy"];
-      const pathDirs = String(safeEnv.PATH || "").split(":").filter(Boolean);
-      const inPath = pathDirs.some((dir) => existsSync(join(dir, "agy")));
-      if (!inPath) {
-        const found = extraCandidates.find((candidate) => existsSync(candidate));
-        if (found) agyFile = found;
-      }
+    const plan = buildPluginUpdateSpawnPlan({ env, homeDir, platform });
+    if (plan.notFound) {
+      resolvePromise({ ok: false, error: "Antigravity CLI (agy) not found on PATH." });
+      return;
     }
 
     execFile(
-      agyFile,
-      ["plugin", "install", ANTIGRAVITY_PLUGIN_INSTALL_URL],
+      plan.command,
+      plan.args,
       {
-        cwd: tmpdir(),
+        cwd: plan.options.cwd,
         encoding: "utf8",
-        env: safeEnv,
+        env: plan.options.env,
         timeout: PLUGIN_UPDATE_TIMEOUT_MS,
         maxBuffer: AGENTAPI_MAX_BUFFER,
         windowsHide: true,
+        ...(plan.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       },
       (error, stdout, stderr) => {
+        try {
+          plan.cleanup?.();
+        } catch {
+          // Best-effort cleanup.
+        }
         if (error) {
           const combined = `${stderr || ""}\n${stdout || ""}\n${error.message || ""}`.trim();
           const firstLine = combined.split(/\r?\n/).find((line) => line.trim()) || "Plugin update failed.";

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
-import { AUTH_SCHEMA_VERSION, writeAuthRecord } from "./auth-store.mjs";
+import {
+  AUTH_REFRESH_TIMEOUT_MS,
+  AUTH_SCHEMA_VERSION,
+  LOCK_WAIT_TIMEOUT_MS,
+  authPaths,
+  writeAuthRecord,
+} from "./auth-store.mjs";
 import {
   LOGIN_REQUIRED_MESSAGE,
   STANDBY_LOGIN_TOOL,
@@ -449,5 +455,172 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       assert.deepEqual(lines[0], { jsonrpc: "2.0", id: 1, result: {} });
       assert.equal(lines[1].error.code, -32700);
     });
+  });
+
+  it("dispatches tool calls concurrently after initialize and answers ping immediately", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-conc",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        let concurrent = 0;
+        let maxConcurrent = 0;
+        const slowFetch = async (url, init) => {
+          const parsedBody = init?.body ? JSON.parse(init.body) : null;
+          if (parsedBody?.method === "tools/call") {
+            concurrent++;
+            maxConcurrent = Math.max(maxConcurrent, concurrent);
+            await new Promise((r) => setTimeout(r, 140));
+            concurrent--;
+          }
+          return globalThis.fetch(url, init);
+        };
+
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const replies = [];
+        let buf = "";
+        output.on("data", (d) => {
+          buf += d.toString("utf8");
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) replies.push(JSON.parse(line));
+          }
+        });
+
+        const serving = serveStdio({ input, output, homeDir, allowLoopback: true, fetchImpl: slowFetch });
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" })}\n`);
+        input.end();
+        await serving;
+
+        assert.equal(maxConcurrent, 2, "both tools/call requests must overlap in flight");
+        const ids = replies.map((r) => r.id);
+        assert.ok(ids.indexOf(4) < ids.indexOf(2) && ids.indexOf(4) < ids.indexOf(3), "ping answers ahead of slow tool calls");
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("stays alive without crashing when auth.lock times out and keeps lock wait longer than refresh timeout", async () => {
+    assert.ok(LOCK_WAIT_TIMEOUT_MS > AUTH_REFRESH_TIMEOUT_MS);
+    await withTempHome(async (homeDir) => {
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "http://127.0.0.1:1",
+          tokenEndpoint: "http://127.0.0.1:1/token",
+          revocationEndpoint: "http://127.0.0.1:1/revoke",
+          clientId: "cli-lock",
+          accessToken: "expired-access",
+          refreshToken: "refresh-1",
+          expiresAt: Date.now() - 10_000,
+        },
+        { homeDir, allowLoopback: true },
+      );
+
+      // Hold a live lock owned by this process so ensureFreshAuth hits lock timeout.
+      const { lockFile } = authPaths(homeDir);
+      await writeFile(
+        lockFile,
+        JSON.stringify({ pid: process.pid, host: hostname(), createdAt: Date.now(), token: "held" }),
+        "utf8",
+      );
+
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let collected = "";
+      output.on("data", (d) => (collected += d.toString("utf8")));
+
+      const serving = serveStdio({
+        input,
+        output,
+        homeDir,
+        allowLoopback: true,
+        lockTimeoutMs: 120,
+      });
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
+      input.end();
+      await serving;
+
+      const replies = collected.trim().split("\n").map((line) => JSON.parse(line));
+      assert.ok(replies.some((r) => r.id === 1 && r.result?.serverInfo?.name === "unpaged-bridge"));
+      assert.ok(replies.some((r) => r.id === 2 && r.result && Object.keys(r.result).length === 0));
+    });
+  });
+
+  it("never refreshes or rotates the shared refresh token during EOF shutdown", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        let nowMs = Date.parse("2026-12-01T10:00:00Z");
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-shutdown",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: nowMs + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        let tokenRefreshCalls = 0;
+        const trackingFetch = async (url, init) => {
+          if (String(url).endsWith("/token")) tokenRefreshCalls++;
+          return globalThis.fetch(url, init);
+        };
+
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          now: () => nowMs,
+          fetchImpl: trackingFetch,
+          emit: async () => {},
+        });
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {} },
+        });
+        assert.ok(bridge.getState().sessionId);
+
+        // Advance clock past access-token expiry (idle session > 1h) before EOF shutdown.
+        nowMs += 2 * 3600_000;
+        await bridge.shutdown();
+
+        assert.equal(tokenRefreshCalls, 0, "shutdown() must not rotate refresh token");
+        assert.equal(
+          mock.requests.filter((r) => r.method === "DELETE").length,
+          0,
+          "shutdown() skips DELETE when stored access token is expired",
+        );
+      });
+    } finally {
+      await mock.close();
+    }
   });
 });

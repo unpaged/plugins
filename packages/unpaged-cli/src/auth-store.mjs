@@ -18,8 +18,8 @@ export const AUTH_LOCK_NAME = "auth.lock";
 export const AUTH_SCHEMA_VERSION = 1;
 
 export const ACCESS_TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
-export const LOCK_STALE_MS = 30 * 1000;
-export const LOCK_WAIT_TIMEOUT_MS = 15 * 1000;
+export const LOCK_STALE_MS = 35 * 1000;
+export const LOCK_WAIT_TIMEOUT_MS = 25 * 1000;
 export const MAX_AUTH_FILE_BYTES = 64 * 1024;
 export const AUTH_REFRESH_TIMEOUT_MS = 15 * 1000;
 
@@ -463,34 +463,45 @@ export async function ensureFreshAuth({
   const initialRefreshToken = initial.refreshToken;
   const initialAccessToken = failedAccessToken || initial.accessToken;
 
-  return withAuthLock(
-    async () => {
-      const current = await readAuthRecord({ homeDir, allowLoopback });
-      if (!current) return { status: "missing" };
+  try {
+    return await withAuthLock(
+      async () => {
+        const current = await readAuthRecord({ homeDir, allowLoopback });
+        if (!current) return { status: "missing" };
 
-      // Another process already rotated or replaced the credentials while we waited.
-      const rotatedByPeer =
-        current.refreshToken !== initialRefreshToken ||
-        (current.accessToken !== initialAccessToken && isTokenFresh(current, now(), marginMs));
-      if (rotatedByPeer && isTokenFresh(current, now(), marginMs)) {
-        return { status: "ok", auth: current, refreshed: false, reusedPeerRefresh: true };
-      }
-      if (!forceRefresh && isTokenFresh(current, now(), marginMs)) {
-        return { status: "ok", auth: current, refreshed: false };
-      }
+        // Another process already rotated or replaced the credentials while we waited.
+        const rotatedByPeer =
+          current.refreshToken !== initialRefreshToken ||
+          (current.accessToken !== initialAccessToken && isTokenFresh(current, now(), marginMs));
+        if (rotatedByPeer && isTokenFresh(current, now(), marginMs)) {
+          return { status: "ok", auth: current, refreshed: false, reusedPeerRefresh: true };
+        }
+        if (!forceRefresh && isTokenFresh(current, now(), marginMs)) {
+          return { status: "ok", auth: current, refreshed: false };
+        }
 
-      const refreshed = await refreshAccessToken(current, {
-        fetchImpl,
-        now,
-        allowLoopback,
-      });
-      if (refreshed.status !== "ok") {
-        return refreshed;
-      }
+        const refreshed = await refreshAccessToken(current, {
+          fetchImpl,
+          now,
+          allowLoopback,
+        });
+        if (refreshed.status !== "ok") {
+          return refreshed;
+        }
 
-      const saved = await writeAuthRecord(refreshed.auth, { homeDir, allowLoopback });
-      return { status: "ok", auth: saved, refreshed: true };
-    },
-    { homeDir, timeoutMs: lockTimeoutMs, staleMs: lockStaleMs, now },
-  );
+        const saved = await writeAuthRecord(refreshed.auth, { homeDir, allowLoopback });
+        return { status: "ok", auth: saved, refreshed: true };
+      },
+      { homeDir, timeoutMs: lockTimeoutMs, staleMs: lockStaleMs, now },
+    );
+  } catch (error) {
+    const code = typeof error?.code === "string" ? error.code : null;
+    const message = typeof error?.message === "string" ? error.message : "";
+    const reason = message.includes("credential lock")
+      ? "credential_lock_timeout"
+      : code
+        ? `credential_store_${code.toLowerCase()}`
+        : "credential_store_error";
+    return { status: "transient_error", reason };
+  }
 }

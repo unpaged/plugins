@@ -12,6 +12,8 @@ import { KEY_DIR_RELATIVE } from "../../monitors/listen-core.mjs";
 import { runMonitor } from "../../monitors/listen.mjs";
 import { upsertRepoPlan } from "../../monitors/plan-state.mjs";
 import {
+  ANTIGRAVITY_PLUGIN_INSTALL_URL,
+  buildPluginUpdateSpawnPlan,
   createArchitectureSidecarServer,
   createConversationLivenessChecker,
   createDefaultAgentApi,
@@ -1300,4 +1302,25 @@ test("sidecar plugin update enforces token auth, warns when listeners are active
     assert.match(md, /Unpaged plugin update available/);
     assert.match(md, /sidecar:\/\/unpaged\/architecture\//);
   });
+});
+
+test("buildPluginUpdateSpawnPlan wraps Windows agy.cmd batch shims via cmd.exe without EINVAL", () => {
+  const plan = buildPluginUpdateSpawnPlan({
+    platform: "win32",
+    env: {
+      PATH: "C:\\Users\\dev\\AppData\\Roaming\\npm",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    },
+    isFileFn: (candidate) => candidate.toLowerCase().endsWith("\\agy.cmd"),
+  });
+  assert.equal(plan.notFound, false);
+  assert.equal(plan.isBatch, true);
+  assert.equal(plan.command, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(plan.options.windowsVerbatimArguments, true);
+  assert.equal(plan.args[0], "/d");
+  assert.equal(plan.args[1], "/s");
+  assert.equal(plan.args[2], "/c");
+  assert.ok(plan.args[3].includes("agy.cmd"));
+  assert.ok(plan.args[3].includes(ANTIGRAVITY_PLUGIN_INSTALL_URL));
 });

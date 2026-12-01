@@ -17,7 +17,7 @@ Every shell step in this skill (except the read-only `keys.mjs desktop-host` / `
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin. If its tools (e.g. `node_create_with_elements`) are missing or return an authentication error, tell the user to authenticate the **unpaged** MCP server in Antigravity's MCP settings and re-run `as-built`. Do not fall back to a Markdown file or a chat summary.
+The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge. If its tools (e.g. `node_create_with_elements`) are missing, only `unpaged_login_status` is listed, or a call returns an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once for all coding agents — no restart needed) and re-run `as-built`. Do not fall back to a Markdown file or a chat summary.
 
 ## Read
 

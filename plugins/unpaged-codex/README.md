@@ -51,18 +51,19 @@ Run these commands with a supported Codex CLI:
 ```sh
 codex plugin marketplace add unpaged/plugins
 codex plugin add unpaged-codex@unpaged
-codex mcp login unpaged
+npx unpaged-cli login
 ```
 
 The [Codex catalog](../../.agents/plugins/marketplace.json) is named `unpaged`
 and points to this package, which contains all three skills, the startup hook,
-the local runtime, the remote `unpaged` connection to `https://mcp.unpaged.io/mcp`,
+the local runtime, the bundled stdio `unpaged` MCP bridge to `https://mcp.unpaged.io/mcp`
+(reading the shared sign-in at `~/.unpaged/auth.json`),
 and the local stdio `unpaged_review` server. Its `review` tool performs local
 setup and review bookkeeping; remote Unpaged tools read and change the canvas.
 You do not need a personal registration ID, a generated artifact or another
 manual MCP connection.
 
-Complete Unpaged sign-in through the explicit `codex mcp login unpaged` command;
+Complete Unpaged sign-in once with `npx unpaged-cli login` (or `npx unpaged-cli`);
 plugin installation does not complete this step. Then review and trust the
 SessionStart hook as described below before listening. Start a fresh Codex task
 and invoke `visual-plan`; the agent verifies the tools actually available before
