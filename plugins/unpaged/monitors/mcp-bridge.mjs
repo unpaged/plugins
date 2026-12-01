@@ -30,6 +30,9 @@ export const SHUTDOWN_MIN_TOKEN_TTL_MS = 5 * 1000;
 export const LOGIN_REQUIRED_MESSAGE =
   "Unpaged sign-in is missing or expired. Run `npx unpaged-cli login` in a terminal to sign in once for all agents, then try again.";
 
+export const STANDBY_INSTRUCTIONS =
+  "Unpaged sign-in was missing or expired at startup. Call `unpaged_login_status` first to check whether sign-in is now ready and load all Unpaged tools without restarting; if still not signed in, instruct the user to run `npx unpaged-cli login` once in a terminal for all agents, then call `unpaged_login_status` again.";
+
 export const STANDBY_LOGIN_TOOL = {
   name: "unpaged_login_status",
   description:
@@ -424,7 +427,7 @@ export function createMcpBridge({
         name: "unpaged-bridge",
         version: BRIDGE_VERSION,
       },
-      instructions: LOGIN_REQUIRED_MESSAGE,
+      instructions: STANDBY_INSTRUCTIONS,
     };
   }
 

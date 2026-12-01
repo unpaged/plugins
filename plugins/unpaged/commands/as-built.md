@@ -17,7 +17,7 @@ Every shell step in this command is **read-only** (`git log`, `git diff`, `git s
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge (requires Node.js 22+ on `PATH`). If its tools (e.g. `node_create_with_elements`) are missing, only `unpaged_login_status` is listed, or a call returns an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once across all coding agents — no restart needed) and re-run `/unpaged:as-built`. Do not fall back to a Markdown file or a chat summary.
+The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge (requires Node.js 22+ on `PATH`). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `node_create_with_elements`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once across all coding agents) and re-run `/unpaged:as-built` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to a Markdown file or a chat summary.
 
 ## Read
 

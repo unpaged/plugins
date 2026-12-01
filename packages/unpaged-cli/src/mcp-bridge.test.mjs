@@ -314,6 +314,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
           params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "antigravity", version: "1.0" } },
         });
         assert.equal(emitted[0].result.serverInfo.name, "unpaged-bridge");
+        assert.match(emitted[0].result.instructions, /unpaged_login_status/);
         assert.match(emitted[0].result.instructions, /npx unpaged-cli login/);
 
         await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
