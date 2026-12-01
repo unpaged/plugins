@@ -17,7 +17,7 @@ Resolve what to render, in this order:
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin (`mcp_config.json`). If its tools (e.g. `document_create` on server `unpaged`) are missing or return an authentication error, tell the user to authenticate the **unpaged** MCP server in Antigravity's MCP settings (sign in with their Unpaged account — free tier works) and re-run `visual-plan`. Do not fall back to ASCII art, Mermaid in chat, or a local file.
+The `unpaged` MCP server ships with this plugin (`mcp_config.json`, backed by the shared-login local bridge). If its tools (e.g. `document_create` on server `unpaged`) are missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (free Unpaged account works) and re-run `visual-plan`. Do not fall back to ASCII art, Mermaid in chat, or a local file.
 
 ## Mocks (only when they already exist)
 

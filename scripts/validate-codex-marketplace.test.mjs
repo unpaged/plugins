@@ -71,13 +71,14 @@ test("missing or unparseable bundled connection files fail validation", async (t
   await assert.rejects(validateCodexMarketplace(other), SyntaxError);
 });
 
-test("Unpaged requires its declared direct server, transport and production endpoint", async (t) => {
+test("Unpaged requires its declared bundled MCP bridge, transport and entry point", async (t) => {
   const invalid = [
     {},
     { mcpServers: {} },
-    { mcpServers: { unpaged: { type: "http", url: "https://example.com/mcp" } } },
-    { mcpServers: { unpaged: { type: "http", url: "http://mcp.unpaged.io/mcp" } } },
-    { mcpServers: { unpaged: { type: "stdio", url: "https://mcp.unpaged.io/mcp" } } }
+    { mcpServers: { unpaged: { type: "http", url: "https://mcp.unpaged.io/mcp" } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "sh", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: ["HOME", "USERPROFILE"] } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/other.mjs"], cwd: ".", env_vars: ["HOME", "USERPROFILE"] } } },
+    { mcpServers: { unpaged: { type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: [] } } }
   ];
   for (const value of invalid) {
     const root = await fixture(t);
@@ -91,6 +92,9 @@ test("Unpaged requires its declared direct server, transport and production endp
   const root = await fixture(t);
   await edit(root, manifest, (value) => { delete value.mcpServers; });
   await assert.rejects(validateCodexMarketplace(root), /must declare its bundled MCP/);
+  const missingBridge = await fixture(t);
+  await rm(join(missingBridge, "plugins/unpaged-codex/runtime/mcp-bridge.mjs"));
+  await assert.rejects(validateCodexMarketplace(missingBridge), { code: "ENOENT" });
 });
 
 test("local review adapter cannot change its executable, profile, working folder or tool entry point", async (t) => {

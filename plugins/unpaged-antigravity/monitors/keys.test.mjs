@@ -68,8 +68,10 @@ test("the Antigravity plugin manifest and bundled MCP config point at the produc
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length <= 3);
   const mcp = JSON.parse(readFileSync(MCP_CONFIG, "utf8"));
   assert.deepEqual(Object.keys(mcp.mcpServers), ["unpaged"]);
-  assert.equal(mcp.mcpServers.unpaged.serverUrl, "https://mcp.unpaged.io/mcp");
-  assert.equal(mcp.mcpServers.unpaged.url, "https://mcp.unpaged.io/mcp");
+  assert.equal(mcp.mcpServers.unpaged.command, "node");
+  assert.deepEqual(mcp.mcpServers.unpaged.args, ["${PLUGIN_ROOT}/monitors/mcp-bridge.mjs"]);
+  assert.ok(existsSync(fileURLToPath(new URL("./mcp-bridge.mjs", import.meta.url))));
+  assert.ok(existsSync(fileURLToPath(new URL("./auth-store.mjs", import.meta.url))));
 });
 
 test("every Antigravity skill body and rule fits within the 24,000-byte loader limit and referenced files exist", () => {

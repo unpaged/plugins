@@ -30,10 +30,12 @@ export async function validateUnpagedPackage(source, manifest) {
   assert.equal(manifest.apps, undefined, "repository Unpaged must not bundle a registered connection");
   const connection = await json(await component(source, manifest.mcpServers));
   assert.deepEqual(Object.keys(connection.mcpServers ?? {}).sort(), ["unpaged", "unpaged_review"],
-    "Unpaged must bundle exactly its remote server and local review adapter");
-  assert.equal(connection.mcpServers.unpaged.type, "http", "Unpaged MCP transport must be http");
-  assert.equal(connection.mcpServers.unpaged.url, "https://mcp.unpaged.io/mcp",
-    "Unpaged MCP URL must be the documented production endpoint");
+    "Unpaged must bundle exactly its shared-login MCP bridge and local review adapter");
+  assert.deepEqual(connection.mcpServers.unpaged, {
+    type: "stdio", command: "node", args: ["runtime/mcp-bridge.mjs"], cwd: ".", env_vars: ["HOME", "USERPROFILE"]
+  }, "Unpaged MCP bridge must use the fixed package entry point and home environment");
+  await component(source, "./runtime/mcp-bridge.mjs");
+  await component(source, "./runtime/auth-store.mjs");
   assert.deepEqual(connection.mcpServers.unpaged_review, {
     type: "stdio", command: "node", args: ["runtime/mcp.mjs"], cwd: ".", env_vars: ["CODEX_HOME", "UNPAGED_CODEX_PATH"]
   }, "Unpaged local adapter must use the fixed package entry point and profile environment");

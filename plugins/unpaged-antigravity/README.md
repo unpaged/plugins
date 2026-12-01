@@ -18,7 +18,7 @@ See the plan before the code. The `visual-plan` skill renders the plan Antigravi
 - **Pull request invite link and preview** — `visual-plan` records the plan for the current git branch under `~/.gemini/unpaged/plans/` (mode `0600`). When an open GitHub pull request exists for the branch (during `visual-plan` or `as-built`) or when a pull request is opened later (`gh pr create`), the agent attaches a **Can view** team link (`document_join_link` with `role: "viewer"`) and a clickable preview image in a bounded `<!-- unpaged-plan:start -->` section of the PR description without altering surrounding PR text when the plan is about that pull request's work (`visual-plan` and `as-built` leave alone a plan that is not). Reviewers sign in with a verified account, join with **Can view** access, and take a collaborator seat (up to 5 on Free, 50 on Premium).
 - **Mocks on the phase canvases** — when the session already has mocks for the plan (picture files, links to pictures, HTML mock pages it screenshots first, or a mocks canvas on Unpaged, which gets a link), each goes on the canvas of the phase that builds it, with a caption. The agent never makes a mock for the plan; with no mocks, the canvas is as before. Pictures need Premium on your Unpaged account: on the free tier the plan is drawn without them and the agent says so.
 - **Visual self-check** — after rendering a plan or an as-built record, the agent inspects each canvas with `node_picture` and fixes overlaps or clipped text before returning the link.
-- **Bundled MCP server** — installing the plugin registers Unpaged's remote MCP server (`https://mcp.unpaged.io/mcp`); no manual MCP JSON editing required.
+- **Bundled shared-login MCP bridge** — installing the plugin bundles Unpaged's local `stdio` MCP bridge to `https://mcp.unpaged.io/mcp`, sharing one browser sign-in (`~/.unpaged/auth.json`) across Antigravity, Claude Code, Codex, and GitHub Copilot.
 
 ## Requirements
 
@@ -28,13 +28,20 @@ See the plan before the code. The `visual-plan` skill renders the plan Antigravi
 
 ## Install
 
-Install with the `agy` CLI:
+Install and sign in once across all detected coding agents with `npx`:
+
+```sh
+npx unpaged-cli
+```
+
+Or install only the Antigravity plugin with the `agy` CLI and sign in once with `npx unpaged-cli login`:
 
 ```sh
 agy plugin install https://github.com/unpaged/plugins/tree/main/plugins/unpaged-antigravity
+npx unpaged-cli login
 ```
 
-Once installed, the plugin appears under **Customizations → Installed** in the Antigravity app. On first use, authenticate the **unpaged** MCP server in Antigravity with your Unpaged account.
+Once installed, the plugin appears under **Customizations → Installed** in the Antigravity app. Update installed plugins anytime with `npx unpaged-cli update`.
 
 ## Use
 

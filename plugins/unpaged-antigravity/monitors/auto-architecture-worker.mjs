@@ -50,11 +50,13 @@ hardenWindowsCurrentDirectoryLookup();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = dirname(__dirname);
 const GUARD_SCRIPT_PATH = join(__dirname, "auto-lock-guard.mjs");
+const BRIDGE_SCRIPT_PATH = join(__dirname, "mcp-bridge.mjs");
 const DEFAULT_UNPAGED_MCP_CONFIG = Object.freeze({
   mcpServers: {
     unpaged: {
-      type: "http",
-      url: "https://mcp.unpaged.io/mcp",
+      type: "stdio",
+      command: "node",
+      args: [BRIDGE_SCRIPT_PATH],
     },
   },
 });
