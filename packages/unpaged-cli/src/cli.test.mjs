@@ -32,6 +32,29 @@ describe("cli argument parsing and version sync", () => {
     assert.equal(CLI_VERSION, pkg.version);
   });
 
+  it("includes every runtime src module imported by bin/ and src/ in package.json files", async () => {
+    const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+    const shipped = new Set(pkg.files);
+    const queue = [new URL("../bin/unpaged-cli.mjs", import.meta.url)];
+    const visited = new Set();
+    while (queue.length > 0) {
+      const currentUrl = queue.shift();
+      if (visited.has(currentUrl.href)) continue;
+      visited.add(currentUrl.href);
+      const source = await readFile(currentUrl, "utf8");
+      for (const match of source.matchAll(/from\s+["'](\.[^"']+\.mjs)["']/g)) {
+        const targetUrl = new URL(match[1], currentUrl);
+        const rel = targetUrl.pathname.split("/packages/unpaged-cli/")[1];
+        assert.ok(rel, `Could not resolve relative package path for ${match[1]}`);
+        assert.ok(
+          shipped.has(rel) || shipped.has(`${rel.split("/")[0]}/`),
+          `Missing runtime file "${rel}" in packages/unpaged-cli/package.json "files" array`,
+        );
+        queue.push(targetUrl);
+      }
+    }
+  });
+
   it("parses default install, subcommands, and flags", () => {
     assert.deepEqual(parseCliArgs([]), {
       command: "install",

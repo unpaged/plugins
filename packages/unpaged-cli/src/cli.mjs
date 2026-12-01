@@ -23,6 +23,14 @@ import {
   loginWithOAuth,
   logoutAndRevoke,
 } from "./oauth-client.mjs";
+import { clearPluginUpdateCache } from "./update-check.mjs";
+
+const AGENT_TO_PLUGIN_KEY = Object.freeze({
+  claude: "unpaged",
+  copilot: "unpaged",
+  antigravity: "unpaged-antigravity",
+  codex: "unpaged-codex",
+});
 
 export const CLI_VERSION = "0.1.0";
 
@@ -350,6 +358,10 @@ export async function runCli(
       const doneVerb = result.action === "update" ? "Updated" : "Installed";
       out(`  [ok] ${doneVerb} Unpaged plugin for ${result.label}`);
       if (result.postInstallNote) notes.push(result.postInstallNote);
+      const pluginKey = AGENT_TO_PLUGIN_KEY[agent.id];
+      if (pluginKey) {
+        await clearPluginUpdateCache(pluginKey, { homeDir, now }).catch(() => {});
+      }
     } else {
       failures++;
       err(`  [fail] ${result.label} (${result.step ?? command}): ${result.error}`);

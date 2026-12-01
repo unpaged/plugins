@@ -995,3 +995,44 @@ test("plans created on the default branch stay out of persistent main storage an
     controller.shutdown();
   });
 });
+
+test("logs one ephemeral startup update notice when a newer version is available and stays silent on resume or offline errors", async () => {
+  const logs = [];
+  let checkCalls = 0;
+  const controller = createUnpagedCopilotController({
+    executeTool: async () => ({}),
+    log: async (message, options) => {
+      logs.push({ message, options });
+    },
+    store: {
+      loadKeys: async () => [],
+      saveKey: async () => {},
+      deleteKey: async () => {},
+      readArchitecturePointer: async () => null,
+      loadVerdict: async () => null,
+      saveVerdict: async () => {},
+    },
+    poll: async () => ({ events: [], nextCursor: null }),
+    checkUpdate: async () => {
+      checkCalls++;
+      return {
+        updateAvailable: true,
+        notice: "Unpaged plugin update available (v1.24.0 → v1.25.0) — run npx unpaged-cli update",
+      };
+    },
+  });
+
+  await controller.hooks.onSessionStart({ source: "resume" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(checkCalls, 0);
+  assert.equal(logs.length, 0);
+
+  await controller.hooks.onSessionStart({ source: "startup" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(checkCalls, 1);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0].message, /npx unpaged-cli update/);
+  assert.equal(logs[0].options?.ephemeral, true);
+
+  controller.shutdown();
+});

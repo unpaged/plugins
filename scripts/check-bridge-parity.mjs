@@ -10,7 +10,12 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-export const BRIDGE_FILES = ["auth-store.mjs", "mcp-bridge.mjs"];
+export const BRIDGE_FILES = [
+  "auth-store.mjs",
+  "mcp-bridge.mjs",
+  "update-check-core.mjs",
+  "update-check.mjs",
+];
 
 export const TARGET_DIRS = [
   "plugins/unpaged/monitors",

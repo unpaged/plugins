@@ -12,6 +12,7 @@ const files = [
   "runtime/store.mjs", "runtime/worker.mjs", "runtime/setup.mjs",
   "runtime/handover.mjs", "runtime/poll.mjs", "runtime/pr-preview.mjs",
   "runtime/control.mjs", "runtime/mcp.mjs",
+  "runtime/update-check-core.mjs", "runtime/update-check.mjs",
   "skills/review-plan/SKILL.md", "skills/visual-plan/SKILL.md", "skills/as-built/SKILL.md"
 ];
 

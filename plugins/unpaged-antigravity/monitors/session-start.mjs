@@ -6,15 +6,25 @@
 // architecture canvas is behind, stale (> 90 days), or unreachable (lost).
 // Never touches network, never throws non-zero, and never blocks session start.
 
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { formatAttentionMarkdown } from "./architecture-core.mjs";
 import { findRepositoryRoot, readRepositoryStatus } from "./architecture.mjs";
 import { hardenWindowsCurrentDirectoryLookup } from "./auto-architecture-git.mjs";
 import { spawnDetachedAutoCheck } from "./post-command-check.mjs";
+import { readCachedPluginUpdate } from "./update-check.mjs";
 
 hardenWindowsCurrentDirectoryLookup();
+
+const INSTALLED_VERSION = (() => {
+  try {
+    const parsed = JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version : "0.11.0";
+  } catch {
+    return "0.11.0";
+  }
+})();
 
 function readStdin() {
   return new Promise((resolvePromise) => {
@@ -49,6 +59,13 @@ export async function buildSessionStartOutput(
     now = () => Date.now(),
     findRoot = findRepositoryRoot,
     readStatus = (repoRoot) => readRepositoryStatus(repoRoot, { homeDir, now }),
+    readUpdate = () =>
+      readCachedPluginUpdate({
+        pluginKey: "unpaged-antigravity",
+        currentVersion: INSTALLED_VERSION,
+        homeDir,
+        now,
+      }),
     onOptedInRepo = null,
   } = {}
 ) {
@@ -65,8 +82,6 @@ export async function buildSessionStartOutput(
   }
   const cwd = normalizeCandidatePath(input.cwd);
   if (cwd) candidates.push(cwd);
-
-  if (candidates.length === 0) return {};
 
   const seenRoots = new Set();
   const statuses = [];
@@ -93,8 +108,22 @@ export async function buildSessionStartOutput(
     }
   }
 
-  const markdown = formatAttentionMarkdown(statuses, now());
-  if (!markdown) return {};
+  const parts = [];
+  const archMarkdown = statuses.length > 0 ? formatAttentionMarkdown(statuses, now()) : "";
+  if (archMarkdown) parts.push(archMarkdown);
+
+  try {
+    const cachedUpdate = typeof readUpdate === "function" ? await readUpdate() : null;
+    if (cachedUpdate?.updateAvailable && cachedUpdate.latestVersion) {
+      parts.push(
+        `Unpaged plugin update available (v${cachedUpdate.currentVersion} → v${cachedUpdate.latestVersion}) — open [Unpaged](sidecar://unpaged/architecture/) to update or run \`npx unpaged-cli update\`.`
+      );
+    }
+  } catch {
+    // Fail silent on unreadable cache.
+  }
+
+  if (parts.length === 0) return {};
 
   return {
     injectSteps: [
@@ -102,7 +131,7 @@ export async function buildSessionStartOutput(
         systemMessage: {
           systemMessage: "",
           metadata: {
-            user_markdown: markdown,
+            user_markdown: parts.join("\n\n"),
           },
         },
       },

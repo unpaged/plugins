@@ -316,3 +316,39 @@ test("packaged native SessionStart definition satisfies setup readiness and has 
   const skill = readFileSync(join(root, "skills/review-plan/SKILL.md"), "utf8");
   assert.ok(!skill.includes("plan-exit-review"));
 });
+
+test("SessionStart startup emits a quiet update systemMessage without creating SQLite and skips resume", async (t) => {
+  const { directory, options } = fixture(t);
+  const emptyDataDir = join(directory, "fresh-data");
+  const homeDir = join(directory, "home");
+  let fetchCount = 0;
+  const fetchImpl = async () => {
+    fetchCount++;
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ name: "unpaged-codex", version: "0.99.0" }),
+    };
+  };
+  const startupHook = { hook_event_name: "SessionStart", source: "startup", session_id: TASK };
+  const first = await executeCli(["session-start", "--data", emptyDataDir], {
+    ...options,
+    env: { ...options.env, HOME: homeDir },
+    input: input(startupHook),
+    fetchImpl,
+  });
+  assert.equal(fetchCount, 1);
+  assert.match(first?.systemMessage ?? "", /Unpaged plugin update available/);
+  assert.match(first?.systemMessage ?? "", /npx unpaged-cli update/);
+  assert.equal(existsSync(join(emptyDataDir, "reviews.sqlite")), false);
+
+  const resumeHook = { hook_event_name: "SessionStart", source: "resume", session_id: TASK };
+  const resumed = await executeCli(["session-start", "--data", emptyDataDir], {
+    ...options,
+    env: { ...options.env, HOME: homeDir },
+    input: input(resumeHook),
+    fetchImpl,
+  });
+  assert.equal(resumed, null);
+  assert.equal(fetchCount, 1);
+});

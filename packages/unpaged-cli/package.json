@@ -14,6 +14,8 @@
     "src/cli.mjs",
     "src/mcp-bridge.mjs",
     "src/oauth-client.mjs",
+    "src/update-check-core.mjs",
+    "src/update-check.mjs",
     "README.md",
     "LICENSE"
   ],

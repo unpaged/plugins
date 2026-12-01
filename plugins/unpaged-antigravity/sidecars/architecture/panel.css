@@ -1021,3 +1021,60 @@ dialog.consent-dialog::backdrop {
   gap: 8px;
   padding-top: 4px;
 }
+
+.update-banner {
+  border-radius: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--up-blue-border);
+  background: var(--up-blue-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-banner-done {
+  border-color: var(--up-green-border);
+  background: var(--up-green-soft);
+}
+
+.update-banner-warn {
+  border-color: var(--up-amber-border);
+  background: var(--up-amber-soft);
+}
+
+.update-banner-error {
+  border-color: var(--up-red-border);
+  background: var(--up-red-soft);
+}
+
+.update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--up-ink);
+}
+
+.update-banner-sub {
+  font-size: 11px;
+  color: var(--up-ink-soft);
+  word-break: break-word;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

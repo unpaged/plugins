@@ -249,6 +249,7 @@ export function createUnpagedCopilotController({
   flushDelayMs = FLUSH_DELAY_MS,
   planApprovedContext = "",
   plansScriptPath = DEFAULT_PLANS_SCRIPT_PATH,
+  checkUpdate = null,
 }) {
   if (!store || typeof poll !== "function" || typeof executeTool !== "function") {
     throw new Error("invalid_copilot_controller_dependencies");
@@ -840,11 +841,22 @@ export function createUnpagedCopilotController({
 
   const hooks = {
     onSessionStart: async (input) => {
-      if (input?.source === "clear" || input?.source === "resume") {
+      const isReset = input?.source === "clear" || input?.source === "resume";
+      if (isReset) {
         sessionPlan = null;
       }
       const wd = hookCwd(input);
       if (wd) lastWorkingDirectory = wd;
+      if (!isReset && typeof checkUpdate === "function") {
+        void Promise.resolve()
+          .then(() => checkUpdate())
+          .then((result) => {
+            if (!closed && result?.updateAvailable && result.notice) {
+              return log(result.notice, { ephemeral: true }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
       const pointer = await store.readArchitecturePointer(await currentCwd());
       if (!pointer) return;
       const stored = await store.loadVerdict(pointer.documentId);

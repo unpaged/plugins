@@ -4,11 +4,22 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { joinSession } from "@github/copilot-sdk/extension";
 import { pollInbox } from "../../monitors/poll.mjs";
+import { checkForPluginUpdate } from "../../monitors/update-check.mjs";
 import { createCopilotStore } from "./store.mjs";
 import { createUnpagedCopilotController } from "./copilot-core.mjs";
 
 const planApprovedContextPath = fileURLToPath(new URL("../../hooks/plan-approved-context.json", import.meta.url));
+const pluginManifestPath = fileURLToPath(new URL("../../.claude-plugin/plugin.json", import.meta.url));
 const plansScriptPath = fileURLToPath(new URL("../../monitors/plans.mjs", import.meta.url));
+
+async function loadPluginVersion() {
+  try {
+    const parsed = JSON.parse(await readFile(pluginManifestPath, "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version : null;
+  } catch {
+    return null;
+  }
+}
 
 async function loadPlanApprovedContext() {
   try {
@@ -22,6 +33,8 @@ async function loadPlanApprovedContext() {
 }
 
 let session = null;
+
+const pluginVersion = await loadPluginVersion();
 
 const controller = createUnpagedCopilotController({
   executeTool: async (name, args) => {
@@ -50,6 +63,9 @@ const controller = createUnpagedCopilotController({
   poll: (config, settings) => pollInbox(config, settings),
   planApprovedContext: await loadPlanApprovedContext(),
   plansScriptPath,
+  checkUpdate: pluginVersion
+    ? () => checkForPluginUpdate({ pluginKey: "unpaged", currentVersion: pluginVersion })
+    : null,
 });
 
 session = await joinSession({
