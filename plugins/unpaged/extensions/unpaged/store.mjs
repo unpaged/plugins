@@ -1,12 +1,14 @@
 // Local state for the GitHub Copilot session extension: per-canvas listener
-// keys, architecture verdicts, and feature-branch visual plans under
-// <copilotHome>/unpaged/ (mode 0700 dirs, mode 0600 files written via tmp +
-// rename), plus reading .unpaged/architecture.json at the git repository root.
+// keys, architecture verdicts, feature-branch PR-preview pointers, and
+// repository-scoped visual-plan status under <copilotHome>/unpaged/
+// (mode 0700 dirs, mode 0600 files written via tmp + rename), plus reading
+// .unpaged/architecture.json at the git repository root.
 // Never writes to stdout.
-import { access, link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { access, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   isDocumentId,
   isUnpagedListenerUrl,
@@ -27,11 +29,22 @@ import {
   resolveCommonGitDir,
   resolveGitDirPointer,
 } from "../../monitors/pr-preview-core.mjs";
+import {
+  MAX_PLAN_STATE_BYTES,
+  bumpPrInvalidationInStore,
+  deriveRepoName,
+  normalizeRepoPlanStore,
+  recordPrInStore,
+  removePlanFromStore,
+  selectRepoPlanView,
+  upsertPlanEntry,
+} from "./plan-state-core.mjs";
 
 export const POINTER_RELATIVE = join(".unpaged", "architecture.json");
 const VERDICT_STATES = new Set(["current", "behind", "lost"]);
 const DAY_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const COMMIT_SHAPE = /^[0-9a-f]{7,40}$/;
+const MAX_GIT_CONFIG_BYTES = 256 * 1024;
 
 function validDay(value) {
   return typeof value === "string" && DAY_SHAPE.test(value.trim()) ? value.trim() : null;
@@ -39,6 +52,19 @@ function validDay(value) {
 
 function validCommit(value) {
   return typeof value === "string" && COMMIT_SHAPE.test(value.trim()) ? value.trim() : null;
+}
+
+export function canonicalPath(pathStr) {
+  const resolved = resolve(String(pathStr || ""));
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function commonRepoHash(commonGitDir) {
+  return createHash("sha256").update(canonicalPath(commonGitDir)).digest("hex");
 }
 
 export function parseArchitecturePointer(raw) {
@@ -58,19 +84,24 @@ export function parseArchitecturePointer(raw) {
 
 export function createCopilotStore({
   copilotHome = process.env.COPILOT_HOME || join(homedir(), ".copilot"),
-  fs = { access, link, mkdir, readdir, readFile, rename, rm, writeFile },
+  fs = { access, link, mkdir, readdir, readFile, rename, rm, stat, writeFile },
   pid = process.pid,
 } = {}) {
   const rootDir = join(copilotHome, "unpaged");
   const keyDir = join(rootDir, "listeners");
   const verdictDir = join(rootDir, "architecture");
   const planDir = join(rootDir, "plans");
+  const planStatusDir = join(rootDir, "plan-status");
 
   function planFileFor(repoTopLevel, branch) {
     const key = planStoreKey(repoTopLevel, branch);
     if (!key) return null;
     const hash = createHash("sha256").update(key).digest("hex");
     return join(planDir, `${hash}.json`);
+  }
+
+  function planStatusFileFor(commonGitDir) {
+    return join(planStatusDir, `${commonRepoHash(commonGitDir)}.json`);
   }
 
   async function writeAtomicJson(dir, file, value) {
@@ -178,27 +209,38 @@ export function createCopilotStore({
     return null;
   }
 
-  async function readArchitecturePointer(startDir) {
+  async function readArchitecturePointerDetailed(startDir) {
     const repoRoot = await findRepositoryRoot(startDir);
-    if (!repoRoot) return null;
+    if (!repoRoot) return { repoRoot: null, pointer: null, pointerInvalid: false };
+    let raw;
     try {
-      const raw = await fs.readFile(join(repoRoot, POINTER_RELATIVE), "utf8");
-      return parseArchitecturePointer(raw);
+      raw = await fs.readFile(join(repoRoot, POINTER_RELATIVE), "utf8");
     } catch {
-      return null;
+      return { repoRoot, pointer: null, pointerInvalid: false };
     }
+    const pointer = parseArchitecturePointer(raw);
+    return { repoRoot, pointer, pointerInvalid: !pointer };
   }
 
-  async function readOriginDefaultBranch(gitDir) {
+  async function readArchitecturePointer(startDir) {
+    const { pointer } = await readArchitecturePointerDetailed(startDir);
+    return pointer;
+  }
+
+  async function readOriginDefaultBranch(gitDir, commonGitDir = null) {
     const candidates = [join(gitDir, "refs", "remotes", "origin", "HEAD")];
-    try {
-      const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
-      const commonDir = resolveCommonGitDir(commonRaw, gitDir);
-      if (commonDir && commonDir !== gitDir) {
-        candidates.push(join(commonDir, "refs", "remotes", "origin", "HEAD"));
+    if (commonGitDir && commonGitDir !== gitDir) {
+      candidates.push(join(commonGitDir, "refs", "remotes", "origin", "HEAD"));
+    } else {
+      try {
+        const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
+        const commonDir = resolveCommonGitDir(commonRaw, gitDir);
+        if (commonDir && commonDir !== gitDir) {
+          candidates.push(join(commonDir, "refs", "remotes", "origin", "HEAD"));
+        }
+      } catch {
+        // Standard .git directory has no commondir file.
       }
-    } catch {
-      // Standard .git directory has no commondir file.
     }
     for (const candidate of candidates) {
       try {
@@ -211,20 +253,26 @@ export function createCopilotStore({
     return null;
   }
 
-  async function readOriginRepoSlug(gitDir) {
-    const candidates = [join(gitDir, "config")];
-    try {
-      const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
-      const commonDir = resolveCommonGitDir(commonRaw, gitDir);
-      if (commonDir && commonDir !== gitDir) {
-        candidates.unshift(join(commonDir, "config"));
+  async function readOriginRepoSlug(gitDir, commonGitDir = null) {
+    const candidates = [];
+    if (commonGitDir) candidates.push(join(commonGitDir, "config"));
+    if (gitDir && gitDir !== commonGitDir) candidates.push(join(gitDir, "config"));
+    if (!commonGitDir) {
+      try {
+        const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
+        const commonDir = resolveCommonGitDir(commonRaw, gitDir);
+        if (commonDir && commonDir !== gitDir) {
+          candidates.unshift(join(commonDir, "config"));
+        }
+      } catch {
+        // Standard .git directory has no commondir file.
       }
-    } catch {
-      // Standard .git directory has no commondir file.
     }
     for (const candidate of candidates) {
       try {
-        const slug = parseGitHubRepoSlug(parseOriginRemoteUrl(await fs.readFile(candidate, "utf8")));
+        const raw = await fs.readFile(candidate, "utf8");
+        if (!raw || Buffer.byteLength(raw, "utf8") > MAX_GIT_CONFIG_BYTES) continue;
+        const slug = parseGitHubRepoSlug(parseOriginRemoteUrl(raw));
         if (slug) return slug;
       } catch {
         // Try next candidate.
@@ -233,17 +281,17 @@ export function createCopilotStore({
     return null;
   }
 
-  async function resolveRepositoryBranch(startDir) {
-    const repoTopLevel = await findRepositoryRoot(startDir);
-    if (!repoTopLevel) return null;
-    let gitDir = join(repoTopLevel, ".git");
+  async function resolveGitRepoContext(startDir) {
+    const repoRoot = await findRepositoryRoot(startDir);
+    if (!repoRoot) return null;
+    let gitDir = join(repoRoot, ".git");
     let headRaw = null;
     try {
       headRaw = await fs.readFile(join(gitDir, "HEAD"), "utf8");
     } catch {
       try {
         const dotGitRaw = await fs.readFile(gitDir, "utf8");
-        const resolved = resolveGitDirPointer(dotGitRaw, repoTopLevel);
+        const resolved = resolveGitDirPointer(dotGitRaw, repoRoot);
         if (resolved) {
           gitDir = resolved;
           headRaw = await fs.readFile(join(gitDir, "HEAD"), "utf8");
@@ -252,16 +300,216 @@ export function createCopilotStore({
         headRaw = null;
       }
     }
-    const originSlug = await readOriginRepoSlug(gitDir);
+    const canonicalGitDir = canonicalPath(gitDir);
+    let commonGitDir = canonicalGitDir;
+    try {
+      const commonRaw = await fs.readFile(join(gitDir, "commondir"), "utf8");
+      const resolvedCommon = resolveCommonGitDir(commonRaw, gitDir);
+      if (resolvedCommon) commonGitDir = canonicalPath(resolvedCommon);
+    } catch {
+      // Regular .git directory has no commondir file.
+    }
+    const originSlug = await readOriginRepoSlug(gitDir, commonGitDir);
     const branch = parseGitHeadBranch(headRaw);
-    if (!branch) return { repoTopLevel, branch: null, isDefaultBranch: false, originSlug };
-    const defaultBranch = await readOriginDefaultBranch(gitDir);
+    const defaultBranch = await readOriginDefaultBranch(gitDir, commonGitDir);
     return {
-      repoTopLevel,
-      branch,
-      isDefaultBranch: isDefaultBranchName(branch, defaultBranch),
+      repoTopLevel: repoRoot,
+      repoName: deriveRepoName(repoRoot, commonGitDir) || basename(repoRoot),
       originSlug,
+      gitDir: canonicalGitDir,
+      commonGitDir,
+      commonRepoId: commonGitDir,
+      branch,
+      defaultBranch,
+      isDefaultBranch: branch ? isDefaultBranchName(branch, defaultBranch) : false,
     };
+  }
+
+  async function resolveRepositoryBranch(startDir) {
+    const ctx = await resolveGitRepoContext(startDir);
+    if (!ctx) return null;
+    return {
+      repoTopLevel: ctx.repoTopLevel,
+      branch: ctx.branch,
+      isDefaultBranch: ctx.isDefaultBranch,
+      originSlug: ctx.originSlug,
+    };
+  }
+
+  async function readRepoPlanStore(commonGitDir) {
+    if (typeof commonGitDir !== "string" || !commonGitDir.trim()) return null;
+    const file = planStatusFileFor(commonGitDir);
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      if (!raw || Buffer.byteLength(raw, "utf8") > MAX_PLAN_STATE_BYTES) return null;
+      return normalizeRepoPlanStore(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  async function readRepoPlanView(startDir, { nowMs = Date.now() } = {}) {
+    const ctx = await resolveGitRepoContext(startDir);
+    if (!ctx) return null;
+    const planStore = await readRepoPlanStore(ctx.commonGitDir);
+    const view = selectRepoPlanView(planStore, {
+      branch: ctx.branch,
+      isDefaultBranch: ctx.isDefaultBranch,
+      nowMs,
+    });
+    return {
+      ...ctx,
+      ...view,
+    };
+  }
+
+  async function upsertRepoPlan(startDir, patch, { nowMs = Date.now() } = {}) {
+    if (!patch || !isDocumentId(patch.documentId)) return null;
+    const ctx = await resolveGitRepoContext(startDir);
+    if (!ctx) return null;
+    const currentStore = await readRepoPlanStore(ctx.commonGitDir);
+    const nowIso = new Date(nowMs).toISOString();
+    const nextStore = upsertPlanEntry(
+      currentStore,
+      {
+        ...patch,
+        commonRepoId: ctx.commonRepoId,
+        branch: patch.branch !== undefined ? patch.branch : ctx.branch,
+        isDefaultBranch:
+          patch.isDefaultBranch !== undefined
+            ? patch.isDefaultBranch
+            : !ctx.branch || ctx.isDefaultBranch,
+      },
+      nowIso
+    );
+    await writeAtomicJson(planStatusDir, planStatusFileFor(ctx.commonGitDir), nextStore);
+    return {
+      ctx,
+      store: nextStore,
+      entry: nextStore.entries.find((e) => e.documentId === patch.documentId) || null,
+    };
+  }
+
+  async function updatePlanByDocumentId(
+    documentId,
+    patch,
+    { cwd = null, nowMs = Date.now(), createIfMissing = true } = {}
+  ) {
+    if (!isDocumentId(documentId)) return null;
+    const nowIso = new Date(nowMs).toISOString();
+    let names = [];
+    try {
+      names = await fs.readdir(planStatusDir);
+    } catch {
+      names = [];
+    }
+    const cwdCtx = cwd ? await resolveGitRepoContext(cwd).catch(() => null) : null;
+    let updated = null;
+
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const file = join(planStatusDir, name);
+      try {
+        const raw = await fs.readFile(file, "utf8");
+        if (!raw || Buffer.byteLength(raw, "utf8") > MAX_PLAN_STATE_BYTES) continue;
+        const planStore = normalizeRepoPlanStore(raw);
+        if (!planStore) continue;
+        const found = planStore.entries.find((e) => e.documentId === documentId);
+        if (!found) continue;
+        const matchesCwdRepo = cwdCtx && planStore.commonRepoId === cwdCtx.commonRepoId;
+        const nextStore = upsertPlanEntry(
+          planStore,
+          {
+            ...patch,
+            documentId,
+            branch:
+              patch.branch !== undefined
+                ? patch.branch
+                : matchesCwdRepo && cwdCtx.branch && !cwdCtx.isDefaultBranch
+                  ? cwdCtx.branch
+                  : found.branch,
+            isDefaultBranch:
+              patch.isDefaultBranch !== undefined
+                ? patch.isDefaultBranch
+                : matchesCwdRepo && cwdCtx.branch && !cwdCtx.isDefaultBranch
+                  ? false
+                  : found.branch === null,
+          },
+          nowIso
+        );
+        await writeAtomicJson(planStatusDir, file, nextStore);
+        updated = nextStore.entries.find((e) => e.documentId === documentId) || null;
+      } catch {
+        // Keep unreadable or unrelated stores intact.
+      }
+    }
+
+    if (!updated && createIfMissing && cwd) {
+      const created = await upsertRepoPlan(cwd, { ...patch, documentId }, { nowMs });
+      updated = created?.entry ?? null;
+    }
+    return updated;
+  }
+
+  async function removePlanStatusByDocumentId(documentId) {
+    if (!isDocumentId(documentId)) return 0;
+    let names = [];
+    try {
+      names = await fs.readdir(planStatusDir);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const file = join(planStatusDir, name);
+      try {
+        const raw = await fs.readFile(file, "utf8");
+        if (!raw || Buffer.byteLength(raw, "utf8") > MAX_PLAN_STATE_BYTES) continue;
+        const planStore = normalizeRepoPlanStore(raw);
+        if (!planStore || !planStore.entries.some((e) => e.documentId === documentId)) continue;
+        const nextStore = removePlanFromStore(planStore, documentId);
+        await writeAtomicJson(planStatusDir, file, nextStore);
+        removed += 1;
+      } catch {
+        // Keep unreadable files intact.
+      }
+    }
+    return removed;
+  }
+
+  async function recordRepoPullRequests(startDir, { prUrls = [], prs = [], documentId = null } = {}, { nowMs = Date.now() } = {}) {
+    const ctx = await resolveGitRepoContext(startDir);
+    if (!ctx) return null;
+    const currentStore = await readRepoPlanStore(ctx.commonGitDir);
+    const nowIso = new Date(nowMs).toISOString();
+    const nextStore = recordPrInStore(
+      currentStore,
+      {
+        commonRepoId: ctx.commonRepoId,
+        branch: ctx.branch,
+        isDefaultBranch: ctx.isDefaultBranch,
+        documentId,
+        prUrls,
+        prs,
+      },
+      nowIso
+    );
+    await writeAtomicJson(planStatusDir, planStatusFileFor(ctx.commonGitDir), nextStore);
+    return { ctx, store: nextStore };
+  }
+
+  async function bumpRepoPrInvalidation(startDir, { nowMs = Date.now() } = {}) {
+    const ctx = await resolveGitRepoContext(startDir);
+    if (!ctx) return null;
+    const currentStore = await readRepoPlanStore(ctx.commonGitDir);
+    const nextStore = bumpPrInvalidationInStore(
+      currentStore,
+      { commonRepoId: ctx.commonRepoId },
+      new Date(nowMs).toISOString()
+    );
+    await writeAtomicJson(planStatusDir, planStatusFileFor(ctx.commonGitDir), nextStore);
+    return { ctx, store: nextStore };
   }
 
   async function saveBranchPlan({ cwd, documentId, title = "", updatedAt = "" } = {}) {
@@ -269,7 +517,7 @@ export function createCopilotStore({
     const branchCtx = await resolveRepositoryBranch(cwd);
     if (!branchCtx) return null;
     if (!branchCtx.branch || branchCtx.isDefaultBranch) {
-      // Never persist a cross-session plan record keyed to the default branch.
+      // Never persist a cross-session PR-preview plan record keyed to the default branch.
       return {
         persisted: false,
         documentId,
@@ -344,6 +592,7 @@ export function createCopilotStore({
     keyDir,
     verdictDir,
     planDir,
+    planStatusDir,
     loadListener,
     saveListener,
     listListeners,
@@ -353,7 +602,16 @@ export function createCopilotStore({
     saveVerdict,
     findRepositoryRoot,
     readArchitecturePointer,
+    readArchitecturePointerDetailed,
+    resolveGitRepoContext,
     resolveRepositoryBranch,
+    readRepoPlanStore,
+    readRepoPlanView,
+    upsertRepoPlan,
+    updatePlanByDocumentId,
+    removePlanStatusByDocumentId,
+    recordRepoPullRequests,
+    bumpRepoPrInvalidation,
     saveBranchPlan,
     loadBranchPlan,
     forgetBranchPlanByDocumentId,

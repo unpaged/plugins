@@ -114,7 +114,7 @@ jobs:
 
       - name: Listener and bridge syntax
         run: |
-          for f in packages/unpaged-cli/src/*.mjs plugins/unpaged/monitors/*.mjs plugins/unpaged/extensions/unpaged/*.mjs plugins/unpaged-antigravity/monitors/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.js; do
+          for f in packages/unpaged-cli/src/*.mjs plugins/unpaged/monitors/*.mjs plugins/unpaged/extensions/unpaged/*.mjs plugins/unpaged/extensions/unpaged/panel/*.js plugins/unpaged-antigravity/monitors/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.mjs plugins/unpaged-antigravity/sidecars/architecture/*.js; do
             node --check "$f" || exit 1
           done
 

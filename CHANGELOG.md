@@ -2,6 +2,15 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [1.25.0] - 2026-12-02
+
+### Added
+
+- **Unified Unpaged side panel for the GitHub Copilot desktop app (`plugins/unpaged`):**
+  - Registers an experimental Copilot desktop Canvas panel (`extensions/unpaged/extension.mjs`, `panel-server.mjs`, `panel/panel.html`, `panel.css`, `panel.js`) served lazily on `127.0.0.1` with a per-session 256-bit secret token, strict same-origin CSP, and `Referrer-Policy: no-referrer`, degrading cleanly in terminal Copilot CLI sessions and older SDK builds without Canvas support.
+  - Adds the `/unpaged-panel` slash command (zero model turn) and gently opens the panel once when a visual plan is armed or architecture status is reported (respecting dismissal for the rest of the session).
+  - Tracks repository-scoped visual plans across sibling worktrees under `~/.copilot/unpaged/plan-status/` (capturing `PROPOSED` / `EXECUTING` / `Partially built` / `BUILT` stage updates, as-built child nodes, and all session/branch PRs with live Open/Draft/Merged/Closed and CI check-rollup badges via non-blocking read-only `gh` CLI), shows live `@agent` comment listeners with instant **Stop** / **Stop all** and **Previously armed** controls (surfacing still-live keys when revocation is refused or fails), shows repository architecture status with **Compare with code**, **Update canvas**, **Create architecture canvas**, and zero-token **Sync status** controls, and includes an explicit **Update** banner button (running only the fixed `copilot plugin marketplace update unpaged` and `copilot plugin update unpaged@unpaged` CLI commands on click, never automatically).
+
 ## [unpaged-antigravity 0.12.0] - 2026-12-02
 
 ### Added
