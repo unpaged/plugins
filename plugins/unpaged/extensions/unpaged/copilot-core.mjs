@@ -1,6 +1,7 @@
 // Pure session controller for the GitHub Copilot extension. Keeps all state,
-// key scrubbing, polling lifecycle, and hook policies independent of the
-// @github/copilot-sdk runtime so node:test exercises every path offline.
+// key scrubbing, polling lifecycle, hook policies, and side-panel actions
+// independent of the @github/copilot-sdk runtime so node:test exercises every
+// path offline.
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
@@ -18,12 +19,38 @@ import {
   parseGitHubToolHeadRepoSlug,
   prPlanAttachContext,
 } from "../../monitors/pr-preview-core.mjs";
+import {
+  extractCreatedPrUrlsFromOutput,
+  isPrCreateCommand,
+  isPrStateChangingCommand,
+  mergePullRequests,
+} from "../../monitors/pr-status-core.mjs";
+import { isNewerVersion } from "../../monitors/update-check-core.mjs";
+import {
+  copilotPlanActionPrompt,
+  parsePlanDocumentSnapshot,
+} from "./plan-state-core.mjs";
+import {
+  RUN_ACTIONS,
+  RUN_IDLE_GRACE_MS,
+  availableArchitectureActions,
+  copilotArchitectureActionPrompt,
+  describeArchitectureStatus,
+  extractAsBuiltCreation,
+  extractStatusStageFromToolArgs,
+  isRunActive,
+  lightColor,
+  shownArchitectureState,
+  unwrapMcpJsonPayload,
+  verdictFromDocument,
+} from "./panel-core.mjs";
 
 const DEFAULT_PLANS_SCRIPT_PATH = fileURLToPath(new URL("../../monitors/plans.mjs", import.meta.url));
 
 export const FIRST_POLL_WAIT_MS = 8000;
 export const FLUSH_DELAY_MS = 50;
 export const STALE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
+const UPDATE_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
 export const CREATES = Object.freeze(["document_create", "template_clone"]);
 export const EDITS = Object.freeze([
@@ -250,6 +277,12 @@ export function createUnpagedCopilotController({
   planApprovedContext = "",
   plansScriptPath = DEFAULT_PLANS_SCRIPT_PATH,
   checkUpdate = null,
+  readCachedUpdate = null,
+  clearUpdateCache = null,
+  runPluginUpdate = null,
+  pluginVersion = null,
+  prTracker = null,
+  openPanel = null,
 }) {
   if (!store || typeof poll !== "function" || typeof executeTool !== "function") {
     throw new Error("invalid_copilot_controller_dependencies");
@@ -265,28 +298,84 @@ export function createUnpagedCopilotController({
   const extensionMints = new Map();
   const extensionRevokes = new Set();
   const timers = new Set();
+  const openPanelInstances = new Set();
   let cachedMetadata = null;
   let lastWorkingDirectory = null;
   let sessionPlan = null;
+  let activeArchRun = null;
+  let userDismissedPanel = false;
   let closed = false;
+
+  const pluginUpdateState = {
+    currentVersion: typeof pluginVersion === "string" && pluginVersion.trim() ? pluginVersion.trim() : null,
+    latestVersion: null,
+    updating: false,
+    updatedToVersion: null,
+    needsRestart: false,
+    error: null,
+  };
+  let updateCheckInFlight = false;
+  let lastUpdateAttemptMs = -Infinity;
 
   async function currentCwd() {
     return lastWorkingDirectory || (await getCwd());
   }
 
-  async function rememberPlan(targetCwd, documentId, rawTitle) {
-    if (!isDocumentId(documentId) || typeof store.saveBranchPlan !== "function") return;
+  function setWorkingDirectory(wd) {
+    const clean = str(wd).trim();
+    if (clean) lastWorkingDirectory = clean;
+  }
+
+  function setPanelOpen(isOpen, instanceId = "unpaged-panel") {
+    const id = str(instanceId).trim() || "unpaged-panel";
+    if (isOpen) {
+      openPanelInstances.add(id);
+      userDismissedPanel = false;
+    } else {
+      openPanelInstances.delete(id);
+      if (openPanelInstances.size === 0) {
+        userDismissedPanel = true;
+      }
+    }
+  }
+
+  function maybeAutoOpenPanel() {
+    if (closed || userDismissedPanel || openPanelInstances.size > 0 || typeof openPanel !== "function") {
+      return;
+    }
+    void Promise.resolve()
+      .then(() => openPanel({ explicit: false }))
+      .catch(() => {});
+  }
+
+  async function rememberPlan(targetCwd, documentId, rawTitle, { stage = null } = {}) {
+    if (!isDocumentId(documentId)) return;
     const cleanTitle = str(rawTitle).replace(/[\r\n\t]+/g, " ").trim();
-    const saved = await store
-      .saveBranchPlan({
-        cwd: targetCwd,
-        documentId,
-        title: cleanTitle,
-        updatedAt: new Date(now()).toISOString(),
-      })
-      .catch(() => null);
-    if (saved?.repoTopLevel) {
-      sessionPlan = { repoTopLevel: saved.repoTopLevel, documentId, title: cleanTitle };
+    if (typeof store.saveBranchPlan === "function") {
+      const saved = await store
+        .saveBranchPlan({
+          cwd: targetCwd,
+          documentId,
+          title: cleanTitle,
+          updatedAt: new Date(now()).toISOString(),
+        })
+        .catch(() => null);
+      if (saved?.repoTopLevel) {
+        sessionPlan = { repoTopLevel: saved.repoTopLevel, documentId, title: cleanTitle };
+      }
+    }
+    if (typeof store.upsertRepoPlan === "function") {
+      await store
+        .upsertRepoPlan(
+          targetCwd,
+          {
+            documentId,
+            title: cleanTitle,
+            ...(stage ? { stage } : {}),
+          },
+          { nowMs: now() }
+        )
+        .catch(() => null);
     }
   }
 
@@ -390,8 +479,13 @@ export function createUnpagedCopilotController({
         loop.cancelFlush = null;
         if (lines.length === 0 || closed) return;
         const header = eventCount > 0 ? "The unpaged plugin sent a message:\n" : "";
-        await sendPrompt(`${header}${lines.join("\n")}`);
-        if (eventCount > 0) recordCanvas(documentId, { unread: 0 });
+        if (eventCount > 0) recordCanvas(documentId, { replying: true });
+        try {
+          await sendPrompt(`${header}${lines.join("\n")}`);
+          if (eventCount > 0) recordCanvas(documentId, { unread: 0 });
+        } finally {
+          if (eventCount > 0) recordCanvas(documentId, { replying: false });
+        }
       });
     };
   }
@@ -435,7 +529,7 @@ export function createUnpagedCopilotController({
       .catch(() => ({ reason: "failed" }))
       .then((result) => {
         if (loops.get(documentId) === loop) loops.delete(documentId);
-        recordCanvas(documentId, { state: "stopped", reason: result?.reason ?? "stopped" });
+        recordCanvas(documentId, { state: "stopped", reason: result?.reason ?? "stopped", replying: false });
         settle("stopped");
         return result;
       });
@@ -511,6 +605,27 @@ export function createUnpagedCopilotController({
     }
   }
 
+  async function fetchDocumentViaExtension(documentId) {
+    if (!isDocumentId(documentId)) return { ok: false, reason: "invalid" };
+    const tools = await metadataTools();
+    const toolName = resolveUnpagedMcpToolName("document_get", tools);
+    try {
+      const raw = await executeTool(toolName, { documentId });
+      const resultType = str(raw?.resultType) || "success";
+      if (resultType === "denied" || resultType === "rejected") {
+        return { ok: false, reason: resultType };
+      }
+      if (raw?.isError === true || resultType !== "success") {
+        return { ok: false, reason: "error", detail: str(raw?.error || raw?.textResultForLlm).slice(0, 200) };
+      }
+      const doc = unwrapMcpJsonPayload(raw);
+      if (!doc) return { ok: false, reason: "unparsed" };
+      return { ok: true, doc };
+    } catch (error) {
+      return { ok: false, reason: "error", detail: str(error?.message).slice(0, 200) };
+    }
+  }
+
   async function armWithConfig(documentId, config, title, previous, { leaveReplacedToAgent = false } = {}) {
     armedBefore.add(documentId);
     const name = title || config.title || previous?.title || documentId;
@@ -540,10 +655,12 @@ export function createUnpagedCopilotController({
       keyId: printableKeyId(config.keyId) || null,
       title: name,
       boardUrl: boardUrlFor(documentId),
+      cwd: config.cwd || null,
       armedAt: now(),
       state: "connecting",
       reason: null,
       unread: 0,
+      replying: false,
       lastEventAt: null,
     });
 
@@ -594,10 +711,21 @@ export function createUnpagedCopilotController({
     }
   }
 
-  async function stop(documentId, { leaveToAgent = false } = {}) {
+  async function stop(documentId, { leaveToAgent = false, dismissOnly = false } = {}) {
     if (!isDocumentId(documentId)) throw new Error("not a document id");
     const loop = loops.get(documentId);
     const canvas = canvases.get(documentId);
+    if (dismissOnly && !loop) {
+      canvases.delete(documentId);
+      return {
+        title: canvas?.title ?? documentId,
+        revoked: false,
+        keyId: null,
+        left: [],
+        toAgent: [],
+        denied: [],
+      };
+    }
     if (loop) {
       if (loop.cancelFlush) loop.cancelFlush();
       loop.controller.abort();
@@ -639,6 +767,58 @@ export function createUnpagedCopilotController({
     };
   }
 
+  async function stopAll() {
+    const ids = [...canvases.keys()];
+    const results = [];
+    for (const id of ids) {
+      results.push(await stop(id).catch((err) => ({ title: id, error: String(err?.message ?? err) })));
+    }
+    return results;
+  }
+
+  async function revokeStored(documentId) {
+    if (!isDocumentId(documentId)) throw new Error("not a document id");
+    if (canvases.has(documentId)) {
+      const stopRes = await stop(documentId);
+      if (stopRes.left.length === 0) {
+        const storedAfter = await store.loadListener(documentId);
+        if (!storedAfter) return { ok: true, revoked: true };
+      }
+    }
+    const stored = await store.loadListener(documentId);
+    const keyIds = [
+      ...new Set([
+        printableKeyId(stored?.keyId),
+        ...(unrevoked.get(documentId) ?? []),
+      ].filter(Boolean)),
+    ];
+    if (keyIds.length === 0) {
+      return { ok: true, revoked: false };
+    }
+    const left = [];
+    for (const keyId of keyIds) {
+      const { resultType } = await revokeViaExtension(keyId);
+      if (resultType === "success") {
+        forgetUnrevoked(documentId, keyId);
+        if (stored && printableKeyId(stored.keyId) === keyId) {
+          await store.retireListener(documentId, stored).catch(() => {});
+        } else {
+          await store.retireListenerByKeyId(documentId, keyId).catch(() => {});
+        }
+      } else {
+        rememberUnrevoked(documentId, keyId);
+        left.push(keyId);
+      }
+    }
+    if (left.length > 0) {
+      await sendPrompt(
+        `Revoke the Unpaged listener key for canvas ${documentId} (keyId ${left.join(", ")}) using \`/unpaged:listen revoke ${documentId}\` and reply in one short sentence.`
+      );
+      return { ok: true, revoked: false, delegatedToChat: true, keyIds: left };
+    }
+    return { ok: true, revoked: true };
+  }
+
   async function statusText() {
     const activeLines = [...canvases.values()].map((c) => describe(c));
     const cwd = await currentCwd();
@@ -659,9 +839,424 @@ export function createUnpagedCopilotController({
     ].join("\n\n");
   }
 
+  function buildPluginUpdateSnapshot() {
+    const effectiveCurrent = pluginUpdateState.updatedToVersion || pluginUpdateState.currentVersion;
+    const updateAvailable = Boolean(
+      pluginUpdateState.latestVersion &&
+        !pluginUpdateState.needsRestart &&
+        effectiveCurrent &&
+        isNewerVersion(pluginUpdateState.latestVersion, effectiveCurrent)
+    );
+    return {
+      currentVersion: pluginUpdateState.currentVersion,
+      latestVersion: pluginUpdateState.latestVersion,
+      updateAvailable,
+      updating: pluginUpdateState.updating,
+      updatedToVersion: pluginUpdateState.updatedToVersion,
+      needsRestart: pluginUpdateState.needsRestart,
+      error: pluginUpdateState.error,
+    };
+  }
+
+  async function refreshPluginUpdateSnapshot() {
+    if (typeof readCachedUpdate === "function" && pluginUpdateState.currentVersion) {
+      const cached = await readCachedUpdate({ currentVersion: pluginUpdateState.currentVersion }).catch(() => null);
+      if (cached?.latestVersion) {
+        pluginUpdateState.latestVersion = cached.latestVersion;
+      }
+      if (cached?.fresh) {
+        return buildPluginUpdateSnapshot();
+      }
+    }
+    if (
+      !closed &&
+      typeof checkUpdate === "function" &&
+      !updateCheckInFlight &&
+      now() - lastUpdateAttemptMs >= UPDATE_RETRY_BACKOFF_MS
+    ) {
+      updateCheckInFlight = true;
+      lastUpdateAttemptMs = now();
+      void Promise.resolve()
+        .then(() => checkUpdate())
+        .then((res) => {
+          if (!closed && res?.latestVersion) {
+            pluginUpdateState.latestVersion = res.latestVersion;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          updateCheckInFlight = false;
+        });
+    }
+    return buildPluginUpdateSnapshot();
+  }
+
+  async function triggerPluginUpdate({ force = false } = {}) {
+    if (pluginUpdateState.updating) {
+      return {
+        status: 409,
+        ok: false,
+        error: "An Unpaged plugin update is already running.",
+        pluginUpdate: buildPluginUpdateSnapshot(),
+      };
+    }
+    const activeListeners = [...canvases.values()].filter((item) => item.state !== "stopped").length;
+    if (activeListeners > 0 && !force) {
+      return {
+        status: 409,
+        ok: false,
+        needsConfirm: true,
+        warning: "A live canvas listener is running.",
+        activeListeners,
+        pluginUpdate: buildPluginUpdateSnapshot(),
+      };
+    }
+    if (typeof runPluginUpdate !== "function") {
+      pluginUpdateState.error = 'Run "npx unpaged-cli update" or "/plugin update unpaged@unpaged" in Copilot chat.';
+      return {
+        status: 500,
+        ok: false,
+        error: pluginUpdateState.error,
+        pluginUpdate: buildPluginUpdateSnapshot(),
+      };
+    }
+    pluginUpdateState.updating = true;
+    pluginUpdateState.error = null;
+    let res;
+    try {
+      res = await runPluginUpdate();
+    } catch (error) {
+      res = { ok: false, error: str(error?.message) || "Plugin update failed." };
+    } finally {
+      pluginUpdateState.updating = false;
+    }
+    if (res?.ok) {
+      pluginUpdateState.updatedToVersion = pluginUpdateState.latestVersion || pluginUpdateState.currentVersion;
+      pluginUpdateState.needsRestart = true;
+      pluginUpdateState.error = null;
+      if (typeof clearUpdateCache === "function") {
+        await clearUpdateCache(pluginUpdateState.updatedToVersion).catch(() => {});
+      }
+      return { status: 200, ok: true, pluginUpdate: buildPluginUpdateSnapshot() };
+    }
+    pluginUpdateState.error = res?.error || "Could not update the Unpaged plugin.";
+    return {
+      status: 500,
+      ok: false,
+      error: pluginUpdateState.error,
+      pluginUpdate: buildPluginUpdateSnapshot(),
+    };
+  }
+
+  async function getListeningSnapshot(repoTopLevel = null) {
+    const active = [...canvases.values()].map((item) => ({
+      documentId: item.documentId,
+      title: item.title || item.documentId,
+      boardUrl: item.boardUrl || boardUrlFor(item.documentId),
+      state: item.state,
+      reason: item.reason ?? null,
+      unread: item.unread ?? 0,
+      replying: Boolean(item.replying),
+      armedAt: item.armedAt ?? null,
+      inCurrentRepo: Boolean(!repoTopLevel || !item.cwd || item.cwd === repoTopLevel || item.cwd.startsWith(`${repoTopLevel}/`) || item.cwd.startsWith(`${repoTopLevel}\\`)),
+    }));
+    const activeIds = new Set(active.map((item) => item.documentId));
+    const stored = await store.listListeners().catch(() => []);
+    const inactiveForRepo = [];
+    for (const cfg of stored) {
+      if (!cfg?.documentId || activeIds.has(cfg.documentId)) continue;
+      const inRepo =
+        !repoTopLevel ||
+        !cfg.cwd ||
+        cfg.cwd === repoTopLevel ||
+        cfg.cwd.startsWith(`${repoTopLevel}/`) ||
+        cfg.cwd.startsWith(`${repoTopLevel}\\`);
+      if (inRepo) {
+        inactiveForRepo.push({
+          documentId: cfg.documentId,
+          title: cfg.title || cfg.documentId,
+          boardUrl: boardUrlFor(cfg.documentId),
+          createdAt: cfg.createdAt ?? null,
+        });
+      }
+    }
+    return { active, inactiveForRepo };
+  }
+
+  async function getPanelSnapshot() {
+    const cwd = await currentCwd();
+    const nowMs = now();
+    const gitCtx =
+      typeof store.resolveGitRepoContext === "function"
+        ? await store.resolveGitRepoContext(cwd).catch(() => null)
+        : null;
+
+    let repo = null;
+    if (gitCtx) {
+      const planView =
+        typeof store.readRepoPlanView === "function"
+          ? await store.readRepoPlanView(gitCtx.repoTopLevel, { nowMs }).catch(() => null)
+          : null;
+
+      let enrichedPlan = planView;
+      if (planView) {
+        const discoveredPrs = prTracker
+          ? prTracker.getBranchPrs({
+              repoRoot: gitCtx.repoTopLevel,
+              branch: planView.branch ?? null,
+              isDefaultBranch: Boolean(planView.isDefaultBranch),
+              originSlug: gitCtx.originSlug ?? null,
+              minFreshAt: planView.prInvalidatedAt ?? null,
+            })
+          : [];
+        const recordedPrs = Array.isArray(planView.prs) ? planView.prs : [];
+        const statusByUrl = prTracker
+          ? prTracker.getPrSnapshot(
+              recordedPrs.map((item) => item.url),
+              { minFreshAt: planView.prInvalidatedAt ?? null }
+            )
+          : null;
+        const mergedPrs = mergePullRequests({
+          recordedPrs,
+          discoveredPrs,
+          statusByUrl,
+          currentRepoSlug: gitCtx.originSlug ?? null,
+          planCreatedAt: planView.current?.createdAt ?? null,
+          nowMs,
+        });
+        enrichedPlan = {
+          branch: planView.branch,
+          isDefaultBranch: planView.isDefaultBranch,
+          current: planView.current ? { ...planView.current, prs: mergedPrs } : null,
+          prs: mergedPrs,
+          promotedFromPending: planView.promotedFromPending,
+          pendingOnDefault: planView.pendingOnDefault,
+          recent: planView.recent,
+        };
+      }
+
+      const pointerInfo =
+        typeof store.readArchitecturePointerDetailed === "function"
+          ? await store.readArchitecturePointerDetailed(gitCtx.repoTopLevel).catch(() => ({
+              pointer: null,
+              pointerInvalid: false,
+            }))
+          : {
+              pointer: await store.readArchitecturePointer(gitCtx.repoTopLevel).catch(() => null),
+              pointerInvalid: false,
+            };
+      const pointer = pointerInfo.pointer;
+      const verdict = pointer ? await store.loadVerdict(pointer.documentId).catch(() => null) : null;
+      const validRun =
+        activeArchRun &&
+        activeArchRun.repoRoot === gitCtx.repoTopLevel &&
+        isRunActive(activeArchRun, verdict, nowMs)
+          ? activeArchRun
+          : null;
+      if (activeArchRun && !validRun && activeArchRun.repoRoot === gitCtx.repoTopLevel) {
+        activeArchRun = null;
+      }
+      const shown = shownArchitectureState(pointer, verdict, validRun, nowMs);
+      const color = lightColor(shown);
+      const { headline, detail } = describeArchitectureStatus(
+        {
+          shown,
+          verdict,
+          activeRun: validRun,
+          pointerInvalid: pointerInfo.pointerInvalid,
+        },
+        nowMs
+      );
+      const actions = availableArchitectureActions(shown);
+
+      repo = {
+        repoRoot: gitCtx.repoTopLevel,
+        repoName: gitCtx.repoName,
+        branch: gitCtx.branch,
+        isDefaultBranch: gitCtx.isDefaultBranch,
+        originSlug: gitCtx.originSlug,
+        plan: enrichedPlan,
+        architecture: {
+          shown,
+          color,
+          headline,
+          detail,
+          actions,
+          documentId: pointer?.documentId ?? null,
+          title: verdict?.title || pointer?.title || gitCtx.repoName,
+          boardUrl: pointer?.documentId ? boardUrlFor(pointer.documentId) : null,
+          verdict,
+          activeRun: validRun,
+          pointerInvalid: pointerInfo.pointerInvalid,
+        },
+      };
+    }
+
+    const listening = await getListeningSnapshot(gitCtx?.repoTopLevel ?? null);
+    const pluginUpdate = await refreshPluginUpdateSnapshot();
+    return {
+      repo,
+      listening,
+      pluginUpdate,
+      now: nowMs,
+    };
+  }
+
+  function getPanelShortStatus() {
+    const active = [...canvases.values()].filter((c) => c.state !== "stopped");
+    if (active.length > 0) {
+      return active.length === 1 ? "Listening" : `Listening (${active.length})`;
+    }
+    return "Ready";
+  }
+
+  async function runPlanAction(action, { documentId = null } = {}) {
+    if (!["create", "as-built", "sync"].includes(action)) {
+      const err = new Error(`Invalid plan action: ${String(action || "")}`);
+      err.status = 400;
+      throw err;
+    }
+    const cwd = await currentCwd();
+    const gitCtx =
+      typeof store.resolveGitRepoContext === "function"
+        ? await store.resolveGitRepoContext(cwd).catch(() => null)
+        : null;
+    const planView =
+      gitCtx && typeof store.readRepoPlanView === "function"
+        ? await store.readRepoPlanView(gitCtx.repoTopLevel, { nowMs: now() }).catch(() => null)
+        : null;
+    const targetDocId = isDocumentId(documentId) ? documentId : planView?.current?.documentId ?? null;
+
+    if (action === "sync") {
+      if (!targetDocId) {
+        const err = new Error("No visual plan found to sync.");
+        err.status = 400;
+        throw err;
+      }
+      if (gitCtx && prTracker) {
+        prTracker.invalidateRepo(gitCtx.repoTopLevel);
+      }
+      const fetched = await fetchDocumentViaExtension(targetDocId);
+      if (fetched.ok) {
+        const parsed = parsePlanDocumentSnapshot(targetDocId, fetched.doc);
+        if (parsed && typeof store.updatePlanByDocumentId === "function") {
+          await store.updatePlanByDocumentId(
+            targetDocId,
+            {
+              ...(parsed.title ? { title: parsed.title } : {}),
+              ...(parsed.stage ? { stage: parsed.stage } : {}),
+              ...(parsed.asBuiltNodeId ? { asBuiltNodeId: parsed.asBuiltNodeId } : {}),
+              ...(parsed.asBuiltDate ? { asBuiltDate: parsed.asBuiltDate } : {}),
+            },
+            { cwd: gitCtx?.repoTopLevel ?? cwd, nowMs: now(), createIfMissing: true }
+          );
+          return { ok: true, syncedDirectly: true };
+        }
+      }
+      const prompt = copilotPlanActionPrompt("sync", {
+        repoName: gitCtx?.repoName || "",
+        branch: gitCtx?.branch ?? null,
+        documentId: targetDocId,
+      });
+      await sendPrompt(prompt);
+      return { ok: true, syncedDirectly: false };
+    }
+
+    const prompt = copilotPlanActionPrompt(action, {
+      repoName: gitCtx?.repoName || "",
+      branch: gitCtx?.branch ?? null,
+      documentId: targetDocId,
+    });
+    await sendPrompt(prompt);
+    return { ok: true };
+  }
+
+  async function runArchitectureAction(action) {
+    if (!RUN_ACTIONS.includes(action)) {
+      const err = new Error(`Invalid architecture action: ${String(action || "")}`);
+      err.status = 400;
+      throw err;
+    }
+    const cwd = await currentCwd();
+    const gitCtx =
+      typeof store.resolveGitRepoContext === "function"
+        ? await store.resolveGitRepoContext(cwd).catch(() => null)
+        : null;
+    if (!gitCtx) {
+      const err = new Error("Open a git repository first.");
+      err.status = 400;
+      throw err;
+    }
+    const pointer = await store.readArchitecturePointer(gitCtx.repoTopLevel).catch(() => null);
+    const verdict = pointer ? await store.loadVerdict(pointer.documentId).catch(() => null) : null;
+    if (
+      activeArchRun &&
+      activeArchRun.repoRoot === gitCtx.repoTopLevel &&
+      isRunActive(activeArchRun, verdict, now())
+    ) {
+      const err = new Error("An architecture check is already running in this chat.");
+      err.status = 409;
+      err.alreadyRunning = true;
+      throw err;
+    }
+    if (action === "sync") {
+      if (!pointer) {
+        const err = new Error("No architecture canvas found to sync.");
+        err.status = 400;
+        throw err;
+      }
+      const fetched = await fetchDocumentViaExtension(pointer.documentId);
+      if (fetched.ok) {
+        const parsed = verdictFromDocument(pointer.documentId, fetched.doc);
+        if (parsed) {
+          await store.saveVerdict({
+            ...parsed,
+            title: parsed.title || pointer.title,
+            reportedAt: new Date(now()).toISOString(),
+          });
+          return { ok: true, syncedDirectly: true };
+        }
+      }
+    }
+
+    activeArchRun = {
+      action,
+      repoRoot: gitCtx.repoTopLevel,
+      documentId: pointer?.documentId ?? null,
+      startedAt: new Date(now()).toISOString(),
+    };
+    const prompt = copilotArchitectureActionPrompt(action, {
+      repoName: gitCtx.repoName,
+      documentId: pointer?.documentId ?? null,
+    });
+    try {
+      await sendPrompt(prompt);
+    } catch (error) {
+      activeArchRun = null;
+      throw error;
+    }
+    return { ok: true, syncedDirectly: false };
+  }
+
+  function onSessionIdle() {
+    for (const [docId, canvas] of canvases.entries()) {
+      if (canvas.replying) {
+        canvases.set(docId, { ...canvas, replying: false });
+      }
+    }
+    if (activeArchRun) {
+      const startedMs = Date.parse(activeArchRun.startedAt);
+      if (!Number.isFinite(startedMs) || now() - startedMs >= RUN_IDLE_GRACE_MS) {
+        activeArchRun = null;
+      }
+    }
+  }
+
   function shutdown() {
     closed = true;
     sessionPlan = null;
+    activeArchRun = null;
+    openPanelInstances.clear();
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
     for (const loop of loops.values()) {
@@ -689,10 +1284,14 @@ export function createUnpagedCopilotController({
         const title = str(args?.title) || null;
         if (args?.plan === true && isDocumentId(documentId)) {
           await rememberPlan(await currentCwd(), documentId, title);
+          maybeAutoOpenPanel();
         } else if (args?.plan === false && isDocumentId(documentId)) {
           if (sessionPlan?.documentId === documentId) sessionPlan = null;
           if (typeof store.forgetBranchPlanByDocumentId === "function") {
             await store.forgetBranchPlanByDocumentId(documentId).catch(() => {});
+          }
+          if (typeof store.removePlanStatusByDocumentId === "function") {
+            await store.removePlanStatusByDocumentId(documentId).catch(() => {});
           }
         }
         try {
@@ -778,7 +1377,9 @@ export function createUnpagedCopilotController({
         const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(str(args?.checkedAt).trim()) ? str(args?.checkedAt).trim() : null;
         const behindSince =
           state === "behind"
-            ? (/^\d{4}-\d{2}-\d{2}$/.test(str(args?.behindSince).trim()) ? str(args?.behindSince).trim() : checkedAt)
+            ? /^\d{4}-\d{2}-\d{2}$/.test(str(args?.behindSince).trim())
+              ? str(args?.behindSince).trim()
+              : checkedAt
             : null;
         const commit = /^[0-9a-f]{7,40}$/.test(str(args?.commit).trim()) ? str(args?.commit).trim() : null;
         const reported = {
@@ -791,6 +1392,8 @@ export function createUnpagedCopilotController({
           reportedAt: new Date(now()).toISOString(),
         };
         await store.saveVerdict(reported);
+        activeArchRun = null;
+        maybeAutoOpenPanel();
         const summary = describeVerdict(reported, now());
         await log(`Architecture (${reported.title || documentId}): ${summary}`).catch(() => {});
         return `Reported. Architecture document status: ${summary}.`;
@@ -837,6 +1440,35 @@ export function createUnpagedCopilotController({
         }
       },
     },
+    {
+      name: "unpaged-panel",
+      description: "Open the Unpaged side panel in the GitHub Copilot desktop app",
+      handler: async () => {
+        userDismissedPanel = false;
+        if (typeof openPanel !== "function") {
+          await log("The Unpaged side panel is available in the GitHub Copilot desktop app. In the terminal, run /unpaged-listen status.", {
+            ephemeral: true,
+          });
+          return;
+        }
+        try {
+          const opened = await openPanel({ explicit: true });
+          if (opened === false) {
+            await log("The Unpaged side panel is available in the GitHub Copilot desktop app. In the terminal, run /unpaged-listen status.", {
+              ephemeral: true,
+            });
+          }
+        } catch (err) {
+          const detail = str(err?.message);
+          await log(
+            detail
+              ? `Could not open the Unpaged side panel (${detail}). The side panel requires the GitHub Copilot desktop app.`
+              : "The Unpaged side panel is available in the GitHub Copilot desktop app. In the terminal, run /unpaged-listen status.",
+            { level: "warning", ephemeral: true }
+          );
+        }
+      },
+    },
   ];
 
   const hooks = {
@@ -844,6 +1476,7 @@ export function createUnpagedCopilotController({
       const isReset = input?.source === "clear" || input?.source === "resume";
       if (isReset) {
         sessionPlan = null;
+        activeArchRun = null;
       }
       const wd = hookCwd(input);
       if (wd) lastWorkingDirectory = wd;
@@ -851,6 +1484,9 @@ export function createUnpagedCopilotController({
         void Promise.resolve()
           .then(() => checkUpdate())
           .then((result) => {
+            if (!closed && result?.latestVersion) {
+              pluginUpdateState.latestVersion = result.latestVersion;
+            }
             if (!closed && result?.updateAvailable && result.notice) {
               return log(result.notice, { ephemeral: true }).catch(() => {});
             }
@@ -951,6 +1587,9 @@ export function createUnpagedCopilotController({
         if (typeof store.forgetBranchPlanByDocumentId === "function") {
           await store.forgetBranchPlanByDocumentId(documentId).catch(() => {});
         }
+        if (typeof store.removePlanStatusByDocumentId === "function") {
+          await store.removePlanStatusByDocumentId(documentId).catch(() => {});
+        }
         if (canvases.has(documentId) || arming.has(documentId)) {
           const pending = canvases.has(documentId) ? Promise.resolve() : arming.get(documentId)?.catch(() => {});
           void Promise.resolve(pending)
@@ -961,6 +1600,7 @@ export function createUnpagedCopilotController({
       }
 
       if (mcpTool && (CREATES.includes(mcpTool) || EDITS.includes(mcpTool))) {
+        const targetCwd = wd || (await currentCwd());
         let documentId = str(args.documentId);
         let title = null;
         if (CREATES.includes(mcpTool)) {
@@ -969,7 +1609,32 @@ export function createUnpagedCopilotController({
           documentId = created.id;
           title = created.title || str(args.title) || null;
           if (mcpTool === "document_create" && str(args.folderId) === "visual-plans") {
-            await rememberPlan(wd || (await currentCwd()), documentId, title);
+            await rememberPlan(targetCwd, documentId, title, { stage: "proposed" });
+          }
+        } else {
+          const stageUpdate = extractStatusStageFromToolArgs(mcpTool, args);
+          if (stageUpdate && typeof store.updatePlanByDocumentId === "function") {
+            await store
+              .updatePlanByDocumentId(
+                stageUpdate.documentId,
+                { stage: stageUpdate.stage },
+                { cwd: targetCwd, nowMs: now(), createIfMissing: false }
+              )
+              .catch(() => null);
+          }
+          const asBuilt = extractAsBuiltCreation(mcpTool, args, input?.toolResult);
+          if (asBuilt && typeof store.updatePlanByDocumentId === "function") {
+            await store
+              .updatePlanByDocumentId(
+                asBuilt.documentId,
+                {
+                  asBuiltNodeId: asBuilt.asBuiltNodeId,
+                  asBuiltDate: asBuilt.asBuiltDate,
+                  ...(asBuilt.partial ? { stage: "partial" } : {}),
+                },
+                { cwd: targetCwd, nowMs: now(), createIfMissing: false }
+              )
+              .catch(() => null);
           }
         }
         if (
@@ -985,50 +1650,77 @@ export function createUnpagedCopilotController({
         return { additionalContext: offerLine(documentId, title) };
       }
 
-      const createdPr = extractCreatedPullRequest({
-        toolName,
-        command: str(args.command ?? args.cmd),
-        resultText: toolResultText(input?.toolResult),
-        isError: false,
-      });
-      if (createdPr && typeof store.loadBranchPlan === "function") {
+      const shellCmd = str(args.command ?? args.cmd);
+      const isPrCreate = isPrCreateCommand(shellCmd) || GITHUB_PR_CREATE_TOOL.test(toolName);
+      const isPrStateChange = !isPrCreate && isPrStateChangingCommand(shellCmd);
+
+      if (isPrStateChange) {
         const targetCwd = wd || (await currentCwd());
-        const branchCtx =
-          typeof store.resolveRepositoryBranch === "function"
-            ? await store.resolveRepositoryBranch(targetCwd)
-            : null;
-        if (branchCtx?.isDefaultBranch) return;
-        if (GITHUB_PR_CREATE_TOOL.test(toolName)) {
-          if (str(args.head).trim() !== "") {
-            const toolHead = normalizePullRequestHeadRef(str(args.head));
-            if (!toolHead || !branchCtx?.branch || toolHead !== branchCtx.branch) return;
+        if (typeof store.bumpRepoPrInvalidation === "function") {
+          const bumped = await store.bumpRepoPrInvalidation(targetCwd, { nowMs: now() }).catch(() => null);
+          if (bumped?.ctx?.repoTopLevel && prTracker) {
+            prTracker.invalidateRepo(bumped.ctx.repoTopLevel);
           }
-          const callSlug = parseGitHubToolHeadRepoSlug({
-            owner: str(args.owner),
-            repo: str(args.repo),
-            head: str(args.head),
-          });
-          if (callSlug && branchCtx?.originSlug && callSlug !== branchCtx.originSlug) return;
         }
-        let plan = await store.loadBranchPlan(targetCwd, { nowMs: now() });
-        if (!plan && sessionPlan && branchCtx && branchCtx.repoTopLevel === sessionPlan.repoTopLevel) {
-          plan = sessionPlan;
-        }
-        if (plan) {
-          if (sessionPlan?.documentId === plan.documentId) sessionPlan = null;
-          if (typeof store.forgetBranchPlanByDocumentId === "function") {
-            await store.forgetBranchPlanByDocumentId(plan.documentId).catch(() => {});
+        return;
+      }
+
+      if (isPrCreate) {
+        const targetCwd = wd || (await currentCwd());
+        const extractedUrls = extractCreatedPrUrlsFromOutput(input?.toolResult).map((item) => item.url);
+        const createdPr = extractCreatedPullRequest({
+          toolName,
+          command: shellCmd,
+          resultText: toolResultText(input?.toolResult),
+          isError: false,
+        });
+        const allPrUrls = [...new Set([...extractedUrls, ...(createdPr?.url ? [createdPr.url] : [])])];
+        if (allPrUrls.length > 0 && typeof store.recordRepoPullRequests === "function") {
+          const recorded = await store
+            .recordRepoPullRequests(targetCwd, { prUrls: allPrUrls }, { nowMs: now() })
+            .catch(() => null);
+          if (recorded?.ctx?.repoTopLevel && prTracker) {
+            prTracker.invalidateRepo(recorded.ctx.repoTopLevel);
           }
-          const context = prPlanAttachContext({
-            documentId: plan.documentId,
-            title: plan.title,
-            pullRequestUrl: createdPr.url,
-            repoTopLevel: branchCtx?.repoTopLevel ?? targetCwd,
-            branch: branchCtx?.branch ?? null,
-            originSlug: branchCtx?.originSlug ?? null,
-            spliceScript: plansScriptPath,
-          });
-          if (context) return { additionalContext: context };
+        }
+        if (createdPr && typeof store.loadBranchPlan === "function") {
+          const branchCtx =
+            typeof store.resolveRepositoryBranch === "function"
+              ? await store.resolveRepositoryBranch(targetCwd)
+              : null;
+          if (branchCtx?.isDefaultBranch) return;
+          if (GITHUB_PR_CREATE_TOOL.test(toolName)) {
+            if (str(args.head).trim() !== "") {
+              const toolHead = normalizePullRequestHeadRef(str(args.head));
+              if (!toolHead || !branchCtx?.branch || toolHead !== branchCtx.branch) return;
+            }
+            const callSlug = parseGitHubToolHeadRepoSlug({
+              owner: str(args.owner),
+              repo: str(args.repo),
+              head: str(args.head),
+            });
+            if (callSlug && branchCtx?.originSlug && callSlug !== branchCtx.originSlug) return;
+          }
+          let plan = await store.loadBranchPlan(targetCwd, { nowMs: now() });
+          if (!plan && sessionPlan && branchCtx && branchCtx.repoTopLevel === sessionPlan.repoTopLevel) {
+            plan = sessionPlan;
+          }
+          if (plan) {
+            if (sessionPlan?.documentId === plan.documentId) sessionPlan = null;
+            if (typeof store.forgetBranchPlanByDocumentId === "function") {
+              await store.forgetBranchPlanByDocumentId(plan.documentId).catch(() => {});
+            }
+            const context = prPlanAttachContext({
+              documentId: plan.documentId,
+              title: plan.title,
+              pullRequestUrl: createdPr.url,
+              repoTopLevel: branchCtx?.repoTopLevel ?? targetCwd,
+              branch: branchCtx?.branch ?? null,
+              originSlug: branchCtx?.originSlug ?? null,
+              spliceScript: plansScriptPath,
+            });
+            if (context) return { additionalContext: context };
+          }
         }
       }
     },
@@ -1043,6 +1735,18 @@ export function createUnpagedCopilotController({
     tools,
     commands,
     hooks,
+    arm,
+    stop,
+    stopAll,
+    revokeStored,
+    setWorkingDirectory,
+    setPanelOpen,
+    getPanelShortStatus,
+    getPanelSnapshot,
+    runPlanAction,
+    runArchitectureAction,
+    triggerPluginUpdate,
+    onSessionIdle,
     shutdown,
   };
 }

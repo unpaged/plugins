@@ -108,7 +108,7 @@ import {
   normalizeUpdateCache,
 } from '../monitors/update-check-core.mjs'
 
-const PLUGIN_VERSION = '1.24.1'
+const PLUGIN_VERSION = '1.25.0'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>

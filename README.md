@@ -44,7 +44,7 @@ Or from a terminal with the Copilot CLI:
 copilot plugin marketplace add unpaged/plugins && copilot plugin install unpaged@unpaged
 ```
 
-On first use (if you did not install with `npx unpaged-cli`), sign in once in a terminal with `npx unpaged-cli login` (requires Node.js 22+ on `PATH`; shared across all coding agents). Then run `/unpaged:visual-plan`, `/unpaged:as-built`, `/unpaged:architecture`, or `/unpaged:listen`.
+On first use (if you did not install with `npx unpaged-cli`), sign in once in a terminal with `npx unpaged-cli login` (requires Node.js 22+ on `PATH`; shared across all coding agents). Then run `/unpaged:visual-plan`, `/unpaged:as-built`, `/unpaged:architecture`, or `/unpaged:listen`. In the GitHub Copilot desktop app, open the **Unpaged** right-side panel from Copilot's panel menu or with `/unpaged-panel` to see the current branch's visual plan and pull requests, active comment listeners with stop buttons, and repository architecture status with compare and update buttons.
 
 ## Install for Google Antigravity
 
