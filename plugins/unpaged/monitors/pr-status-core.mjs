@@ -237,9 +237,9 @@ export function extractCreatedPrUrlsFromOutput(payload) {
 }
 
 function stripQuotedStrings(cmd) {
-  return cmd
-    .replace(/'[^']*'/g, "''")
-    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  // Single left-to-right pass so an apostrophe inside "..." (e.g. a heredoc
+  // commit message saying "Don't") is never mistaken for an opening single quote.
+  return cmd.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, (m) => (m[0] === "'" ? "''" : '""'));
 }
 
 /**
@@ -257,7 +257,7 @@ export function isPrCreateCommand(cmd) {
  */
 export function isPrStateChangingCommand(cmd) {
   if (typeof cmd !== "string" || !cmd) return false;
-  return PR_STATE_COMMAND.test(cmd);
+  return PR_STATE_COMMAND.test(stripQuotedStrings(cmd));
 }
 
 /**

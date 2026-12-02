@@ -936,8 +936,12 @@ async function handleListenStop(documentId, stopAll = false, { dismiss = false }
       body: stopAll ? { all: true } : { documentId, ...(dismiss ? { dismiss: true } : {}) },
     });
     if (res?.snapshot) applySnapshot(res.snapshot);
+    if (res?.warning) {
+      lastError = res.warning;
+    }
     scheduleNextPoll();
   } catch (error) {
+    if (error?.data?.snapshot) applySnapshot(error.data.snapshot);
     lastError = error?.message || "Could not stop canvas listening.";
   } finally {
     pendingAction = null;
@@ -956,8 +960,12 @@ async function handleListenRevoke(documentId) {
       body: { documentId },
     });
     if (res?.snapshot) applySnapshot(res.snapshot);
+    if (res?.warning) {
+      lastError = res.warning;
+    }
     scheduleNextPoll();
   } catch (error) {
+    if (error?.data?.snapshot) applySnapshot(error.data.snapshot);
     lastError = error?.message || "Could not revoke listener key.";
   } finally {
     pendingAction = null;

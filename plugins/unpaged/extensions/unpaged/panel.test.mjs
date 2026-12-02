@@ -544,3 +544,111 @@ test("panel HTTP server enforces token auth, strict CSP, payload limits, and wir
     }
   });
 });
+
+test("heredoc commit with apostrophe still attaches visual plan PR preview and records PR, and refused/denied revokes surface clearly without wasting chat turns", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "shop");
+    await initFakeGitRepo(repo, { branch: "feat/heredoc-fix" });
+    const store = createCopilotStore({ copilotHome: join(dir, "copilot"), pid: 9999 });
+    const prompts = [];
+    let revokeMode = "denied";
+
+    const controller = createUnpagedCopilotController({
+      store,
+      getCwd: async () => repo,
+      sendPrompt: async (p) => prompts.push(p),
+      executeTool: async (name, args) => {
+        if (name.endsWith("agent_listener_key_create")) {
+          return { resultType: "success", textResultForLlm: JSON.stringify(makeMint(args.documentId, "key_live")) };
+        }
+        if (name.endsWith("agent_listener_key_revoke")) {
+          return { resultType: revokeMode };
+        }
+        return { resultType: "success", textResultForLlm: "{}" };
+      },
+      poll: async () => ({ ok: true, status: 200, events: [] }),
+      sleep: (_ms, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener("abort", resolve, { once: true });
+        }),
+    });
+
+    const panelServer = createCopilotPanelServer({ controller, token: "revoke-test-token" });
+    try {
+      const { port } = await panelServer.ensureStarted();
+      const base = `http://127.0.0.1:${port}`;
+      const authHeaders = {
+        "Content-Type": "application/json",
+        "X-Unpaged-Token": "revoke-test-token",
+      };
+
+      // 1. Visual plan + chained heredoc commit containing an apostrophe + gh pr create.
+      await controller.hooks.onPostToolUse({
+        toolName: "unpaged-document_create",
+        toolArgs: { folderId: "visual-plans", title: "Heredoc Plan" },
+        toolResult: { resultType: "success", textResultForLlm: JSON.stringify({ id: DOC_PLAN, title: "Heredoc Plan" }) },
+        workingDirectory: repo,
+      });
+      const prOut = await controller.hooks.onPostToolUse({
+        toolName: "bash",
+        toolArgs: {
+          command:
+            'git commit -m "$(cat <<\'EOF\'\nDon\'t crash on empty plan\nEOF\n)" && git push -u origin HEAD && gh pr create --title "Fix crash" --body "Body"',
+        },
+        toolResult: {
+          resultType: "success",
+          textResultForLlm: "https://github.com/acme/shop/pull/55\n",
+        },
+        workingDirectory: repo,
+      });
+      assert.ok(prOut?.additionalContext?.includes(DOC_PLAN));
+      assert.ok(prOut?.additionalContext?.includes("https://github.com/acme/shop/pull/55"));
+      const snapAfterPr = await controller.getPanelSnapshot();
+      assert.equal(snapAfterPr.repo?.plan?.prs?.length, 1);
+      assert.equal(snapAfterPr.repo?.plan?.prs?.[0]?.number, 55);
+
+      // 2. Arm listener, then stop via /api/listen/stop when revoke is denied: warning surfaces key_live!
+      await controller.arm(DOC_PLAN, "Heredoc Plan");
+      const stopRes = await fetch(`${base}/api/listen/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ documentId: DOC_PLAN }),
+      });
+      assert.equal(stopRes.status, 200);
+      const stopData = await stopRes.json();
+      assert.equal(stopData.unrevoked?.length, 1);
+      assert.deepEqual(stopData.unrevoked[0].keyIds, ["key_live"]);
+      assert.deepEqual(stopData.unrevoked[0].denied, ["key_live"]);
+      assert.match(stopData.warning || "", /key_live/);
+      assert.match(stopData.warning || "", /permission rules deny/i);
+
+      // 3. /api/listen/revoke when permission rules deny MUST NOT send a chat prompt and returns 403.
+      const deniedRevoke = await fetch(`${base}/api/listen/revoke`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ documentId: DOC_PLAN }),
+      });
+      assert.equal(deniedRevoke.status, 403);
+      const deniedData = await deniedRevoke.json();
+      assert.equal(deniedData.ok, false);
+      assert.deepEqual(deniedData.denied, ["key_live"]);
+      assert.equal(prompts.length, 0);
+
+      // 4. When rejected (user declined extension prompt, not denied by rule), /api/listen/revoke delegates to chat.
+      revokeMode = "rejected";
+      const rejectedRevoke = await fetch(`${base}/api/listen/revoke`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ documentId: DOC_PLAN }),
+      });
+      assert.equal(rejectedRevoke.status, 200);
+      const rejectedData = await rejectedRevoke.json();
+      assert.equal(rejectedData.delegatedToChat, true);
+      assert.equal(prompts.length, 1);
+      assert.ok(prompts[0].includes("/unpaged:listen revoke"));
+    } finally {
+      controller.shutdown();
+      await panelServer.close();
+    }
+  });
+});

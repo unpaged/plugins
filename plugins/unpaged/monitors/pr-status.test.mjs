@@ -121,6 +121,13 @@ test("extractPrUrlsFromText and extractCreatedPrUrlsFromOutput capture created P
 test("isPrCreateCommand and isPrStateChangingCommand distinguish real PR commands from dry-run", () => {
   assert.equal(isPrCreateCommand("gh pr create --title 'feat' --body 'x'"), true);
   assert.equal(isPrCreateCommand("cd ../plugins && gh pr create --fill"), true);
+  assert.equal(
+    isPrCreateCommand(
+      'git commit -m "$(cat <<\'EOF\'\nDon\'t crash on empty plan\nEOF\n)" && git push -u origin HEAD && gh pr create --title "Fix crash" --body "Body"'
+    ),
+    true
+  );
+  assert.equal(isPrCreateCommand(`git commit -am "Don't break" && gh pr create --title 'Fix'`), true);
   assert.equal(isPrCreateCommand('gh pr create --title "Ignore --dry-run flag" --body "ok"'), true);
   assert.equal(isPrCreateCommand("gh pr create --dry-run --fill"), false);
   assert.equal(isPrCreateCommand("gh pr view 1153"), false);
@@ -130,6 +137,7 @@ test("isPrCreateCommand and isPrStateChangingCommand distinguish real PR command
   assert.equal(isPrStateChangingCommand("gh pr ready 68"), true);
   assert.equal(isPrStateChangingCommand("gh pr reopen 68"), true);
   assert.equal(isPrStateChangingCommand("gh pr list"), false);
+  assert.equal(isPrStateChangingCommand('git commit -m "fix gh pr merge parsing"'), false);
 });
 
 test("summarizeCheckRollup aggregates CheckRun and StatusContext with failing > running > passing precedence", () => {

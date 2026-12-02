@@ -771,7 +771,14 @@ export function createUnpagedCopilotController({
     const ids = [...canvases.keys()];
     const results = [];
     for (const id of ids) {
-      results.push(await stop(id).catch((err) => ({ title: id, error: String(err?.message ?? err) })));
+      const res = await stop(id).catch((err) => ({
+        title: id,
+        revoked: false,
+        left: [],
+        denied: [],
+        error: String(err?.message ?? err),
+      }));
+      results.push({ documentId: id, ...res });
     }
     return results;
   }
@@ -795,7 +802,9 @@ export function createUnpagedCopilotController({
     if (keyIds.length === 0) {
       return { ok: true, revoked: false };
     }
-    const left = [];
+    const denied = [];
+    const rejected = [];
+    const failed = [];
     for (const keyId of keyIds) {
       const { resultType } = await revokeViaExtension(keyId);
       if (resultType === "success") {
@@ -807,14 +816,34 @@ export function createUnpagedCopilotController({
         }
       } else {
         rememberUnrevoked(documentId, keyId);
-        left.push(keyId);
+        if (resultType === "denied") denied.push(keyId);
+        else if (resultType === "rejected") rejected.push(keyId);
+        else failed.push(keyId);
       }
     }
-    if (left.length > 0) {
+    const left = [...denied, ...rejected, ...failed];
+    if (denied.length > 0) {
+      return {
+        ok: false,
+        revoked: false,
+        denied,
+        keyIds: left,
+        error: `Permission rules deny agent_listener_key_revoke (keyId ${denied.join(", ")}). Revoke it in Unpaged or lift that rule.`,
+      };
+    }
+    if (rejected.length > 0 && failed.length === 0) {
       await sendPrompt(
-        `Revoke the Unpaged listener key for canvas ${documentId} (keyId ${left.join(", ")}) using \`/unpaged:listen revoke ${documentId}\` and reply in one short sentence.`
+        `Revoke the Unpaged listener key for canvas ${documentId} (keyId ${rejected.join(", ")}) using \`/unpaged:listen revoke ${documentId}\` and reply in one short sentence.`
       );
-      return { ok: true, revoked: false, delegatedToChat: true, keyIds: left };
+      return { ok: true, revoked: false, delegatedToChat: true, keyIds: rejected };
+    }
+    if (left.length > 0) {
+      return {
+        ok: false,
+        revoked: false,
+        keyIds: left,
+        error: `Listener key is still live (keyId ${left.join(", ")}): could not reach Unpaged to revoke it. Try again or revoke it in Unpaged.`,
+      };
     }
     return { ok: true, revoked: true };
   }

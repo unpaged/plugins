@@ -64,10 +64,9 @@ function resolveCopilotCliCandidate({ env = process.env, homeDir = homedir(), pl
   return "copilot";
 }
 
-function runCopilotPluginUpdate({ env = process.env, homeDir = homedir(), platform = process.platform } = {}) {
+function execCopilotCliStep(candidate, args, { env = process.env, platform = process.platform } = {}) {
   return new Promise((resolvePromise) => {
-    const candidate = resolveCopilotCliCandidate({ env, homeDir, platform });
-    const plan = buildCliSpawnPlan(candidate, ["plugin", "update", "unpaged@unpaged"], {
+    const plan = buildCliSpawnPlan(candidate, args, {
       cwd: tmpdir(),
       env,
       platform,
@@ -75,6 +74,7 @@ function runCopilotPluginUpdate({ env = process.env, homeDir = homedir(), platfo
     if (plan.notFound) {
       resolvePromise({
         ok: false,
+        notFound: true,
         error: 'Copilot CLI not found on PATH. Run "/plugin update unpaged@unpaged" in Copilot chat.',
       });
       return;
@@ -101,6 +101,7 @@ function runCopilotPluginUpdate({ env = process.env, homeDir = homedir(), platfo
           if (error.code === "ENOENT") {
             resolvePromise({
               ok: false,
+              notFound: true,
               error: 'Copilot CLI not found on PATH. Run "/plugin update unpaged@unpaged" in Copilot chat.',
             });
             return;
@@ -114,6 +115,28 @@ function runCopilotPluginUpdate({ env = process.env, homeDir = homedir(), platfo
       }
     );
   });
+}
+
+async function runCopilotPluginUpdate({ env = process.env, homeDir = homedir(), platform = process.platform } = {}) {
+  const candidate = resolveCopilotCliCandidate({ env, homeDir, platform });
+  const steps = [
+    {
+      args: ["plugin", "marketplace", "update", "unpaged"],
+      fallbackArgs: ["plugin", "marketplace", "add", "unpaged/plugins"],
+    },
+    {
+      args: ["plugin", "update", "unpaged@unpaged"],
+      fallbackArgs: ["plugin", "install", "unpaged@unpaged"],
+    },
+  ];
+  for (const step of steps) {
+    let res = await execCopilotCliStep(candidate, step.args, { env, platform });
+    if (!res.ok && !res.notFound && step.fallbackArgs) {
+      res = await execCopilotCliStep(candidate, step.fallbackArgs, { env, platform });
+    }
+    if (!res.ok) return res;
+  }
+  return { ok: true };
 }
 
 let session = null;

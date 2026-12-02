@@ -20,6 +20,28 @@ const PANEL_CSP =
   "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'";
 const FORBIDDEN_UPDATE_PARAMS = ["url", "command", "cmd", "args", "argv", "target", "package"];
 
+function summarizeUnrevokedStops(stopResults) {
+  const entries = [];
+  for (const item of stopResults) {
+    if (!item || !Array.isArray(item.left) || item.left.length === 0) continue;
+    entries.push({
+      documentId: item.documentId || null,
+      title: item.title || item.documentId || "canvas",
+      keyIds: item.left,
+      denied: Array.isArray(item.denied) ? item.denied : [],
+    });
+  }
+  if (entries.length === 0) return { unrevoked: [], warning: null };
+  const parts = entries.map((entry) => {
+    const denied = entry.denied.length > 0;
+    const action = denied
+      ? "permission rules deny revoking it; revoke it in Unpaged or lift that rule"
+      : `ask Copilot to stop listening to ${entry.title} or revoke it in Unpaged`;
+    return `${entry.title}: listener stopped, but key ${entry.keyIds.join(", ")} is still live (${action}).`;
+  });
+  return { unrevoked: entries, warning: parts.join(" ") };
+}
+
 function sendJson(res, status, payload, { closeAfter = false, req = null } = {}) {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
@@ -239,18 +261,25 @@ export function createCopilotPanelServer({
           return;
         }
         case "/api/listen/stop": {
+          let stopResults = [];
           if (body.all === true) {
-            await controller.stopAll();
+            stopResults = await controller.stopAll();
           } else {
             const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
             if (!isDocumentId(documentId)) {
               sendJson(res, 400, { error: "Invalid documentId" });
               return;
             }
-            await controller.stop(documentId, { dismissOnly: body.dismiss === true });
+            const resStop = await controller.stop(documentId, { dismissOnly: body.dismiss === true });
+            stopResults = [{ documentId, ...resStop }];
           }
+          const { unrevoked, warning } = summarizeUnrevokedStops(stopResults);
           const snapshot = await controller.getPanelSnapshot();
-          sendJson(res, 200, { ok: true, snapshot });
+          sendJson(res, 200, {
+            ok: true,
+            ...(unrevoked.length > 0 ? { unrevoked, warning } : {}),
+            snapshot,
+          });
           return;
         }
         case "/api/listen/revoke": {
@@ -261,6 +290,11 @@ export function createCopilotPanelServer({
           }
           const result = await controller.revokeStored(documentId);
           const snapshot = await controller.getPanelSnapshot();
+          if (result?.ok === false) {
+            const status = Array.isArray(result.denied) && result.denied.length > 0 ? 403 : 500;
+            sendJson(res, status, { ...result, snapshot });
+            return;
+          }
           sendJson(res, 200, { ...result, snapshot });
           return;
         }
