@@ -24,14 +24,18 @@ npx unpaged-cli logout
 ### Options
 
 - `--only claude,antigravity,codex,copilot` — target specific coding agents
-- `-y, --yes` — skip the confirmation prompt
+- `--local-dir <path>` — folder for local `.unpaged` whiteboards (when Local files are active on your account)
+- `--no-local` — skip local whiteboards setup during `install` or `update`
+- `-y, --yes` — skip interactive confirmation prompts
 - `--no-browser` — print the authorization URL instead of opening a browser (for SSH/remote sessions)
 - `--force-login` — start a fresh browser sign-in even if already signed in
 - `--json` — print machine-readable JSON for `status`
 
-## How shared sign-in works
+## How shared sign-in and local whiteboards work
 
-`npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards all tool calls to `https://mcp.unpaged.io/mcp`.
+`npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards online whiteboard tool calls to `https://mcp.unpaged.io/mcp`.
+
+If **Local files** are enabled on your Unpaged account, `npx unpaged-cli` automatically lets you confirm or choose one folder for local `.unpaged` whiteboards, downloads the local whiteboards helper from Unpaged into `~/.unpaged/local-server/`, and stores a signed 12-hour offline pass at `~/.unpaged/local-pass.json` (mode `0600`). Accounts without Local files see no local prompts or downloads. Through the same single Unpaged MCP connection, online whiteboards stay the default and asking your agent for a local whiteboard saves `.unpaged` files directly into your chosen folder without uploading their content to Unpaged; open them in Unpaged from **Local files → Open file**. While online, the helper refreshes the 12-hour pass quietly; if you go offline it keeps working until the pass expires, and if access ends or you run `npx unpaged-cli logout`, your `.unpaged` files stay untouched on disk.
 
 Requires Node.js 22+ (Node.js 24+ on macOS or Linux for the Codex preview plugin). Behind a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional `NODE_EXTRA_CA_CERTS`), use Node.js 22.21+ or 24.5+ — `unpaged-cli` and every bundled MCP bridge enable `NODE_USE_ENV_PROXY=1` automatically.
 

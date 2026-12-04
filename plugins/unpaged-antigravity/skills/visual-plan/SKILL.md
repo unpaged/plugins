@@ -17,7 +17,11 @@ Resolve what to render, in this order:
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin (`mcp_config.json`, backed by the shared-login local bridge). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `document_create` on server `unpaged`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (free Unpaged account works) and re-run `visual-plan` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to ASCII art, Mermaid in chat, or a local file.
+The `unpaged` MCP server ships with this plugin (`mcp_config.json`, backed by the shared-login local bridge). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `document_create` on server `unpaged`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (free Unpaged account works) and re-run `visual-plan` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to ASCII art, Mermaid in chat, or a Markdown file.
+
+## Local whiteboards (only when asked)
+
+Online whiteboards are the default. Only when the user asks for a **local** visual plan (an offline `.unpaged` file): call `document_create` with `local: true` (omit `folderId`), inspect canvases with `node_picture` (skip `document_picture`), and skip cloud-only steps (`document_join_link`, PR previews, `plans.mjs record`, and `@agent` listeners). Reply with the `.unpaged` file name and folder, noting that clicking **Open file** in **Local files** once adds it to **Recent files** where later edits merge live.
 
 ## Mocks (only when they already exist)
 

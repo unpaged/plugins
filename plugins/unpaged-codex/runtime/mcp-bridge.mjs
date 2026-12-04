@@ -362,13 +362,19 @@ function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST
     });
 
     initPromise = (async () => {
-      const handshakeParams = isPlainObject(initParams)
-        ? initParams
-        : {
-            protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.at(-1),
-            capabilities: {},
-            clientInfo: { name: "unpaged-bridge", version: BRIDGE_VERSION },
-          };
+      const handshakeParams = {
+        protocolVersion:
+          typeof initParams?.protocolVersion === "string" && initParams.protocolVersion
+            ? initParams.protocolVersion
+            : SUPPORTED_PROTOCOL_VERSIONS.at(-1),
+        capabilities: isPlainObject(initParams?.capabilities) ? initParams.capabilities : {},
+        clientInfo:
+          isPlainObject(initParams?.clientInfo) &&
+          typeof initParams.clientInfo.name === "string" &&
+          typeof initParams.clientInfo.version === "string"
+            ? initParams.clientInfo
+            : { name: "unpaged-bridge", version: BRIDGE_VERSION },
+      };
       const initReply = await rawRequest("initialize", handshakeParams);
       if (initReply?.error) {
         throw new Error(initReply.error.message || "Local whiteboards helper rejected initialize.");

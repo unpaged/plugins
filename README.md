@@ -14,7 +14,7 @@ Install Unpaged across Claude Code, Google Antigravity, OpenAI Codex, and GitHub
 npx unpaged-cli
 ```
 
-It signs you in once (storing the credential privately at `~/.unpaged/auth.json`, mode `0600`), detects which coding agents are installed, and installs the Unpaged plugin into each one using each tool's official CLI. Update every installed Unpaged plugin anytime without signing in again:
+It signs you in once (storing the credential privately at `~/.unpaged/auth.json`, mode `0600`), detects which coding agents are installed, and installs the Unpaged plugin into each one using each tool's official CLI. If **Local files** are enabled on your Unpaged account, `npx unpaged-cli` also lets you pick one folder for offline `.unpaged` whiteboards and sets up the local helper automatically through the same single Unpaged MCP connection (ask any coding agent for a local whiteboard, then open it from **Local files → Open file** in Unpaged; accounts without Local files see no local prompts). Update every installed Unpaged plugin anytime without signing in again:
 
 ```sh
 npx unpaged-cli update

@@ -34,6 +34,14 @@ does not silently synchronize repository files or grant implementation authority
 
 Honor the user's explicit folder choice when calling `document_create`:
 
+- If the user explicitly asks for a **local** visual plan (an offline `.unpaged`
+  file), pass `local: true` to `document_create` and omit both `folderId` and
+  `folder`. Follow-up edits and `node_picture` route offline automatically by
+  `documentId`. Skip `document_picture`, PR invite links, and comment-listener
+  setup (`review-plan` / `agent_listener_key_create`), and reply with the
+  `.unpaged` file name and folder, noting that opening it once in Unpaged's
+  **Local files → Open file** adds it to **Recent files** where later edits
+  merge live.
 - An existing folder ID uses `folderId`. A supplied name uses `folder`; resolve
   ambiguity with `folder_list` when needed. Supply only one of these parameters.
 - An explicit Unfiled choice omits both parameters on creation.

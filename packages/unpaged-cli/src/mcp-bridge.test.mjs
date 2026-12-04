@@ -795,6 +795,10 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
+    if (!msg.params || typeof msg.params.capabilities !== "object" || !msg.params.clientInfo?.name || !msg.params.clientInfo?.version) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "missing capabilities or clientInfo" } });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id: msg.id,
