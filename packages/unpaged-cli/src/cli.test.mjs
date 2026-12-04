@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import {
   AUTH_SCHEMA_VERSION,
   buildProxyReexecEnv,
@@ -15,6 +17,18 @@ import {
   writeAuthRecord,
 } from "./auth-store.mjs";
 import { CLI_VERSION, parseCliArgs, runCli } from "./cli.mjs";
+import {
+  LOCAL_MCP_PACKAGE_PATH,
+  LOCAL_MCP_PACKAGE_SHA256_HEADER,
+  LOCAL_MCP_PACKAGE_VERSION_HEADER,
+  LOCAL_MCP_PASS_PATH,
+  LOCAL_MCP_STATUS_PATH,
+  localPaths,
+  readLocalConfig,
+  readLocalPass,
+  writeLocalConfig,
+  writeLocalPass,
+} from "./local-store.mjs";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN_PATH = fileURLToPath(new URL("../bin/unpaged-cli.mjs", import.meta.url));
@@ -70,12 +84,26 @@ describe("cli argument parsing and version sync", () => {
   it("parses default install, subcommands, and flags", () => {
     assert.deepEqual(parseCliArgs([]), {
       command: "install",
-      options: { yes: false, noBrowser: false, forceLogin: false, json: false, help: false, version: false, only: null },
+      options: {
+        yes: false,
+        noBrowser: false,
+        forceLogin: false,
+        json: false,
+        help: false,
+        version: false,
+        only: null,
+        localDir: null,
+        noLocal: false,
+      },
     });
-    const parsed = parseCliArgs(["update", "--only=claude,agy", "-y"]);
+    const parsed = parseCliArgs(["update", "--only=claude,agy", "-y", "--local-dir", "~/Boards"]);
     assert.equal(parsed.command, "update");
     assert.equal(parsed.options.yes, true);
+    assert.equal(parsed.options.localDir, "~/Boards");
     assert.deepEqual(parsed.options.only, ["claude", "antigravity"]);
+    assert.equal(parseCliArgs(["--no-local"]).options.noLocal, true);
+    assert.equal(parseCliArgs(["--local-dir=/tmp/boards"]).options.localDir, "/tmp/boards");
+    assert.throws(() => parseCliArgs(["--local-dir"]), /--local-dir requires/);
     assert.throws(() => parseCliArgs(["unknown-cmd"]), /Unknown command/);
     assert.throws(() => parseCliArgs(["--bogus"]), /Unknown option/);
   });
@@ -158,6 +186,7 @@ describe("runCli flows", () => {
         homeDir,
         nodeMajor: 24,
         platform: "darwin",
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
         loginImpl: async () => {
           loginCalls++;
           throw new Error("should not call login during update");
@@ -265,6 +294,240 @@ describe("runCli flows", () => {
       assert.equal(code, 1);
       assert.match(io.getOut(), /Updated Unpaged plugin for Claude Code/);
       assert.match(io.getErr(), /Skipped GitHub Copilot/);
+    });
+  });
+
+  it("sets up local whiteboards automatically when account is permitted, skips silently when unpermitted, updates on SHA change, and clears pass on lapse or logout without touching user files", async () => {
+    const buildTar = (name, text) => {
+      const body = Buffer.from(text, "utf8");
+      const header = Buffer.alloc(512, 0);
+      header.write(name, 0, Math.min(100, name.length), "utf8");
+      header.write("0000755\0", 100, 8, "ascii");
+      header.write("0000000\0", 108, 8, "ascii");
+      header.write("0000000\0", 116, 8, "ascii");
+      header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+      header.write("00000000000\0", 136, 12, "ascii");
+      header.fill(0x20, 148, 156);
+      header.write("0", 156, 1, "ascii");
+      header.write("ustar\0", 257, 6, "ascii");
+      header.write("00", 263, 2, "ascii");
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+      const pad = (512 - (body.length % 512)) % 512;
+      return Buffer.concat([header, body, Buffer.alloc(pad, 0)]);
+    };
+    const makeArchive = (version) =>
+      gzipSync(
+        Buffer.concat([
+          buildTar("package/index.js", `// local-server ${version}\n`),
+          buildTar("package/package.json", JSON.stringify({ name: "unpaged-mcp-local", version })),
+          Buffer.alloc(1024, 0),
+        ]),
+      );
+
+    await withTempHome(async (homeDir) => {
+      const nowMs = 1_800_000_000_000;
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "https://mcp.unpaged.io",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          revocationEndpoint: "https://mcp.unpaged.io/revoke",
+          clientId: "cli-1",
+          accessToken: "tok",
+          refreshToken: "ref",
+          expiresAt: nowMs + 3600_000,
+        },
+        { homeDir },
+      );
+
+      const claudeOnly = async () => [
+        { id: "claude", label: "Claude Code", detected: true, supported: true, unsupportedReason: null, binaryPath: "/bin/claude", installed: true, version: "1.24.0" },
+      ];
+      const okAgent = async (agent, action) => ({ id: agent.id, label: agent.label, action, ok: true, postInstallNote: null });
+
+      // 1. Unpermitted user -> zero local prompts, zero local output, no local.json created
+      const unpermIo = makeIo();
+      let prompted = false;
+      const unpermCode = await runCli([], {
+        stdout: unpermIo.stdout,
+        stderr: unpermIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        confirmPrompt: async (q) => {
+          if (/Local whiteboards/i.test(q)) prompted = true;
+          return "y";
+        },
+      });
+      assert.equal(unpermCode, 0);
+      assert.equal(prompted, false);
+      assert.doesNotMatch(unpermIo.getOut(), /Local whiteboards/);
+      assert.equal(await readLocalConfig({ homeDir }), null);
+
+      // 2. Permitted first run -> prompts for folder, downloads archive, verifies SHA, saves pass & config
+      const archiveV1 = makeArchive("0.1.0");
+      const shaV1 = createHash("sha256").update(archiveV1).digest("hex");
+      const chosenFolder = join(homeDir, "MyBoards");
+      let archiveDownloads = 0;
+
+      const makePermittedFetch = (version, archiveBuf, sha) => async (url) => {
+        const href = String(url);
+        if (href.endsWith(LOCAL_MCP_STATUS_PATH)) {
+          return new Response(
+            JSON.stringify({ allowed: true, packageVersion: version, packageSha256: sha, packageBytes: archiveBuf.length }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (href.endsWith(LOCAL_MCP_PACKAGE_PATH)) {
+          archiveDownloads++;
+          return new Response(archiveBuf, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/gzip",
+              [LOCAL_MCP_PACKAGE_VERSION_HEADER]: version,
+              [LOCAL_MCP_PACKAGE_SHA256_HEADER]: sha,
+            },
+          });
+        }
+        if (href.endsWith(LOCAL_MCP_PASS_PATH)) {
+          return new Response(
+            JSON.stringify({ pass: `pass-${version}.sig`, expiresAt: nowMs + 12 * 3600_000, packageVersion: version, packageSha256: sha }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`unexpected fetch ${href}`);
+      };
+
+      const firstIo = makeIo();
+      const firstCode = await runCli([], {
+        stdout: firstIo.stdout,
+        stderr: firstIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.1.0", archiveV1, shaV1),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+        confirmPrompt: async (q) => (/Local whiteboards/i.test(q) ? "~/MyBoards" : "y"),
+      });
+      assert.equal(firstCode, 0);
+      assert.equal(archiveDownloads, 1);
+      assert.match(firstIo.getOut(), /Local whiteboards ready in ~\/MyBoards/);
+      assert.match(firstIo.getOut(), /Local files -> Open file/);
+      assert.equal((await stat(chosenFolder)).isDirectory(), true);
+      const cfg1 = await readLocalConfig({ homeDir });
+      assert.equal(cfg1.workspaceDir, chosenFolder);
+      assert.equal(cfg1.packageSha256, shaV1);
+      assert.equal((await readLocalPass({ homeDir })).pass, "pass-0.1.0.sig");
+
+      // Drop a real user whiteboard in chosenFolder to verify we NEVER touch it
+      const userBoard = join(chosenFolder, "Architecture.unpaged");
+      await writeFile(userBoard, "keep-me-forever", "utf8");
+
+      // 3. Re-run with same SHA -> keeps folder on Enter, skips re-download
+      const rerunIo = makeIo();
+      const rerunCode = await runCli([], {
+        stdout: rerunIo.stdout,
+        stderr: rerunIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.1.0", archiveV1, shaV1),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+        confirmPrompt: async (q) => (/Local whiteboards/i.test(q) ? "" : "y"),
+      });
+      assert.equal(rerunCode, 0);
+      assert.equal(archiveDownloads, 1, "unchanged SHA should not re-download archive");
+      assert.equal((await readLocalConfig({ homeDir })).workspaceDir, chosenFolder);
+
+      // 4. `update` when server ships a new SHA -> downloads v0.2.0 and upgrades local-server
+      const archiveV2 = makeArchive("0.2.0");
+      const shaV2 = createHash("sha256").update(archiveV2).digest("hex");
+      const updIo = makeIo();
+      const updCode = await runCli(["update", "--yes"], {
+        stdout: updIo.stdout,
+        stderr: updIo.stderr,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.2.0", archiveV2, shaV2),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+      });
+      assert.equal(updCode, 0);
+      assert.equal(archiveDownloads, 2);
+      assert.equal((await readLocalConfig({ homeDir })).packageVersion, "0.2.0");
+      assert.match(await readFile(localPaths(homeDir).serverEntry, "utf8"), /0\.2\.0/);
+
+      // 5. `status` (human and --json) reports local folder and valid pass
+      const stJsonIo = makeIo();
+      assert.equal(
+        await runCli(["status", "--json"], {
+          stdout: stJsonIo.stdout,
+          stderr: stJsonIo.stderr,
+          homeDir,
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      const stJson = JSON.parse(stJsonIo.getOut());
+      assert.equal(stJson.local.configured, true);
+      assert.equal(stJson.local.workspaceDir, chosenFolder);
+      assert.equal(stJson.local.serverInstalled, true);
+      assert.equal(stJson.local.passStatus, "valid");
+
+      const stHumanIo = makeIo();
+      assert.equal(
+        await runCli(["status"], {
+          stdout: stHumanIo.stdout,
+          stderr: stHumanIo.stderr,
+          homeDir,
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      assert.match(stHumanIo.getOut(), /Local whiteboards: ready in ~\/MyBoards/);
+
+      // 6. Lapsed permission on `update` drops pass but leaves user's .unpaged files untouched
+      const lapsedIo = makeIo();
+      const lapsedCode = await runCli(["update", "--yes"], {
+        stdout: lapsedIo.stdout,
+        stderr: lapsedIo.stderr,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+      });
+      assert.equal(lapsedCode, 0);
+      assert.equal(await readLocalPass({ homeDir }), null);
+      assert.match(lapsedIo.getOut(), /left untouched/);
+      assert.equal(await readFile(userBoard, "utf8"), "keep-me-forever");
+
+      // 7. `logout` clears pass and leaves user's whiteboards untouched
+      await writeLocalPass({ pass: "temp.sig", expiresAt: nowMs + 3600_000 }, { homeDir, now: () => nowMs });
+      const logoutIo = makeIo();
+      assert.equal(
+        await runCli(["logout"], {
+          stdout: logoutIo.stdout,
+          stderr: logoutIo.stderr,
+          homeDir,
+          logoutImpl: async () => ({ hadAuth: true, revokedOnServer: true }),
+        }),
+        0,
+      );
+      assert.equal(await readLocalPass({ homeDir }), null);
+      assert.equal(await readFile(userBoard, "utf8"), "keep-me-forever");
     });
   });
 });
