@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,6 +16,13 @@ import {
   authPaths,
   writeAuthRecord,
 } from "./auth-store.mjs";
+import {
+  LOCAL_MCP_PASS_PATH,
+  localPaths,
+  readLocalPass,
+  writeLocalConfig,
+  writeLocalPass,
+} from "./local-store.mjs";
 import {
   LOGIN_REQUIRED_MESSAGE,
   STANDBY_LOGIN_TOOL,
@@ -752,5 +759,448 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       proxyServer.closeAllConnections?.();
       await new Promise((resolve) => proxyServer.close(resolve));
     }
+  });
+});
+
+async function writeFakeLocalServer(homeDir) {
+  const { serverDir, serverEntry } = localPaths(homeDir);
+  await mkdir(serverDir, { recursive: true });
+  const script = `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+const wsIdx = args.indexOf("--workspace");
+const passIdx = args.indexOf("--pass-file");
+const workspace = wsIdx >= 0 ? args[wsIdx + 1] : "";
+const passFile = passIdx >= 0 ? args[passIdx + 1] : "";
+const docs = new Map([["local-existing-1", { id: "local-existing-1", title: "Existing Local", file: "Existing Local.unpaged" }]]);
+let counter = 1;
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function readPass() {
+  try {
+    const raw = JSON.parse(readFileSync(passFile, "utf8"));
+    return raw.pass || "";
+  } catch {
+    return "";
+  }
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion || "2025-03-26",
+        capabilities: { tools: {}, resources: {} },
+        serverInfo: { name: "unpaged-local-fake", version: "0.1.0" },
+      },
+    });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create local doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List local docs", inputSchema: { type: "object", properties: {} } },
+          { name: "element_create", description: "Create shape", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "resources/read") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { contents: [{ uri: msg.params.uri, text: JSON.stringify({ workspace, pass: readPass() }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const { name, arguments: a = {} } = msg.params || {};
+    if (name === "document_create") {
+      const id = "local-doc-" + counter++;
+      const doc = { id, title: a.title, rootNodeId: "root-" + id, file: a.title + ".unpaged", receivedKeys: Object.keys(a).sort(), workspace, passSeen: readPass() };
+      docs.set(id, doc);
+      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(doc) }] } });
+      return;
+    }
+    if (name === "document_list") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ documents: [...docs.values()], skippedFiles: { locked: [], unreadable: [], duplicates: [] }, workspace }) }] },
+      });
+      return;
+    }
+    if (name === "document_get") {
+      const doc = docs.get(a.documentId);
+      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ ...doc, workspace }) }] } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ localTool: name, args: a, workspace, passSeen: readPass() }) }] },
+    });
+  }
+});
+`;
+  await writeFile(serverEntry, script, { mode: 0o700 });
+  return serverEntry;
+}
+
+describe("mcp-bridge unified web + local routing", () => {
+  it("keeps tools untouched when unconfigured and refuses local: true without touching cloud", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          emit: async (m) => emitted.push(m),
+        });
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        assert.equal(emitted[1].result.tools[0].inputSchema, undefined, "unconfigured tools/list should be unmodified");
+
+        const beforeCount = mock.requests.length;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Secret Local", local: true } },
+        });
+        assert.equal(emitted[2].result.isError, true);
+        assert.match(emitted[2].result.content[0].text, /not set up on this computer/);
+        assert.equal(mock.requests.length, beforeCount, "local: true must never fall through to cloud");
+        await bridge.shutdown();
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("routes local creates, edits, pictures, resources, and cache-miss IDs strictly offline, hard-blocks cloud-only tools on local IDs, and keeps web working in the same session", async () => {
+    let passMints = 0;
+    let passAllowed = true;
+    const nowRef = { value: 1_800_000_000_000 };
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web whiteboard.", inputSchema: { type: "object", properties: { title: { type: "string" }, folderId: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web whiteboards.", inputSchema: { type: "object", properties: {} } },
+                  { name: "image_import", description: "Import image.", inputSchema: { type: "object", properties: { documentId: { type: "string" }, url: { type: "string" } }, required: ["documentId", "url"] } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        if (rpc.method === "tools/call" && rpc.params?.name === "document_create") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ id: "web-doc-1", title: rpc.params.arguments?.title, hadLocalKey: Object.hasOwn(rpc.params.arguments ?? {}, "local") }) }] },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+
+    // Attach /local-mcp/pass handler via a wrapper fetchImpl so we observe pass refreshes too.
+    const fetchWithPass = async (url, init) => {
+      if (String(url).endsWith(LOCAL_MCP_PASS_PATH)) {
+        passMints++;
+        if (!passAllowed) {
+          return new Response(JSON.stringify({ error: "unavailable", reason: "unavailable" }), { status: 403 });
+        }
+        return new Response(
+          JSON.stringify({ pass: `refreshed-pass-${passMints}`, expiresAt: nowRef.value + 12 * 3600_000 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return globalThis.fetch(url, init);
+    };
+
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws1 = join(homeDir, "Boards1");
+        const ws2 = join(homeDir, "Boards2");
+        await mkdir(ws1, { recursive: true });
+        await mkdir(ws2, { recursive: true });
+        await writeFakeLocalServer(homeDir);
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: nowRef.value + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws1, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        // Seed pass with 2 hours remaining (<4h margin) to verify silent refresh on first local call
+        await writeLocalPass({ pass: "initial-pass", expiresAt: nowRef.value + 2 * 3600_000 }, { homeDir, now: () => nowRef.value });
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          fetchImpl: fetchWithPass,
+          now: () => nowRef.value,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+        assert.match(emitted[0].result.instructions, /local: true/);
+
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        const toolsByName = Object.fromEntries(emitted[1].result.tools.map((t) => [t.name, t]));
+        assert.equal(toolsByName.document_create.inputSchema.properties.local.type, "boolean");
+        assert.equal(toolsByName.document_list.inputSchema.properties.local.type, "boolean");
+        assert.equal(toolsByName.image_import.inputSchema.properties.fileName.type, "string");
+        assert.deepEqual(toolsByName.image_import.inputSchema.required, ["documentId"]);
+        assert.equal(toolsByName.element_create.inputSchema.properties.local, undefined);
+
+        const cloudRequestsBeforeLocal = mock.requests.length;
+
+        // 1. Create local whiteboard (strips local and folderId, refreshes pass silently)
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Private Architecture", local: true, folderId: "ignored-cloud-folder" } },
+        });
+        assert.equal(passMints, 1);
+        assert.equal((await readLocalPass({ homeDir })).pass, "refreshed-pass-1");
+        const createdLocal = JSON.parse(emitted[2].result.content[0].text);
+        assert.equal(createdLocal.id, "local-doc-1");
+        assert.equal(createdLocal.local, true);
+        assert.equal(createdLocal.folder, ws1);
+        assert.deepEqual(createdLocal.receivedKeys, ["title"]);
+        assert.equal(createdLocal.passSeen, "refreshed-pass-1");
+
+        // 2. Follow-up edits, image_import(fileName), and resources/read stay offline
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "element_create", arguments: { documentId: "local-doc-1", type: "rectangle" } },
+        });
+        assert.equal(JSON.parse(emitted[3].result.content[0].text).localTool, "element_create");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "image_import", arguments: { documentId: "local-doc-1", fileName: "diagram.png" } },
+        });
+        assert.equal(JSON.parse(emitted[4].result.content[0].text).localTool, "image_import");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "resources/read",
+          params: { uri: "unpaged://document/local-doc-1" },
+        });
+        assert.equal(JSON.parse(emitted[5].result.contents[0].text).workspace, ws1);
+
+        // 3. Hard-block cloud-only tools and web URL image_import on local ID
+        for (const [reqId, name, args] of [
+          [7, "document_share", { documentId: "local-doc-1" }],
+          [8, "document_join_link", { documentId: "local-doc-1" }],
+          [9, "comment_create", { documentId: "local-doc-1", text: "hi" }],
+          [10, "agent_listener_key_create", { documentId: "local-doc-1" }],
+          [11, "document_picture", { documentId: "local-doc-1" }],
+          [12, "image_import", { documentId: "local-doc-1", url: "https://example.com/a.png" }],
+        ]) {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: reqId, method: "tools/call", params: { name, arguments: args } });
+          const reply = emitted.at(-1);
+          assert.equal(reply.id, reqId);
+          assert.equal(reply.result.isError, true, `${name} must be refused on local document`);
+        }
+
+        // 4. Cache-miss discovery for an existing local file not created in this session
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "tools/call",
+          params: { name: "document_get", arguments: { documentId: "local-existing-1" } },
+        });
+        assert.equal(JSON.parse(emitted.at(-1).result.content[0].text).title, "Existing Local");
+
+        assert.equal(mock.requests.length, cloudRequestsBeforeLocal, "ZERO cloud HTTP calls may occur during local operations");
+
+        // 5. Web whiteboards still work in the same session (and strip local: false)
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 14,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Team Board", local: false } },
+        });
+        const createdWeb = JSON.parse(emitted.at(-1).result.content[0].text);
+        assert.equal(createdWeb.id, "web-doc-1");
+        assert.equal(createdWeb.hadLocalKey, false);
+
+        // 6. Changing workspaceDir in local.json restarts child against the new folder
+        await writeLocalConfig(
+          { workspaceDir: ws2, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 15,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(JSON.parse(emitted.at(-1).result.content[0].text).workspace, ws2);
+
+        // 7. Lapsed permission on refresh refuses local calls while leaving web whiteboards unaffected
+        passAllowed = false;
+        nowRef.value += 10 * 3600_000; // now < 4h left, triggers refresh -> 403 unavailable
+        const cloudBeforeRefusal = mock.requests.length;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 16,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Blocked Local", local: true } },
+        });
+        assert.equal(emitted.at(-1).result.isError, true);
+        assert.match(emitted.at(-1).result.content[0].text, /not active.*untouched/);
+        assert.equal(mock.requests.length, cloudBeforeRefusal, "refused local call must never fall through to cloud");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 17,
+          method: "tools/call",
+          params: { name: "element_create", arguments: { documentId: "web-doc-1" } },
+        });
+        assert.equal(emitted.at(-1).result.isError, undefined, "web whiteboard must still succeed when local pass is refused");
+
+        assert.equal(bridge.getState().localChildRunning, true);
+        } finally {
+          await bridge.shutdown();
+        }
+        assert.equal(bridge.getState().localChildRunning, false);
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("works completely offline from cold start while the 12-hour pass is valid, and fails closed once expired", async () => {
+    await withTempHome(async (homeDir) => {
+      const nowRef = { value: 1_800_000_000_000 };
+      const ws = join(homeDir, "OfflineBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir);
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "https://mcp.unpaged.io",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          revocationEndpoint: "https://mcp.unpaged.io/revoke",
+          clientId: "cli-1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+          expiresAt: nowRef.value + 3600_000,
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        { workspaceDir: ws, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+        { homeDir },
+      );
+      await writeLocalPass({ pass: "offline-valid-pass", expiresAt: nowRef.value + 6 * 3600_000 }, { homeDir, now: () => nowRef.value });
+
+      const offlineFetch = async () => {
+        throw new Error("ENETUNREACH");
+      };
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: offlineFetch,
+        now: () => nowRef.value,
+        emit: async (m) => emitted.push(m),
+      });
+
+      await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+      assert.match(emitted[0].result.instructions, /local: true/);
+
+      await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+      const toolNames = emitted[1].result.tools.map((t) => t.name);
+      assert.ok(toolNames.includes("document_create"));
+      assert.ok(toolNames.includes("document_list"));
+
+      await bridge.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "document_create", arguments: { title: "Flight Plan", local: true } },
+      });
+      assert.equal(JSON.parse(emitted[2].result.content[0].text).title, "Flight Plan");
+
+      // Advance past expiry -> offline call fails closed cleanly
+      nowRef.value += 7 * 3600_000;
+      await bridge.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "document_list", arguments: { local: true } },
+      });
+      assert.equal(emitted[3].result.isError, true);
+      assert.match(emitted[3].result.content[0].text, /12-hour offline pass.*expired.*untouched/);
+
+      await bridge.shutdown();
+    });
   });
 });

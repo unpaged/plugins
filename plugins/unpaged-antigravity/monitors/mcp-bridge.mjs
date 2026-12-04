@@ -10,8 +10,10 @@
 // run `npx unpaged-cli login` once in a terminal, then picks up the fresh login
 // automatically on the next call without restarting the agent.
 
+import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_MCP_URL,
@@ -21,6 +23,16 @@ import {
   readAuthRecord,
   reexecWithEnv,
 } from "./auth-store.mjs";
+import {
+  LOCAL_SERVER_ENTRY_NAME,
+  ensureLocalPassFresh,
+  formatDisplayPath,
+  isLocalPassValid,
+  isLocalServerInstalled,
+  localPaths,
+  readLocalConfig,
+  readLocalPass,
+} from "./local-store.mjs";
 
 export const BRIDGE_VERSION = "0.1.0";
 export const MAX_STDIN_MESSAGE_BYTES = 4 * 1024 * 1024;
@@ -53,6 +65,335 @@ export const STANDBY_LOGIN_TOOL = {
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const LOCAL_INDEX_TTL_MS = 5 * 1000;
+const LOCAL_CHILD_STOP_TIMEOUT_MS = 1000;
+
+/**
+ * Document-scoped tools implemented by the offline local MCP server. Any other
+ * tool invoked with a local document ID is hard-blocked so local IDs and
+ * content never leave this computer.
+ */
+export const LOCAL_CAPABLE_DOC_TOOLS = new Set([
+  "document_get",
+  "document_update",
+  "document_delete",
+  "node_create",
+  "node_create_with_id",
+  "node_create_with_elements",
+  "node_get",
+  "node_list",
+  "node_update",
+  "node_delete",
+  "element_create",
+  "element_get",
+  "element_list",
+  "element_update",
+  "element_delete",
+  "table_update_cell",
+  "table_append_row",
+  "checklist_toggle_item",
+  "batch_create_elements",
+  "batch_update_elements",
+  "batch_delete_elements",
+  "batch_reorder_elements",
+  "group_elements",
+  "ungroup_elements",
+  "node_picture",
+  "image_import",
+]);
+
+function localInstructionsSuffix(displayWorkspaceDir) {
+  return (
+    `\n\nLocal whiteboards: Online web whiteboards are the default. ` +
+    `When the user asks for a local whiteboard (an offline .unpaged file), pass \`local: true\` to \`document_create\` (omit \`folderId\`) or \`document_list\`. ` +
+    `Follow-up edits, \`node_picture\`, and \`image_import\` (\`fileName\`) on that document ID stay completely offline in ${displayWorkspaceDir} and are never uploaded to Unpaged cloud. ` +
+    `Cloud-only tools (sharing, join links, folders, templates, comments, listeners, \`document_picture\`) do not apply to local files.`
+  );
+}
+
+function parseFirstJsonTextContent(result) {
+  const firstText = Array.isArray(result?.content)
+    ? result.content.find((item) => item?.type === "text" && typeof item.text === "string")?.text
+    : null;
+  if (!firstText) return null;
+  try {
+    const parsed = JSON.parse(firstText);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function enrichLocalJsonResult(result, extraFields) {
+  if (!isPlainObject(result) || !Array.isArray(result.content)) return result;
+  const idx = result.content.findIndex((item) => item?.type === "text" && typeof item.text === "string");
+  if (idx < 0) return result;
+  try {
+    const parsed = JSON.parse(result.content[idx].text);
+    if (!isPlainObject(parsed)) return result;
+    const nextContent = [...result.content];
+    nextContent[idx] = {
+      ...nextContent[idx],
+      text: JSON.stringify({ ...parsed, ...extraFields }, null, 2),
+    };
+    return { ...result, content: nextContent };
+  } catch {
+    return result;
+  }
+}
+
+function augmentToolsForLocal(tools, displayWorkspaceDir) {
+  if (!Array.isArray(tools)) return tools;
+  return tools.map((tool) => {
+    if (!isPlainObject(tool)) return tool;
+    if (tool.name === "document_create") {
+      const schema = isPlainObject(tool.inputSchema) ? { ...tool.inputSchema } : { type: "object" };
+      const props = isPlainObject(schema.properties) ? { ...schema.properties } : {};
+      props.local = {
+        type: "boolean",
+        description: `Set to true to create an offline .unpaged file in your local whiteboards folder (${displayWorkspaceDir}) instead of an online whiteboard. Omit or set false for a regular web whiteboard.`,
+      };
+      return {
+        ...tool,
+        description: `${tool.description ?? ""} Pass local: true to save as an offline .unpaged file in ${displayWorkspaceDir} instead of on the web.`.trim(),
+        inputSchema: { ...schema, properties: props },
+      };
+    }
+    if (tool.name === "document_list") {
+      const schema = isPlainObject(tool.inputSchema) ? { ...tool.inputSchema } : { type: "object" };
+      const props = isPlainObject(schema.properties) ? { ...schema.properties } : {};
+      props.local = {
+        type: "boolean",
+        description: `Set to true to list offline .unpaged files in your local whiteboards folder (${displayWorkspaceDir}) instead of online whiteboards.`,
+      };
+      return {
+        ...tool,
+        description: `${tool.description ?? ""} Pass local: true to list offline .unpaged files in ${displayWorkspaceDir}.`.trim(),
+        inputSchema: { ...schema, properties: props },
+      };
+    }
+    if (tool.name === "image_import") {
+      const schema = isPlainObject(tool.inputSchema) ? { ...tool.inputSchema } : { type: "object" };
+      const props = isPlainObject(schema.properties) ? { ...schema.properties } : {};
+      if (!props.fileName) {
+        props.fileName = {
+          type: "string",
+          description: `For local whiteboards only: name of a picture file (.png, .jpg, .jpeg, .webp, .gif) at the top of ${displayWorkspaceDir}.`,
+        };
+      }
+      const required = Array.isArray(schema.required)
+        ? schema.required.filter((field) => field !== "url")
+        : schema.required;
+      return {
+        ...tool,
+        inputSchema: {
+          ...schema,
+          properties: props,
+          ...(required !== undefined ? { required } : {}),
+        },
+      };
+    }
+    return tool;
+  });
+}
+
+function extractDocumentIdFromResourceUri(uri) {
+  if (typeof uri !== "string") return null;
+  const match = uri.match(/^unpaged:\/\/document\/([^/?#]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  let child = null;
+  let runningKey = null;
+  let initPromise = null;
+  let nextInternalId = 1;
+  const pending = new Map();
+  let stdoutBuf = Buffer.alloc(0);
+  let stderrTail = "";
+
+  function failAllPending(error) {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    pending.clear();
+  }
+
+  function resetChild() {
+    child = null;
+    runningKey = null;
+    initPromise = null;
+    stdoutBuf = Buffer.alloc(0);
+  }
+
+  function sendRaw(payload) {
+    if (!child || !child.stdin || child.stdin.destroyed) {
+      throw new Error("Local whiteboards helper is not running.");
+    }
+    child.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  function rawRequest(method, params, timeoutMs = requestTimeoutMs) {
+    const internalId = `local-${nextInternalId++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(internalId);
+        reject(new Error(`Local whiteboards helper timed out on ${method}.`));
+      }, timeoutMs);
+      pending.set(internalId, { resolve, reject, timer });
+      try {
+        sendRaw({ jsonrpc: "2.0", id: internalId, method, ...(params !== undefined ? { params } : {}) });
+      } catch (error) {
+        clearTimeout(timer);
+        pending.delete(internalId);
+        reject(error);
+      }
+    });
+  }
+
+  async function stop() {
+    const active = child;
+    if (!active) return;
+    resetChild();
+    failAllPending(new Error("Local whiteboards helper stopped."));
+    try {
+      active.stdin?.end();
+    } catch {
+      // Ignore if stdin already closed.
+    }
+    await new Promise((resolve) => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(killTimer);
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          active.kill("SIGTERM");
+        } catch {
+          // Ignore if already exited.
+        }
+        done();
+      }, LOCAL_CHILD_STOP_TIMEOUT_MS);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+      active.once("exit", done);
+      if (active.exitCode !== null || active.signalCode !== null) {
+        done();
+      }
+    });
+  }
+
+  async function ensureReady({ serverEntry, workspaceDir, passFile, initParams }) {
+    if (!serverEntry || !workspaceDir || !passFile) {
+      throw new Error("Local whiteboards helper configuration is incomplete.");
+    }
+    const key = `${serverEntry}\0${workspaceDir}\0${passFile}`;
+    if (child && runningKey === key && initPromise) {
+      await initPromise;
+      return;
+    }
+    if (child && runningKey !== key) {
+      await stop();
+    }
+    if (initPromise && runningKey === key) {
+      await initPromise;
+      return;
+    }
+
+    stderrTail = "";
+    const spawned = spawnImpl(
+      process.execPath,
+      [serverEntry, "--workspace", workspaceDir, "--pass-file", passFile],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    child = spawned;
+    runningKey = key;
+
+    spawned.stdout?.on("data", (chunk) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBuf = Buffer.concat([stdoutBuf, bytes]);
+      while (true) {
+        const nl = stdoutBuf.indexOf(10);
+        if (nl < 0) break;
+        const line = stdoutBuf.subarray(0, nl).toString("utf8").trim();
+        stdoutBuf = stdoutBuf.subarray(nl + 1);
+        if (!line) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (isPlainObject(parsed) && Object.hasOwn(parsed, "id") && pending.has(parsed.id)) {
+          const entry = pending.get(parsed.id);
+          pending.delete(parsed.id);
+          clearTimeout(entry.timer);
+          entry.resolve(parsed);
+        }
+      }
+    });
+
+    spawned.stderr?.on("data", (chunk) => {
+      stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-2048);
+    });
+
+    spawned.on("error", (error) => {
+      if (child === spawned) resetChild();
+      failAllPending(error);
+    });
+
+    spawned.on("exit", (code, signal) => {
+      if (child === spawned) resetChild();
+      const reason = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
+      const detail = stderrTail.trim();
+      failAllPending(
+        new Error(
+          detail
+            ? `Local whiteboards helper exited (${reason}): ${detail.split("\n").slice(-2).join(" ")}`
+            : `Local whiteboards helper exited (${reason}).`,
+        ),
+      );
+    });
+
+    initPromise = (async () => {
+      const handshakeParams = isPlainObject(initParams)
+        ? initParams
+        : {
+            protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.at(-1),
+            capabilities: {},
+            clientInfo: { name: "unpaged-bridge", version: BRIDGE_VERSION },
+          };
+      const initReply = await rawRequest("initialize", handshakeParams);
+      if (initReply?.error) {
+        throw new Error(initReply.error.message || "Local whiteboards helper rejected initialize.");
+      }
+      sendRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
+    })();
+
+    try {
+      await initPromise;
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  }
+
+  return {
+    async call(config, method, params, initParams) {
+      await ensureReady({ ...config, initParams });
+      return rawRequest(method, params);
+    },
+    stop,
+    isRunning: () => Boolean(child),
+    getRunningKey: () => runningKey,
+  };
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -173,6 +514,7 @@ export function createMcpBridge({
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
   lockTimeoutMs = undefined,
+  spawnImpl = spawn,
   emit = async () => {},
 } = {}) {
   let sessionId = null;
@@ -181,6 +523,186 @@ export function createMcpBridge({
   let standbyMode = false;
   let lastInitializeParams = null;
   let reinitPromise = null;
+
+  const localChild = createLocalChildManager({ spawnImpl, requestTimeoutMs });
+  const localDocumentIds = new Set();
+  const cloudDocumentIds = new Set();
+  let lastLocalWorkspaceDir = null;
+  let localIndexSyncedAt = 0;
+
+  async function getActiveLocalEnv() {
+    const config = await readLocalConfig({ homeDir, allowLoopback }).catch(() => null);
+    if (!config) return null;
+    const installed = await isLocalServerInstalled({ homeDir, config });
+    if (!installed) return null;
+    const { passFile } = localPaths(homeDir);
+    const serverEntry = join(config.serverDir, LOCAL_SERVER_ENTRY_NAME);
+    if (lastLocalWorkspaceDir && lastLocalWorkspaceDir !== config.workspaceDir) {
+      localDocumentIds.clear();
+      localIndexSyncedAt = 0;
+    }
+    lastLocalWorkspaceDir = config.workspaceDir;
+    return {
+      config,
+      workspaceDir: config.workspaceDir,
+      serverEntry,
+      passFile,
+      displayWorkspaceDir: formatDisplayPath(config.workspaceDir, homeDir),
+    };
+  }
+
+  function passFailureMessage(outcome, localEnv) {
+    const folder = localEnv.displayWorkspaceDir;
+    if (outcome.status === "denied") {
+      if (outcome.reason === "unverified") {
+        return `Local files need a verified email address on your Unpaged account. Your existing .unpaged files in ${folder} are untouched.`;
+      }
+      if (outcome.reason === "unavailable") {
+        return `Local files are not active on your Unpaged account right now. Your existing .unpaged files in ${folder} are untouched.`;
+      }
+      return `Local files are not set up on the Unpaged server right now. Your existing .unpaged files in ${folder} are untouched.`;
+    }
+    if (outcome.status === "auth_required") {
+      return `Your Unpaged sign-in or 12-hour local pass has expired. Run \`npx unpaged-cli\` in a terminal to sign in and refresh it, then try again. Your existing .unpaged files in ${folder} are untouched.`;
+    }
+    return `Your 12-hour offline pass for local whiteboards has expired and Unpaged could not be reached online. Reconnect and try again (or run \`npx unpaged-cli\`). Your existing .unpaged files in ${folder} are untouched.`;
+  }
+
+  async function ensurePassForLocalCall(localEnv) {
+    const passOutcome = await ensureLocalPassFresh({
+      homeDir,
+      serverOrigin: localEnv.config.serverOrigin,
+      fetchImpl,
+      now,
+      allowLoopback,
+      ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
+    });
+    if (passOutcome.status === "ok") {
+      return { ok: true };
+    }
+    return { ok: false, message: passFailureMessage(passOutcome, localEnv) };
+  }
+
+  function recordLocalIdsFromList(result) {
+    const parsed = parseFirstJsonTextContent(result);
+    if (!parsed || !Array.isArray(parsed.documents)) return;
+    localDocumentIds.clear();
+    for (const doc of parsed.documents) {
+      if (typeof doc?.id === "string" && doc.id) {
+        localDocumentIds.add(doc.id);
+        cloudDocumentIds.delete(doc.id);
+      }
+    }
+    localIndexSyncedAt = now();
+  }
+
+  function recordCloudIdsFromReply(toolName, result) {
+    if (result?.isError) return;
+    const parsed = parseFirstJsonTextContent(result);
+    if (!parsed) return;
+    if (toolName === "document_create" && typeof parsed.id === "string" && parsed.id) {
+      cloudDocumentIds.add(parsed.id);
+      localDocumentIds.delete(parsed.id);
+    } else if (toolName === "document_list" && Array.isArray(parsed.documents)) {
+      for (const doc of parsed.documents) {
+        if (typeof doc?.id === "string" && doc.id) {
+          cloudDocumentIds.add(doc.id);
+          localDocumentIds.delete(doc.id);
+        }
+      }
+    }
+  }
+
+  async function isLocalDocumentId(documentId, localEnv) {
+    if (!localEnv || typeof documentId !== "string" || !documentId) return false;
+    if (localDocumentIds.has(documentId)) return true;
+    if (cloudDocumentIds.has(documentId)) return false;
+    if (now() - localIndexSyncedAt < LOCAL_INDEX_TTL_MS && localIndexSyncedAt > 0) {
+      return false;
+    }
+    // Cache miss: ask the local child for its folder listing so pasted local IDs
+    // in a fresh agent session still route strictly offline. If local pass is
+    // expired/missing, silently return false so online web documents still work.
+    const onDisk = await readLocalPass({ homeDir }).catch(() => null);
+    if (!isLocalPassValid(onDisk, now())) {
+      return false;
+    }
+    try {
+      const reply = await localChild.call(
+        localEnv,
+        "tools/call",
+        { name: "document_list", arguments: {} },
+        lastInitializeParams,
+      );
+      if (reply?.result && !reply.result.isError) {
+        recordLocalIdsFromList(reply.result);
+      }
+    } catch {
+      return false;
+    }
+    return localDocumentIds.has(documentId);
+  }
+
+  async function invokeLocalTool(message, localEnv, toolName, toolArgs) {
+    const passCheck = await ensurePassForLocalCall(localEnv);
+    if (!passCheck.ok) {
+      if (hasId(message)) {
+        await emit(makeToolErrorResult(message.id, passCheck.message));
+      }
+      return;
+    }
+
+    let reply;
+    try {
+      reply = await localChild.call(
+        localEnv,
+        "tools/call",
+        { name: toolName, arguments: toolArgs },
+        lastInitializeParams,
+      );
+    } catch (error) {
+      if (hasId(message)) {
+        await emit(
+          makeToolErrorResult(
+            message.id,
+            `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!hasId(message)) return;
+    if (reply?.error) {
+      await emit(makeJsonRpcError(message.id, reply.error.code ?? -32000, reply.error.message ?? "Local tool error"));
+      return;
+    }
+
+    let result = reply?.result ?? { content: [] };
+    if (!result.isError) {
+      if (toolName === "document_create") {
+        const parsed = parseFirstJsonTextContent(result);
+        if (typeof parsed?.id === "string" && parsed.id) {
+          localDocumentIds.add(parsed.id);
+          cloudDocumentIds.delete(parsed.id);
+        }
+        result = enrichLocalJsonResult(result, {
+          local: true,
+          folder: localEnv.config.workspaceDir,
+        });
+      } else if (toolName === "document_list") {
+        recordLocalIdsFromList(result);
+        result = enrichLocalJsonResult(result, {
+          local: true,
+          folder: localEnv.config.workspaceDir,
+        });
+      } else if (toolName === "document_delete" && typeof toolArgs?.documentId === "string") {
+        localDocumentIds.delete(toolArgs.documentId);
+      }
+    }
+
+    await emit({ jsonrpc: "2.0", id: message.id, result });
+  }
 
   function resetRemoteSession() {
     sessionId = null;
@@ -406,19 +928,27 @@ export function createMcpBridge({
     }
   }
 
-  function decorateInitializeResult(result) {
+  function decorateInitializeResult(result, localEnv = null) {
     const base = isPlainObject(result) ? { ...result } : {};
     const capabilities = isPlainObject(base.capabilities) ? { ...base.capabilities } : {};
     const toolsCap = isPlainObject(capabilities.tools) ? { ...capabilities.tools } : {};
     capabilities.tools = { ...toolsCap, listChanged: true };
-    return { ...base, capabilities };
+    const decorated = { ...base, capabilities };
+    if (localEnv) {
+      const existingInstructions = typeof decorated.instructions === "string" ? decorated.instructions : "";
+      decorated.instructions = `${existingInstructions}${localInstructionsSuffix(localEnv.displayWorkspaceDir)}`.trim();
+    }
+    return decorated;
   }
 
-  function standbyInitializeResult(params) {
+  function standbyInitializeResult(params, localEnv = null) {
     const requestedVersion = params?.protocolVersion;
     const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
       ? requestedVersion
       : SUPPORTED_PROTOCOL_VERSIONS.at(-1);
+    const instructions = localEnv
+      ? `${STANDBY_INSTRUCTIONS}${localInstructionsSuffix(localEnv.displayWorkspaceDir)}`
+      : STANDBY_INSTRUCTIONS;
     return {
       protocolVersion,
       capabilities: {
@@ -429,7 +959,7 @@ export function createMcpBridge({
         name: "unpaged-bridge",
         version: BRIDGE_VERSION,
       },
-      instructions: STANDBY_INSTRUCTIONS,
+      instructions,
     };
   }
 
@@ -452,7 +982,7 @@ export function createMcpBridge({
     await emit(makeJsonRpcError(message.id, -32000, text));
   }
 
-  async function forwardWithSessionRetry(message) {
+  async function forwardWithSessionRetry(message, transformOutMessage = null) {
     const sessionState = await ensureRemoteSession();
     if (sessionState.kind === "auth_required") {
       await replyAuthRequired(message);
@@ -518,7 +1048,15 @@ export function createMcpBridge({
     }
 
     for (const outMessage of sent.response.messages) {
-      await emit(outMessage);
+      if (
+        message.method === "tools/call" &&
+        outMessage.id === message.id &&
+        isPlainObject(outMessage.result)
+      ) {
+        recordCloudIdsFromReply(message.params?.name, outMessage.result);
+      }
+      const finalMessage = transformOutMessage ? transformOutMessage(outMessage) : outMessage;
+      await emit(finalMessage);
     }
   }
 
@@ -542,6 +1080,7 @@ export function createMcpBridge({
     if (method === "initialize") {
       lastInitializeParams = isPlainObject(params) ? params : {};
       resetRemoteSession();
+      const localEnv = await getActiveLocalEnv();
 
       const sent = await sendAuthorized(message, { useSessionId: false });
       if (sent.kind === "http" && sent.response.status >= 200 && sent.response.status < 300) {
@@ -551,7 +1090,7 @@ export function createMcpBridge({
         standbyMode = false;
         const reply = sent.response.messages.find((m) => m.id === id);
         if (reply && isPlainObject(reply.result)) {
-          await emit({ ...reply, result: decorateInitializeResult(reply.result) });
+          await emit({ ...reply, result: decorateInitializeResult(reply.result, localEnv) });
           for (const extra of sent.response.messages) {
             if (extra !== reply) await emit(extra);
           }
@@ -566,16 +1105,17 @@ export function createMcpBridge({
       if (sent.kind === "auth_required") {
         standbyMode = true;
         if (hasId(message)) {
-          await emit({ jsonrpc: "2.0", id, result: standbyInitializeResult(params) });
+          await emit({ jsonrpc: "2.0", id, result: standbyInitializeResult(params, localEnv) });
         }
         return;
       }
 
       // Transient network error on startup: stay alive in standby rather than
-      // crashing the agent's stdio server, and surface connectivity on tool calls.
+      // crashing the agent's stdio server, and surface connectivity on tool calls
+      // (while keeping offline local whiteboards ready if a valid local pass exists).
       standbyMode = true;
       if (hasId(message)) {
-        await emit({ jsonrpc: "2.0", id, result: standbyInitializeResult(params) });
+        await emit({ jsonrpc: "2.0", id, result: standbyInitializeResult(params, localEnv) });
       }
       return;
     }
@@ -588,53 +1128,260 @@ export function createMcpBridge({
     }
 
     if (method === "tools/list") {
+      const localEnv = await getActiveLocalEnv();
       const sessionState = await ensureRemoteSession();
       if (sessionState.kind === "auth_required") {
         standbyMode = true;
+        const onDiskPass = localEnv ? await readLocalPass({ homeDir }).catch(() => null) : null;
+        if (localEnv && isLocalPassValid(onDiskPass, now())) {
+          try {
+            const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
+            const localTools = Array.isArray(localReply?.result?.tools)
+              ? augmentToolsForLocal(localReply.result.tools, localEnv.displayWorkspaceDir)
+              : [];
+            if (hasId(message)) {
+              await emit({ jsonrpc: "2.0", id, result: { tools: [STANDBY_LOGIN_TOOL, ...localTools] } });
+            }
+            return;
+          } catch {
+            // Fall through to standby login tool only.
+          }
+        }
         if (hasId(message)) {
           await emit({ jsonrpc: "2.0", id, result: { tools: [STANDBY_LOGIN_TOOL] } });
         }
         return;
       }
       if (sessionState.kind !== "ok") {
+        // Offline resilience: if Unpaged cloud cannot be reached but local mode
+        // has a valid offline pass, still serve the local server's tool list so
+        // the user can work on local .unpaged files completely offline.
+        const onDiskPass = localEnv ? await readLocalPass({ homeDir }).catch(() => null) : null;
+        if (localEnv && isLocalPassValid(onDiskPass, now())) {
+          try {
+            const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
+            if (Array.isArray(localReply?.result?.tools)) {
+              if (hasId(message)) {
+                await emit({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    tools: augmentToolsForLocal(localReply.result.tools, localEnv.displayWorkspaceDir),
+                  },
+                });
+              }
+              return;
+            }
+          } catch {
+            // Fall through to transient error.
+          }
+        }
         await replyTransientError(message, sessionState.reason);
         return;
       }
       standbyMode = false;
-      await forwardWithSessionRetry(message);
+      if (!localEnv) {
+        await forwardWithSessionRetry(message);
+        return;
+      }
+      await forwardWithSessionRetry(message, (outMessage) => {
+        if (outMessage.id === id && isPlainObject(outMessage.result) && Array.isArray(outMessage.result.tools)) {
+          return {
+            ...outMessage,
+            result: {
+              ...outMessage.result,
+              tools: augmentToolsForLocal(outMessage.result.tools, localEnv.displayWorkspaceDir),
+            },
+          };
+        }
+        return outMessage;
+      });
       return;
     }
 
-    if (method === "tools/call" && params?.name === STANDBY_LOGIN_TOOL.name) {
-      const sessionState = await ensureRemoteSession();
-      if (sessionState.kind === "auth_required") {
-        await replyAuthRequired(message);
+    if (method === "tools/call") {
+      const toolName = typeof params?.name === "string" ? params.name : "";
+      const rawArgs = isPlainObject(params?.arguments) ? params.arguments : {};
+
+      if (toolName === STANDBY_LOGIN_TOOL.name) {
+        const sessionState = await ensureRemoteSession();
+        if (sessionState.kind === "auth_required") {
+          await replyAuthRequired(message);
+          return;
+        }
+        if (sessionState.kind !== "ok") {
+          await replyTransientError(message, sessionState.reason);
+          return;
+        }
+        const wasStandby = standbyMode;
+        standbyMode = false;
+        if (wasStandby) {
+          await emit({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+        }
+        if (hasId(message)) {
+          await emit({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: "Signed in to Unpaged. All Unpaged tools are now available.",
+                },
+              ],
+            },
+          });
+        }
         return;
       }
-      if (sessionState.kind !== "ok") {
-        await replyTransientError(message, sessionState.reason);
+
+      // 1. Explicit `local: true` on document_create / document_list: never leak to cloud.
+      if (toolName === "document_create" && rawArgs.local === true) {
+        const localEnv = await getActiveLocalEnv();
+        if (!localEnv) {
+          if (hasId(message)) {
+            await emit(
+              makeToolErrorResult(
+                id,
+                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal to enable local whiteboards (if Local files are active on your account), then try again.",
+              ),
+            );
+          }
+          return;
+        }
+        const localArgs = { title: rawArgs.title };
+        if (rawArgs.canvasWidth !== undefined) localArgs.canvasWidth = rawArgs.canvasWidth;
+        if (rawArgs.canvasHeight !== undefined) localArgs.canvasHeight = rawArgs.canvasHeight;
+        await invokeLocalTool(message, localEnv, "document_create", localArgs);
         return;
       }
-      const wasStandby = standbyMode;
-      standbyMode = false;
-      if (wasStandby) {
-        await emit({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+
+      if (toolName === "document_list" && rawArgs.local === true) {
+        const localEnv = await getActiveLocalEnv();
+        if (!localEnv) {
+          if (hasId(message)) {
+            await emit(
+              makeToolErrorResult(
+                id,
+                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal to enable local whiteboards (if Local files are active on your account), then try again.",
+              ),
+            );
+          }
+          return;
+        }
+        await invokeLocalTool(message, localEnv, "document_list", {});
+        return;
       }
-      if (hasId(message)) {
-        await emit({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [
-              {
-                type: "text",
-                text: "Signed in to Unpaged. All Unpaged tools are now available.",
-              },
-            ],
-          },
+
+      // Strip explicit `local: false` before forwarding to cloud so strict schemas accept it.
+      let forwardMessage = message;
+      if ((toolName === "document_create" || toolName === "document_list") && Object.hasOwn(rawArgs, "local")) {
+        const cleanedArgs = { ...rawArgs };
+        delete cleanedArgs.local;
+        forwardMessage = {
+          ...message,
+          params: { ...params, arguments: cleanedArgs },
+        };
+      }
+
+      // 2. image_import with `fileName` is strictly local-only.
+      if (toolName === "image_import" && rawArgs.fileName !== undefined) {
+        const localEnv = await getActiveLocalEnv();
+        if (!localEnv) {
+          if (hasId(message)) {
+            await emit(
+              makeToolErrorResult(
+                id,
+                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal first.",
+              ),
+            );
+          }
+          return;
+        }
+        const docId = typeof rawArgs.documentId === "string" ? rawArgs.documentId : "";
+        if (!(await isLocalDocumentId(docId, localEnv))) {
+          if (hasId(message)) {
+            await emit(
+              makeToolErrorResult(
+                id,
+                "`fileName` only applies to local whiteboards; pass `url` to import an image into an online whiteboard.",
+              ),
+            );
+          }
+          return;
+        }
+        await invokeLocalTool(message, localEnv, "image_import", {
+          documentId: docId,
+          fileName: rawArgs.fileName,
         });
+        return;
       }
+
+      // 3. Any tool call carrying a documentId belonging to a local whiteboard routes strictly offline or hard-blocks.
+      const documentId = typeof rawArgs.documentId === "string" ? rawArgs.documentId : null;
+      if (documentId) {
+        const localEnv = await getActiveLocalEnv();
+        if (localEnv && (await isLocalDocumentId(documentId, localEnv))) {
+          if (!LOCAL_CAPABLE_DOC_TOOLS.has(toolName)) {
+            if (hasId(message)) {
+              await emit(
+                makeToolErrorResult(
+                  id,
+                  `\`${toolName}\` is only available for online Unpaged whiteboards, not local .unpaged files. Your local file in ${localEnv.displayWorkspaceDir} stays completely offline.`,
+                ),
+              );
+            }
+            return;
+          }
+          if (toolName === "image_import" && rawArgs.url !== undefined) {
+            if (hasId(message)) {
+              await emit(
+                makeToolErrorResult(
+                  id,
+                  `Local whiteboards stay offline and cannot import web URLs. Place the picture file in ${localEnv.displayWorkspaceDir} and call \`image_import\` with \`fileName\` instead.`,
+                ),
+              );
+            }
+            return;
+          }
+          await invokeLocalTool(message, localEnv, toolName, rawArgs);
+          return;
+        }
+      }
+
+      await forwardWithSessionRetry(forwardMessage);
       return;
+    }
+
+    if (method === "resources/read") {
+      const docId = extractDocumentIdFromResourceUri(params?.uri);
+      if (docId) {
+        const localEnv = await getActiveLocalEnv();
+        if (localEnv && (await isLocalDocumentId(docId, localEnv))) {
+          const passCheck = await ensurePassForLocalCall(localEnv);
+          if (!passCheck.ok) {
+            if (hasId(message)) {
+              await emit(makeJsonRpcError(id, -32001, passCheck.message));
+            }
+            return;
+          }
+          try {
+            const reply = await localChild.call(localEnv, "resources/read", params, lastInitializeParams);
+            if (hasId(message)) {
+              if (reply?.error) {
+                await emit(makeJsonRpcError(id, reply.error.code ?? -32000, reply.error.message ?? "Local resource error"));
+              } else {
+                await emit({ jsonrpc: "2.0", id, result: reply?.result ?? { contents: [] } });
+              }
+            }
+          } catch (error) {
+            if (hasId(message)) {
+              await emit(makeJsonRpcError(id, -32000, `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`));
+            }
+          }
+          return;
+        }
+      }
     }
 
     if (standbyMode && (method === "resources/list" || method === "prompts/list")) {
@@ -656,6 +1403,7 @@ export function createMcpBridge({
   }
 
   async function shutdown() {
+    await localChild.stop().catch(() => undefined);
     if (!remoteInitialized || !sessionId) return;
     const currentSessionId = sessionId;
     sessionId = null;
@@ -695,7 +1443,13 @@ export function createMcpBridge({
     handleMessage,
     shutdown,
     replyTransientError,
-    getState: () => ({ sessionId, remoteInitialized, standbyMode }),
+    getState: () => ({
+      sessionId,
+      remoteInitialized,
+      standbyMode,
+      localChildRunning: localChild.isRunning(),
+      localDocumentCount: localDocumentIds.size,
+    }),
   };
 }
 
