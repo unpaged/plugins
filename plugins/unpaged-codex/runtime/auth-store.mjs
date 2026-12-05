@@ -451,7 +451,6 @@ export async function ensureFreshAuth({
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   allowLoopback = false,
-  refreshTimeoutMs = AUTH_REFRESH_TIMEOUT_MS,
   lockTimeoutMs = LOCK_WAIT_TIMEOUT_MS,
   lockStaleMs = LOCK_STALE_MS,
 } = {}) {
@@ -485,7 +484,6 @@ export async function ensureFreshAuth({
         const refreshed = await refreshAccessToken(current, {
           fetchImpl,
           now,
-          timeoutMs: refreshTimeoutMs,
           allowLoopback,
         });
         if (refreshed.status !== "ok") {

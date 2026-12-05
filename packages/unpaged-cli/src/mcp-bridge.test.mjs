@@ -14,6 +14,7 @@ import {
   AUTH_SCHEMA_VERSION,
   LOCK_WAIT_TIMEOUT_MS,
   authPaths,
+  readAuthRecord,
   writeAuthRecord,
 } from "./auth-store.mjs";
 import {
@@ -1898,9 +1899,9 @@ rl.on("line", (line) => {
           serverOrigin: "https://mcp.unpaged.io",
           clientId: "cid-1",
           tokenEndpoint: "https://mcp.unpaged.io/token",
-          accessToken: "expired-at",
+          accessToken: "fresh-at",
           refreshToken: "rt-1",
-          expiresAt: nowMs - 60_000, // expired access token exercises OAuth refresh timeout too
+          expiresAt: nowMs + 3600_000, // fresh access token so POST /local-mcp/pass exercises the short best-effort cap
         },
         { homeDir },
       );
@@ -1978,6 +1979,97 @@ rl.on("line", (line) => {
         assert.equal(fetchCalls, 2, "expired pass must bypass backoff and attempt refresh");
         assert.equal(emitted[2].result.isError, true);
         assert.match(emitted[2].result.content[0].text, /expired/i);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+  });
+
+  it("does not abort OAuth refresh token rotation under the short best-effort pass timeout", async () => {
+    await withTempHome(async (homeDir) => {
+      const ws = join(homeDir, "SlowTokenBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir, ws);
+
+      const nowMs = 1_700_000_000_000;
+      const now = () => nowMs;
+      await writeAuthRecord(
+        {
+          serverOrigin: "https://mcp.unpaged.io",
+          clientId: "cid-1",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          accessToken: "expired-at",
+          refreshToken: "rt-1",
+          expiresAt: nowMs - 60_000,
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        {
+          mode: "standalone",
+          workspaceDir: ws,
+          serverOrigin: "https://mcp.unpaged.io",
+          serverDir: localPaths(homeDir).serverDir,
+        },
+        { homeDir },
+      );
+      await writeLocalPass({ pass: "old-pass", expiresAt: nowMs + 2 * 3600_000 }, { homeDir });
+
+      const slowTokenFetch = (url, init = {}) => {
+        if (String(url).endsWith("/token")) {
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            };
+            const timer = setTimeout(() => {
+              init.signal?.removeEventListener("abort", onAbort);
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    access_token: "fresh-at-2",
+                    refresh_token: "rt-2",
+                    expires_in: 3600,
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                ),
+              );
+            }, 140);
+            init.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              pass: "renewed-pass",
+              expiresAt: nowMs + 12 * 3600_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      };
+
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: slowTokenFetch,
+        now,
+        passRefreshTimeoutMs: 50,
+        detectDesktopAppImpl: async () => null,
+        emit: async (m) => emitted.push(m),
+      });
+      try {
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[0].result.isError, undefined);
+        const savedAuth = await readAuthRecord({ homeDir });
+        assert.equal(savedAuth?.refreshToken, "rt-2", "rotated refresh token must survive slow /token response");
+        const savedPass = await readLocalPass({ homeDir });
+        assert.equal(savedPass?.pass, "renewed-pass");
       } finally {
         await bridge.shutdown();
       }
