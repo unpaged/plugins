@@ -866,6 +866,43 @@ describe("runCli flows", () => {
       assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
       assert.equal((await readLocalConfig({ homeDir })).workspaceDir, customFolder);
 
+      // Interactive `npx unpaged-cli` offers to switch back from a `--local-dir` pin to Unpaged for Mac (default No)
+      const io3Keep = makeIo();
+      const code3Keep = await runCli([], {
+        stdout: io3Keep.stdout,
+        stderr: io3Keep.stderr,
+        isTTY: true,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        confirmPrompt: async (q) => (/Switch local whiteboards/i.test(q) ? "" : ""),
+      });
+      assert.equal(code3Keep, 0);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+
+      const io3Switch = makeIo();
+      const code3Switch = await runCli([], {
+        stdout: io3Switch.stdout,
+        stderr: io3Switch.stderr,
+        isTTY: true,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        confirmPrompt: async (q) => (/Switch local whiteboards/i.test(q) ? "y" : ""),
+      });
+      assert.equal(code3Switch, 0);
+      assert.match(io3Switch.getOut(), /Switched local whiteboards to Unpaged for Mac/);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_DESKTOP);
+      assert.equal(await readLocalPass({ homeDir }), null);
+
       // 4. Switching from regular standalone (no preferStandalone) to Mac app drops old pass and keeps user files untouched
       const userBoard = join(customFolder, "Keep.unpaged");
       await writeFile(userBoard, "precious", "utf8");

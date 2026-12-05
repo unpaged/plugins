@@ -650,9 +650,30 @@ async function setupLocalWhiteboards({
 
   // Prefer the installed Unpaged Mac desktop app when available, unless the
   // user explicitly opted into a standalone folder via `--local-dir` (now or
-  // previously).
+  // previously). On an interactive `install` run when pinned to a folder, offer
+  // an explicit prompt (default No) to switch back to Unpaged for Mac.
   const desktopApp = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
-  const keepExplicitStandalone = existingConfig?.preferStandalone === true;
+  let keepExplicitStandalone = existingConfig?.preferStandalone === true;
+  if (
+    desktopApp &&
+    !options.localDir &&
+    keepExplicitStandalone &&
+    command === "install" &&
+    isTTY &&
+    !options.yes &&
+    existingConfig?.workspaceDir
+  ) {
+    const appDisplay = desktopAppDisplayPath(desktopApp.executable, homeDir);
+    const folderDisplay = formatDisplayPath(existingConfig.workspaceDir, homeDir);
+    const answer = (
+      await confirmPrompt(
+        `\nUnpaged for Mac is installed (${appDisplay}). Switch local whiteboards from ${folderDisplay} to Unpaged for Mac? [y/N]: `,
+      )
+    ).trim();
+    if (/^y(es)?$/i.test(answer)) {
+      keepExplicitStandalone = false;
+    }
+  }
   if (desktopApp && !options.localDir && !keepExplicitStandalone) {
     await deleteLocalPass({ homeDir }).catch(() => false);
     await writeLocalConfig(

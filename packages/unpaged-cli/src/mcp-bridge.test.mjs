@@ -1283,6 +1283,7 @@ rl.on("line", (line) => {
         tools: [
           { name: "document_create", description: "Create doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
           { name: "document_list", description: "List docs", inputSchema: { type: "object", properties: {} } },
+          { name: "node_create", description: "Create node", inputSchema: { type: "object", properties: { documentId: { type: "string" } }, required: ["documentId"] } },
         ],
       },
     });
@@ -1431,6 +1432,22 @@ rl.on("line", (line) => {
           await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
           assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
           assert.equal(offlineBridge.getState().localChildRunning, false, "offline tools/list must not cold-launch Mac app");
+
+          // First local call launches Mac app and emits notifications/tools/list_changed so full edit tools load
+          await offlineBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Offline Board", local: true } },
+          });
+          assert.equal(offlineBridge.getState().localChildRunning, true);
+          assert.ok(
+            offlineEmitted.some((m) => m.method === "notifications/tools/list_changed"),
+            "must notify host to refresh tools/list after lazy desktop start",
+          );
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+          const refreshedTools = offlineEmitted.find((m) => m.id === 4).result.tools.map((t) => t.name);
+          assert.ok(refreshedTools.includes("node_create"), "refreshed offline tools/list must include editing tools");
         } finally {
           await offlineBridge.shutdown();
         }
@@ -1564,6 +1581,20 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List docs", inputSchema: { type: "object", properties: {} } },
+          { name: "node_create", description: "Create node", inputSchema: { type: "object", properties: { documentId: { type: "string" } }, required: ["documentId"] } },
+        ],
+      },
+    });
+    return;
+  }
   if (msg.method === "tools/call" && msg.params?.name === "document_create") {
     send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "auto-mac-1", title: msg.params.arguments.title, file: "Auto.unpaged" }) }] } });
     return;
@@ -1734,6 +1765,22 @@ rl.on("line", (line) => {
           assert.ok(names.includes(STANDBY_LOGIN_TOOL.name));
           assert.ok(names.includes("document_create"));
           assert.equal(signedOutBridge.getState().localChildRunning, false, "signed-out tools/list must not cold-launch Mac app");
+
+          // Creating a local whiteboard while signed out launches Mac app and triggers tools/list_changed for editing tools
+          await signedOutBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Signed Out Local", local: true } },
+          });
+          assert.ok(
+            signedOutEmitted.some((m) => m.method === "notifications/tools/list_changed"),
+            "signed-out lazy desktop start must emit tools/list_changed",
+          );
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+          const refreshedNames = signedOutEmitted.find((m) => m.id === 4).result.tools.map((t) => t.name);
+          assert.ok(refreshedNames.includes(STANDBY_LOGIN_TOOL.name));
+          assert.ok(refreshedNames.includes("node_create"));
         } finally {
           await signedOutBridge.shutdown();
         }
@@ -1750,12 +1797,12 @@ rl.on("line", (line) => {
         const ws = join(homeDir, "EpipeBoards");
         await mkdir(ws, { recursive: true });
         await mkdir(localPaths(homeDir).serverDir, { recursive: true });
-        // Fake helper that answers initialize + first call, then closes stdin (fd 0) and exits shortly after
+        // Fake helper that answers initialize + first call, then stalls on the second call
         await writeFile(
           localPaths(homeDir).serverEntry,
-          `import { closeSync } from "node:fs";
-import { createInterface } from "node:readline";
+          `import { createInterface } from "node:readline";
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let calls = 0;
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -1765,9 +1812,10 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "notifications/initialized") return;
-  send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "epipe-doc-1", title: "OK" }) }] } });
-  try { closeSync(0); } catch {}
-  setTimeout(() => process.exit(0), 120);
+  calls++;
+  if (calls === 1) {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "epipe-doc-1", title: "OK" }) }] } });
+  }
 });
 `,
           "utf8",
@@ -1791,10 +1839,17 @@ rl.on("line", (line) => {
         );
         await writeLocalPass({ pass: "valid-pass", expiresAt: Date.now() + 12 * 3600_000 }, { homeDir });
 
+        let spawnedChild = null;
+        const trackingSpawn = (cmd, args, opts) => {
+          spawnedChild = spawn(cmd, args, opts);
+          return spawnedChild;
+        };
+
         const emitted = [];
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          spawnImpl: trackingSpawn,
           detectDesktopAppImpl: async () => null,
           emit: async (m) => emitted.push(m),
         });
@@ -1806,14 +1861,20 @@ rl.on("line", (line) => {
             params: { name: "document_create", arguments: { title: "First", local: true } },
           });
           assert.equal(JSON.parse(emitted[0].result.content[0].text).id, "epipe-doc-1");
-          // Give helper a beat to close stdin before writing next call -> must return tool error, NOT throw uncaught EPIPE
-          await new Promise((r) => setTimeout(r, 30));
-          await bridge.handleMessage({
+          assert.ok(spawnedChild?.stdin, "helper stdin should exist");
+
+          // Emit a real EPIPE error on child.stdin while a second call is in flight, then exit the helper.
+          // Without a stdin error listener, Node throws an uncaught exception here on every OS.
+          const call2 = bridge.handleMessage({
             jsonrpc: "2.0",
             id: 2,
             method: "tools/call",
             params: { name: "document_get", arguments: { documentId: "epipe-doc-1" } },
           });
+          await new Promise((r) => setTimeout(r, 20));
+          spawnedChild.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+          spawnedChild.kill();
+          await call2;
           assert.equal(emitted[1].result.isError, true);
         } finally {
           await bridge.shutdown();

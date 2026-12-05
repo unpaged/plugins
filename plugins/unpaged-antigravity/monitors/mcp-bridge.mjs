@@ -597,6 +597,7 @@ export function createMcpBridge({
   let lastLocalTargetKey = null;
   let localIndexSyncedAt = 0;
   let localProbeBackoffUntil = 0;
+  let servedLazyDesktopTools = false;
 
   async function isKnownPersistedLocalId(documentId) {
     if (typeof documentId !== "string" || !documentId) return false;
@@ -928,6 +929,10 @@ export function createMcpBridge({
     }
 
     await emit({ jsonrpc: "2.0", id: message.id, result });
+    if (!result.isError && servedLazyDesktopTools && localChild.isRunning()) {
+      servedLazyDesktopTools = false;
+      await emit({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    }
   }
 
   function resetRemoteSession() {
@@ -1376,14 +1381,19 @@ export function createMcpBridge({
             localChild.isRunning() ||
             (await isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false));
           if (!alreadyRunning) {
+            servedLazyDesktopTools = true;
             return offlineDesktopLazyTools(localEnv.displayLocation);
           }
           try {
             const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
-            return Array.isArray(localReply?.result?.tools)
-              ? augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation)
-              : offlineDesktopLazyTools(localEnv.displayLocation);
+            if (Array.isArray(localReply?.result?.tools)) {
+              servedLazyDesktopTools = false;
+              return augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation);
+            }
+            servedLazyDesktopTools = true;
+            return offlineDesktopLazyTools(localEnv.displayLocation);
           } catch {
+            servedLazyDesktopTools = true;
             return offlineDesktopLazyTools(localEnv.displayLocation);
           }
         }
@@ -1426,6 +1436,7 @@ export function createMcpBridge({
         return;
       }
       standbyMode = false;
+      servedLazyDesktopTools = false;
       if (!isRunnableLocalEnv(localEnv)) {
         await forwardWithSessionRetry(message);
         return;
