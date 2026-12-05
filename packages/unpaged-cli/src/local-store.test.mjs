@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { AUTH_SCHEMA_VERSION, writeAuthRecord } from "./auth-store.mjs";
@@ -27,8 +27,11 @@ import {
   isLocalPassValid,
   isTemporaryDesktopPath,
   localPaths,
+  readKnownLocalDocIds,
   readLocalConfig,
   readLocalPass,
+  recordKnownLocalDocIds,
+  removeKnownLocalDocId,
   shouldRefreshLocalPass,
   writeLocalConfig,
   writeLocalPass,
@@ -89,13 +92,16 @@ async function seedAuth(homeDir, overrides = {}) {
 
 describe("local-store config, pass, and path helpers", () => {
   it("expands ~ paths, rejects control chars, and formats display paths", () => {
-    assert.equal(expandWorkspacePath("~/Documents/Unpaged", { homeDir: "/Users/alice" }), "/Users/alice/Documents/Unpaged");
-    assert.equal(expandWorkspacePath("~", { homeDir: "/Users/alice" }), "/Users/alice");
-    assert.equal(expandWorkspacePath("boards", { homeDir: "/Users/alice", cwd: "/tmp/work" }), "/tmp/work/boards");
+    const fakeHome = resolve("/Users/alice");
+    const fakeCwd = resolve("/tmp/work");
+    const fakeOther = resolve("/var/data/boards");
+    assert.equal(expandWorkspacePath("~/Documents/Unpaged", { homeDir: fakeHome }), join(fakeHome, "Documents", "Unpaged"));
+    assert.equal(expandWorkspacePath("~", { homeDir: fakeHome }), fakeHome);
+    assert.equal(expandWorkspacePath("boards", { homeDir: fakeHome, cwd: fakeCwd }), join(fakeCwd, "boards"));
     assert.throws(() => expandWorkspacePath("   "), /cannot be empty/);
     assert.throws(() => expandWorkspacePath("a\0b"), /invalid control/);
-    assert.equal(formatDisplayPath("/Users/alice/Documents/Unpaged", "/Users/alice"), "~/Documents/Unpaged");
-    assert.equal(formatDisplayPath("/var/data/boards", "/Users/alice"), "/var/data/boards");
+    assert.equal(formatDisplayPath(join(fakeHome, "Documents", "Unpaged"), fakeHome), `~${sep}Documents${sep}Unpaged`);
+    assert.equal(formatDisplayPath(fakeOther, fakeHome), fakeOther);
   });
 
   it("writes private 0600 local.json and local-pass.json and deletes only pass on cleanup", async () => {
@@ -136,6 +142,17 @@ describe("local-store config, pass, and path helpers", () => {
       await deleteLocalPass({ homeDir });
       assert.equal(await readLocalPass({ homeDir }), null);
       assert.ok(await readLocalConfig({ homeDir }), "local.json must stay intact when pass is deleted");
+
+      assert.deepEqual([...(await readKnownLocalDocIds({ homeDir }))], []);
+      assert.equal(await recordKnownLocalDocIds(["doc-local-1", "doc-local-2"], { homeDir }), true);
+      assert.equal(await recordKnownLocalDocIds(["doc-local-1"], { homeDir }), false);
+      assert.deepEqual([...(await readKnownLocalDocIds({ homeDir }))], ["doc-local-1", "doc-local-2"]);
+      assert.equal(await removeKnownLocalDocId("doc-local-1", { homeDir }), true);
+      assert.deepEqual([...(await readKnownLocalDocIds({ homeDir }))], ["doc-local-2"]);
+      if (process.platform !== "win32") {
+        const docsStat = await stat(localPaths(homeDir).docsFile);
+        assert.equal(docsStat.mode & 0o777, 0o600);
+      }
     });
   });
 });

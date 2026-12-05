@@ -57,7 +57,7 @@ const AGENT_TO_PLUGIN_KEY = Object.freeze({
   codex: "unpaged-codex",
 });
 
-export const CLI_VERSION = "0.2.0";
+export const CLI_VERSION = "0.3.0";
 
 const HELP_TEXT = `Usage: npx unpaged-cli [command] [options]
 
@@ -649,10 +649,10 @@ async function setupLocalWhiteboards({
   }
 
   // Prefer the installed Unpaged Mac desktop app when available, unless the
-  // user explicitly opted into a standalone folder via `--local-dir` (or pinned
-  // standalone mode previously and is running `update`).
+  // user explicitly opted into a standalone folder via `--local-dir` (now or
+  // previously).
   const desktopApp = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
-  const keepExplicitStandalone = command === "update" && existingConfig?.preferStandalone === true;
+  const keepExplicitStandalone = existingConfig?.preferStandalone === true;
   if (desktopApp && !options.localDir && !keepExplicitStandalone) {
     await deleteLocalPass({ homeDir }).catch(() => false);
     await writeLocalConfig(

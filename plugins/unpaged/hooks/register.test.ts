@@ -1082,12 +1082,40 @@ describe('pull request previews for visual plans', () => {
       '/home/dev/.unpaged/update-check.json',
       JSON.stringify({
         schemaVersion: 1,
-        plugins: { unpaged: { latestVersion: '1.25.0', checkedAt: now - 60_000 } },
+        plugins: { unpaged: { latestVersion: '1.26.0', checkedAt: now - 60_000 } },
       }),
     )
     await $.session.start({ cwd: '/repo' })
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(w.calls.updateFetches).toEqual([])
     expect(w.calls.toasts).toEqual([])
+  })
+
+  test('never arms, offers listening, or records a branch plan for local .unpaged whiteboards', async ($, on) => {
+    const w = world(on)
+    gitBranch(on, w, 'feat/local-plan')
+    on('tool.call', { tool: 'mcp__unpaged__document_create' }, async () => ({
+      result: JSON.stringify({ id: SECOND, title: 'Offline plan', file: 'Offline plan.unpaged', local: true }),
+    }))
+    on('tool.call', { tool: 'mcp__unpaged__element_create' }, async () => ({
+      result: JSON.stringify({ id: 'el-1', local: true }),
+    }))
+
+    const created = await $.tool.call({
+      tool: 'mcp__unpaged__document_create',
+      title: 'Offline plan',
+      folderId: 'visual-plans',
+      local: true,
+    } as never)
+    expect((created as { context?: string[] }).context).toBeUndefined()
+    expect(w.store.has('plan:/repo\nfeat/local-plan')).toBe(false)
+    expect(w.calls.mcp).toEqual([])
+
+    const edited = await $.tool.call({
+      tool: 'mcp__unpaged__element_create',
+      documentId: SECOND,
+    } as never)
+    expect((edited as { context?: string[] }).context).toBeUndefined()
+    expect(w.calls.mcp).toEqual([])
   })
 })

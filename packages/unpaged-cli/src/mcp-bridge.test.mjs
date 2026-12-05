@@ -1341,12 +1341,18 @@ rl.on("line", (line) => {
           return globalThis.fetch(url, init);
         };
 
+        const spawnMacImpl = (cmd, args, opts) =>
+          process.platform === "win32" && cmd === macExec
+            ? spawn(process.execPath, [macExec, ...args], opts)
+            : spawn(cmd, args, opts);
+
         const emitted = [];
         const bridge = createMcpBridge({
           homeDir,
           platform: "darwin",
           allowLoopback: true,
           fetchImpl: fetchSpy,
+          spawnImpl: spawnMacImpl,
           isDesktopSocketPresentImpl: async () => false,
           emit: async (m) => emitted.push(m),
         });
@@ -1407,12 +1413,14 @@ rl.on("line", (line) => {
           await bridge.shutdown();
         }
 
-        // Offline desktop session works from cold start with zero network calls and no local-pass.json
+        // Offline desktop session works from cold start WITHOUT cold-launching Mac app on tools/list
         const offlineEmitted = [];
         const offlineBridge = createMcpBridge({
           homeDir,
           platform: "darwin",
           allowLoopback: true,
+          spawnImpl: spawnMacImpl,
+          isDesktopSocketPresentImpl: async () => false,
           fetchImpl: async () => {
             throw new Error("ENETUNREACH");
           },
@@ -1422,6 +1430,7 @@ rl.on("line", (line) => {
           await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
           await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
           assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
+          assert.equal(offlineBridge.getState().localChildRunning, false, "offline tools/list must not cold-launch Mac app");
         } finally {
           await offlineBridge.shutdown();
         }
@@ -1434,6 +1443,7 @@ rl.on("line", (line) => {
           platform: "darwin",
           allowLoopback: true,
           fetchImpl: fetchSpy,
+          spawnImpl: spawnMacImpl,
           isDesktopSocketPresentImpl: async () => true,
           emit: async (m) => socketEmitted.push(m),
         });
@@ -1457,6 +1467,7 @@ rl.on("line", (line) => {
           homeDir,
           platform: "darwin",
           allowLoopback: true,
+          spawnImpl: spawnMacImpl,
           emit: async (m) => refusedEmitted.push(m),
         });
         try {
@@ -1576,6 +1587,11 @@ rl.on("line", (line) => {
           },
           { homeDir, allowLoopback: true },
         );
+        const spawnMacImpl = (cmd, args, opts) =>
+          process.platform === "win32" && cmd === macExec
+            ? spawn(process.execPath, [macExec, ...args], opts)
+            : spawn(cmd, args, opts);
+
         // Deliberately NO local.json on disk (simulates initial `npx unpaged-cli` run before subscribing and installing Mac app)
         let nowMs = 1_800_000_000_000;
         const emitted = [];
@@ -1584,6 +1600,7 @@ rl.on("line", (line) => {
           platform: "darwin",
           allowLoopback: true,
           now: () => nowMs,
+          spawnImpl: spawnMacImpl,
           detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
           isDesktopSocketPresentImpl: async () => false,
           emit: async (m) => emitted.push(m),
@@ -1613,7 +1630,8 @@ rl.on("line", (line) => {
         }
 
         // When Mac app is open on its activation screen (socket present, returns -32010),
-        // web calls succeed and failed cache-miss probes cool down rather than spawning on every call.
+        // web calls succeed and failed cache-miss probes back off across advancing turns
+        // rather than re-spawning every 5 seconds.
         await writeFile(refuseFlagFile, "1", "utf8");
         await writeFile(spawnCountFile, "", "utf8");
         const webEmitted = [];
@@ -1622,6 +1640,7 @@ rl.on("line", (line) => {
           platform: "darwin",
           allowLoopback: true,
           now: () => nowMs,
+          spawnImpl: spawnMacImpl,
           detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
           isDesktopSocketPresentImpl: async () => true,
           emit: async (m) => webEmitted.push(m),
@@ -1633,18 +1652,171 @@ rl.on("line", (line) => {
             method: "tools/call",
             params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
           });
+          nowMs += 10_000;
           await webBridge.handleMessage({
             jsonrpc: "2.0",
             id: 2,
             method: "tools/call",
             params: { name: "element_create", arguments: { documentId: "web-doc-b" } },
           });
+          nowMs += 10_000;
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
           assert.equal(webEmitted[0].result.content[0].text, "ok:element_create");
           assert.equal(webEmitted[1].result.content[0].text, "ok:element_create");
+          assert.equal(webEmitted[2].result.content[0].text, "ok:element_create");
           const spawns = (await readFile(spawnCountFile, "utf8")).trim().split("\n").filter(Boolean);
-          assert.equal(spawns.length, 1, "failed probe must cool down instead of re-spawning on every web call");
+          assert.equal(spawns.length, 1, "failed probe must back off for 60s across advancing turns");
+          // Even after 65s backoff expires, web-doc-a was cached as a cloud ID so it never re-probes
+          nowMs += 65_000;
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
+          const spawnsAfterCloudCache = (await readFile(spawnCountFile, "utf8")).trim().split("\n").filter(Boolean);
+          assert.equal(spawnsAfterCloudCache.length, 1, "cached cloud ID must not re-probe even after backoff expires");
         } finally {
           await webBridge.shutdown();
+        }
+
+        // Fresh bridge with Mac app NOT running routes persisted known local IDs locally
+        // (and fails closed if removed) with ZERO cloud calls!
+        await rm(refuseFlagFile, { force: true });
+        const cloudBeforeFreshLocal = mock.requests.length;
+        const freshLocalEmitted = [];
+        const freshLocalBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => freshLocalEmitted.push(m),
+        });
+        try {
+          await freshLocalBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "auto-mac-1", text: "Private draft" } },
+          });
+          const reply = JSON.parse(freshLocalEmitted[0].result.content[0].text);
+          assert.equal(reply.desktopTool, "element_create");
+          assert.equal(reply.local, true, "every local edit result is tagged local: true");
+          assert.equal(mock.requests.length, cloudBeforeFreshLocal, "persisted local ID never leaks to cloud");
+        } finally {
+          await freshLocalBridge.shutdown();
+        }
+
+        // Signed-out desktop tools/list returns standby + lazy local schemas without launching Mac app
+        await rm(join(homeDir, ".unpaged", "auth.json"), { force: true });
+        const signedOutEmitted = [];
+        const signedOutBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => signedOutEmitted.push(m),
+        });
+        try {
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          const names = signedOutEmitted[1].result.tools.map((t) => t.name);
+          assert.ok(names.includes(STANDBY_LOGIN_TOOL.name));
+          assert.ok(names.includes("document_create"));
+          assert.equal(signedOutBridge.getState().localChildRunning, false, "signed-out tools/list must not cold-launch Mac app");
+        } finally {
+          await signedOutBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("handles helper stdin EPIPE without crashing the bridge", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws = join(homeDir, "EpipeBoards");
+        await mkdir(ws, { recursive: true });
+        await mkdir(localPaths(homeDir).serverDir, { recursive: true });
+        // Fake helper that answers initialize + first call, then closes stdin (fd 0) and exits shortly after
+        await writeFile(
+          localPaths(homeDir).serverEntry,
+          `import { closeSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "epipe-test", version: "0.1.0" } } });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "epipe-doc-1", title: "OK" }) }] } });
+  try { closeSync(0); } catch {}
+  setTimeout(() => process.exit(0), 120);
+});
+`,
+          "utf8",
+        );
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-epipe",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalPass({ pass: "valid-pass", expiresAt: Date.now() + 12 * 3600_000 }, { homeDir });
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "First", local: true } },
+          });
+          assert.equal(JSON.parse(emitted[0].result.content[0].text).id, "epipe-doc-1");
+          // Give helper a beat to close stdin before writing next call -> must return tool error, NOT throw uncaught EPIPE
+          await new Promise((r) => setTimeout(r, 30));
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "epipe-doc-1" } },
+          });
+          assert.equal(emitted[1].result.isError, true);
+        } finally {
+          await bridge.shutdown();
         }
       });
     } finally {

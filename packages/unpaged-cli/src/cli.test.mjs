@@ -587,7 +587,7 @@ describe("runCli flows", () => {
       });
       assert.equal(firstCode, 0);
       assert.equal(archiveDownloads, 1);
-      assert.match(firstIo.getOut(), /Local whiteboards ready in ~\/MyBoards/);
+      assert.match(firstIo.getOut(), /Local whiteboards ready in ~[/\\]MyBoards/);
       assert.match(firstIo.getOut(), /Local files -> Open file/);
       assert.equal((await stat(chosenFolder)).isDirectory(), true);
       const cfg1 = await readLocalConfig({ homeDir });
@@ -667,7 +667,7 @@ describe("runCli flows", () => {
         }),
         0,
       );
-      assert.match(stHumanIo.getOut(), /Local whiteboards: ready in ~\/MyBoards/);
+      assert.match(stHumanIo.getOut(), /Local whiteboards: ready in ~[/\\]MyBoards/);
 
       // 6. Lapsed permission on `update` drops pass but leaves user's .unpaged files untouched
       const lapsedIo = makeIo();
@@ -834,7 +834,7 @@ describe("runCli flows", () => {
       assert.equal(cfg2.mode, LOCAL_MODE_STANDALONE);
       assert.equal(cfg2.preferStandalone, true);
 
-      // update --yes respects explicit standalone override
+      // Both `update --yes` and plain `npx unpaged-cli --yes` respect explicit --local-dir pin
       const io3 = makeIo();
       const code3 = await runCli(["update", "--yes"], {
         stdout: io3.stdout,
@@ -849,6 +849,22 @@ describe("runCli flows", () => {
       });
       assert.equal(code3, 0);
       assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+
+      const io3b = makeIo();
+      const code3b = await runCli(["--yes"], {
+        stdout: io3b.stdout,
+        stderr: io3b.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(code3b, 0);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+      assert.equal((await readLocalConfig({ homeDir })).workspaceDir, customFolder);
 
       // 4. Switching from regular standalone (no preferStandalone) to Mac app drops old pass and keeps user files untouched
       const userBoard = join(customFolder, "Keep.unpaged");

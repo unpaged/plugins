@@ -11,7 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
   DEFAULT_SERVER_ORIGIN,
@@ -23,11 +23,15 @@ import {
 
 export const LOCAL_CONFIG_FILE_NAME = "local.json";
 export const LOCAL_PASS_FILE_NAME = "local-pass.json";
+export const LOCAL_DOCS_FILE_NAME = "local-docs.json";
 export const LOCAL_SERVER_DIR_NAME = "local-server";
 export const LOCAL_SERVER_ENTRY_NAME = "index.js";
 
 export const LOCAL_CONFIG_SCHEMA_VERSION = 1;
 export const LOCAL_PASS_SCHEMA_VERSION = 1;
+export const LOCAL_DOCS_SCHEMA_VERSION = 1;
+export const MAX_KNOWN_LOCAL_DOC_IDS = 5000;
+export const LOCAL_DOCS_MAX_BYTES = 512 * 1024;
 
 export const LOCAL_MODE_DESKTOP = "desktop";
 export const LOCAL_MODE_STANDALONE = "standalone";
@@ -58,6 +62,7 @@ export function localPaths(homeDir = homedir()) {
     rootDir,
     configFile: join(rootDir, LOCAL_CONFIG_FILE_NAME),
     passFile: join(rootDir, LOCAL_PASS_FILE_NAME),
+    docsFile: join(rootDir, LOCAL_DOCS_FILE_NAME),
     serverDir,
     serverEntry: join(serverDir, LOCAL_SERVER_ENTRY_NAME),
     defaultWorkspaceDir: join(homeDir, "Documents", "Unpaged"),
@@ -154,10 +159,17 @@ export function defaultDesktopCandidatePaths(homeDir = homedir()) {
   ];
 }
 
+function normalizeMacPath(filePath) {
+  const slashes = String(filePath).replace(/\\/g, "/");
+  return slashes.startsWith("/")
+    ? posix.normalize(slashes)
+    : posix.normalize(resolve(filePath).replace(/\\/g, "/"));
+}
+
 export function isTemporaryDesktopPath(filePath, homeDir = homedir()) {
   if (typeof filePath !== "string" || !filePath) return true;
-  const normalized = resolve(filePath);
-  const downloadsDir = resolve(homeDir, "Downloads");
+  const normalized = normalizeMacPath(filePath);
+  const downloadsDir = posix.join(normalizeMacPath(homeDir), "Downloads");
   return (
     normalized.startsWith("/Volumes/") ||
     normalized.includes("/AppTranslocation/") ||
@@ -168,19 +180,24 @@ export function isTemporaryDesktopPath(filePath, homeDir = homedir()) {
 
 export function desktopAppDisplayPath(executable, homeDir = homedir()) {
   if (typeof executable !== "string" || !executable) return "";
-  const normalized = resolve(executable);
+  const normalized = normalizeMacPath(executable);
   const suffix = "/Contents/MacOS/unpaged";
   const bundlePath = normalized.endsWith(suffix)
     ? normalized.slice(0, -suffix.length)
     : normalized;
-  return formatDisplayPath(bundlePath, homeDir);
+  const normalizedHome = normalizeMacPath(homeDir);
+  if (bundlePath === normalizedHome) return "~";
+  if (bundlePath.startsWith(`${normalizedHome}/`)) {
+    return `~${bundlePath.slice(normalizedHome.length)}`;
+  }
+  return bundlePath;
 }
 
-async function isExecutableRegularFile(filePath, platform = process.platform) {
+async function isExecutableRegularFile(filePath) {
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    await access(filePath, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    await access(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;
@@ -204,23 +221,26 @@ export async function detectDesktopApp({
   for (const candidate of candidates) {
     if (!candidate || typeof candidate !== "string") continue;
     if (!candidatePaths && isTemporaryDesktopPath(candidate, homeDir)) continue;
-    if (await isExecutableRegularFile(candidate, platform)) {
+    if (await isExecutableRegularFile(candidate)) {
       const normalized = resolve(candidate);
+      const macNormalized = normalizeMacPath(normalized);
       const suffix = "/Contents/MacOS/unpaged";
       return {
         executable: normalized,
-        appPath: normalized.endsWith(suffix) ? normalized.slice(0, -suffix.length) : normalized,
+        appPath: macNormalized.endsWith(suffix)
+          ? normalized.slice(0, -suffix.length)
+          : normalized,
       };
     }
   }
   return null;
 }
 
-export async function isDesktopExecutableInstalled(config, { platform = process.platform } = {}) {
+export async function isDesktopExecutableInstalled(config) {
   if (!config || config.mode !== LOCAL_MODE_DESKTOP || typeof config.desktopExecutable !== "string") {
     return false;
   }
-  return isExecutableRegularFile(config.desktopExecutable, platform);
+  return isExecutableRegularFile(config.desktopExecutable);
 }
 
 /**
@@ -417,6 +437,79 @@ export async function deleteLocalPass({ homeDir = homedir() } = {}) {
     if (error?.code === "ENOENT") return false;
     throw error;
   }
+}
+
+/**
+ * Reads the persisted set of known local whiteboard IDs (`~/.unpaged/local-docs.json`,
+ * mode `0600`). Stores only opaque document IDs (never titles or contents) so a
+ * fresh bridge process routes follow-up calls offline and fails closed instead of
+ * leaking local IDs to `mcp.unpaged.io`.
+ */
+export async function readKnownLocalDocIds({ homeDir = homedir() } = {}) {
+  const { docsFile } = localPaths(homeDir);
+  let raw;
+  try {
+    raw = await readFile(docsFile, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return new Set();
+    return new Set();
+  }
+  if (Buffer.byteLength(raw, "utf8") > LOCAL_DOCS_MAX_BYTES) return new Set();
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== LOCAL_DOCS_SCHEMA_VERSION) {
+      return new Set();
+    }
+    if (!Array.isArray(parsed.ids)) return new Set();
+    const out = new Set();
+    for (const id of parsed.ids) {
+      if (typeof id === "string" && id.trim() && id.length <= 256) {
+        out.add(id.trim());
+        if (out.size >= MAX_KNOWN_LOCAL_DOC_IDS) break;
+      }
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+export async function recordKnownLocalDocIds(ids, { homeDir = homedir() } = {}) {
+  const incoming = [];
+  for (const id of ids ?? []) {
+    if (typeof id === "string" && id.trim() && id.length <= 256) {
+      incoming.push(id.trim());
+    }
+  }
+  if (incoming.length === 0) return false;
+  const existing = await readKnownLocalDocIds({ homeDir });
+  let changed = false;
+  for (const id of incoming) {
+    if (!existing.has(id)) {
+      existing.add(id);
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  const list = [...existing].slice(-MAX_KNOWN_LOCAL_DOC_IDS);
+  const { docsFile } = localPaths(homeDir);
+  await writePrivateJsonAtomic(docsFile, {
+    schemaVersion: LOCAL_DOCS_SCHEMA_VERSION,
+    ids: list,
+  });
+  return true;
+}
+
+export async function removeKnownLocalDocId(id, { homeDir = homedir() } = {}) {
+  if (typeof id !== "string" || !id.trim()) return false;
+  const existing = await readKnownLocalDocIds({ homeDir });
+  if (!existing.delete(id.trim())) return false;
+  const { docsFile } = localPaths(homeDir);
+  await writePrivateJsonAtomic(docsFile, {
+    schemaVersion: LOCAL_DOCS_SCHEMA_VERSION,
+    ids: [...existing],
+  });
+  return true;
 }
 
 export function isLocalPassValid(passRecord, nowMs = Date.now()) {
