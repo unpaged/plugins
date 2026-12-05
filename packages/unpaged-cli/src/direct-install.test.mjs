@@ -438,6 +438,49 @@ describe("Claude Code direct install and disk inspection", () => {
       assert.equal(settings.enabledPlugins["unpaged@unpaged"], false);
     });
   });
+
+  it("updates project/local-scoped installs in place without promoting them to global user scope", async () => {
+    await withTempDir(async (homeDir) => {
+      const pluginsDir = join(homeDir, ".claude", "plugins");
+      await mkdir(pluginsDir, { recursive: true });
+      await writeFile(
+        join(pluginsDir, "installed_plugins.json"),
+        JSON.stringify({
+          version: 2,
+          plugins: {
+            "unpaged@unpaged": [
+              {
+                scope: "project",
+                projectPath: "/tmp/some-repo",
+                installPath: join(pluginsDir, "cache", "unpaged", "unpaged", "1.20.0"),
+                version: "1.20.0",
+                installedAt: "2026-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        }),
+      );
+
+      const archive = parseTarArchive(
+        buildTarBuffer(makeStandardPluginEntries({ commitSha: "c".repeat(40), claudeVersion: "1.25.0" })),
+      );
+      const res = await installClaudeDirect({ homeDir, getArchive: async () => archive });
+      assert.equal(res.version, "1.25.0");
+      assert.equal(res.postInstallNote, null);
+
+      const installed = JSON.parse(await readFile(join(pluginsDir, "installed_plugins.json"), "utf8"));
+      assert.equal(installed.plugins["unpaged@unpaged"].length, 1);
+      assert.equal(installed.plugins["unpaged@unpaged"][0].scope, "project");
+      assert.equal(installed.plugins["unpaged@unpaged"][0].projectPath, "/tmp/some-repo");
+      assert.equal(installed.plugins["unpaged@unpaged"][0].version, "1.25.0");
+      assert.equal(installed.plugins["unpaged@unpaged"][0].gitCommitSha, "c".repeat(40));
+      assert.equal(
+        installed.plugins["unpaged@unpaged"][0].installPath,
+        join(pluginsDir, "cache", "unpaged", "unpaged", "1.25.0"),
+      );
+      await assert.rejects(() => lstat(join(homeDir, ".claude", "settings.json")));
+    });
+  });
 });
 
 describe("Codex TOML editor, direct install, and disk inspection", () => {

@@ -794,6 +794,7 @@ export async function installClaudeDirect({
   const prevEntriesList = prevPluginEntries ?? [];
   const prevUserEntry = prevEntriesList.find((e) => isPlainObject(e) && e.scope === "user");
   const nonUserEntries = prevEntriesList.filter((e) => isPlainObject(e) && e.scope !== "user");
+  const scopedOnly = !prevUserEntry && nonUserEntries.length > 0;
   const installedAt =
     typeof prevUserEntry?.installedAt === "string" && prevUserEntry.installedAt.trim()
       ? prevUserEntry.installedAt
@@ -808,14 +809,44 @@ export async function installClaudeDirect({
     ...(archive.commitSha ? { gitCommitSha: archive.commitSha } : {}),
   };
 
+  const updatedEntries = scopedOnly
+    ? nonUserEntries.map((entry) => {
+        const nextEntry = {
+          ...entry,
+          installPath: cacheDir,
+          version,
+          lastUpdated: nowIso,
+        };
+        if (archive.commitSha) {
+          nextEntry.gitCommitSha = archive.commitSha;
+        } else {
+          delete nextEntry.gitCommitSha;
+        }
+        return nextEntry;
+      })
+    : [userEntry, ...nonUserEntries];
+
   const nextInstalled = {
     version: 2,
     ...(existingInstalled ?? {}),
     plugins: {
       ...(existingInstalled?.plugins ?? {}),
-      "unpaged@unpaged": [userEntry, ...nonUserEntries],
+      "unpaged@unpaged": updatedEntries,
     },
   };
+
+  await writeFileAtomic(knownMarketplacesPath, `${JSON.stringify(nextMarketplaces, null, 2)}\n`, {
+    platform,
+    defaultMode: 0o600,
+  });
+  await writeFileAtomic(installedPluginsPath, `${JSON.stringify(nextInstalled, null, 2)}\n`, {
+    platform,
+    defaultMode: 0o600,
+  });
+
+  if (scopedOnly) {
+    return { version, postInstallNote: null };
+  }
 
   const wasDisabled = existingSettings?.enabledPlugins?.["unpaged@unpaged"] === false;
   const nextSettings = {
@@ -835,14 +866,6 @@ export async function installClaudeDirect({
     },
   };
 
-  await writeFileAtomic(knownMarketplacesPath, `${JSON.stringify(nextMarketplaces, null, 2)}\n`, {
-    platform,
-    defaultMode: 0o600,
-  });
-  await writeFileAtomic(installedPluginsPath, `${JSON.stringify(nextInstalled, null, 2)}\n`, {
-    platform,
-    defaultMode: 0o600,
-  });
   await writeFileAtomic(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, {
     platform,
     defaultMode: 0o600,
