@@ -21,7 +21,7 @@ The `unpaged` MCP server ships with this plugin (`mcp_config.json`, backed by th
 
 ## Local whiteboards (only when asked)
 
-Online whiteboards are the default. Only when the user asks for a **local** visual plan (an offline `.unpaged` file): call `document_create` with `local: true` (omit `folderId`), inspect canvases with `node_picture` (skip `document_picture`), and skip cloud-only steps (`document_join_link`, PR previews, `plans.mjs record`, and `@agent` listeners). Reply with the `.unpaged` file name and folder, noting that clicking **Open file** in **Local files** once adds it to **Recent files** where later edits merge live.
+Online whiteboards are the default. Only when the user asks for a **local** visual plan (an offline `.unpaged` file): call `document_create` with `local: true` (omit `folderId`), inspect canvases with `node_picture` (skip `document_picture`), and skip cloud-only steps (`document_join_link`, PR previews, `plans.mjs record`, and `@agent` listeners). Reply with the `.unpaged` file name (`file`) — inside **Unpaged for Mac** when `host: "desktop"`, or with its folder (`folder`) noting that **Local files → Open file** adds it to **Recent files** where later edits merge live.
 
 ## Mocks (only when they already exist)
 

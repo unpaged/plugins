@@ -19,7 +19,7 @@ Every shell step in this skill (except the read-only `keys.mjs desktop-host` / `
 
 The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge. If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `node_create_with_elements`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once for all coding agents) and re-run `as-built` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to a Markdown file or a chat summary.
 
-**Local plan files:** if the plan is an offline `.unpaged` file (`local: true`), draw with `node_create_with_elements` and `node_picture`, skip `document_picture`, `document_join_link`, PR splicing, `plans.mjs`, and listeners, and reply with the file name and folder (**Local files → Open file**).
+**Local plan files:** if the plan is an offline `.unpaged` file (`local: true`), draw with `node_create_with_elements` and `node_picture`, skip `document_picture`, `document_join_link`, PR splicing, `plans.mjs`, and listeners, and reply with the file name (**Unpaged for Mac** or **Local files → Open file**).
 
 ## Read
 

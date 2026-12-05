@@ -24,9 +24,13 @@ import {
   reexecWithEnv,
 } from "./auth-store.mjs";
 import {
+  LOCAL_MODE_DESKTOP,
   LOCAL_SERVER_ENTRY_NAME,
+  desktopAppDisplayPath,
   ensureLocalPassFresh,
   formatDisplayPath,
+  isDesktopAppSocketPresent,
+  isDesktopExecutableInstalled,
   isLocalPassValid,
   isLocalServerInstalled,
   localPaths,
@@ -67,6 +71,7 @@ export const STANDBY_LOGIN_TOOL = {
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LOCAL_INDEX_TTL_MS = 5 * 1000;
 const LOCAL_CHILD_STOP_TIMEOUT_MS = 1000;
+const DESKTOP_ACCESS_REFUSED_CODE = -32010;
 
 /**
  * Document-scoped tools implemented by the offline local MCP server. Any other
@@ -102,11 +107,16 @@ export const LOCAL_CAPABLE_DOC_TOOLS = new Set([
   "image_import",
 ]);
 
-function localInstructionsSuffix(displayWorkspaceDir) {
+function localInstructionsSuffix(localEnv) {
+  const location = localEnv.displayLocation;
+  const hostNote =
+    localEnv.kind === LOCAL_MODE_DESKTOP
+      ? ` Edits appear live inside Unpaged for Mac (${localEnv.displayApp}).`
+      : "";
   return (
     `\n\nLocal whiteboards: Online web whiteboards are the default. ` +
     `When the user asks for a local whiteboard (an offline .unpaged file), pass \`local: true\` to \`document_create\` (omit \`folderId\`) or \`document_list\`. ` +
-    `Follow-up edits, \`node_picture\`, and \`image_import\` (\`fileName\`) on that document ID stay completely offline in ${displayWorkspaceDir} and are never uploaded to Unpaged cloud. ` +
+    `Follow-up edits, \`node_picture\`, and \`image_import\` (\`fileName\`) on that document ID stay completely offline in ${location} and are never uploaded to Unpaged cloud.${hostNote} ` +
     `Cloud-only tools (sharing, join links, folders, templates, comments, listeners, \`document_picture\`) do not apply to local files.`
   );
 }
@@ -286,11 +296,11 @@ function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST
     });
   }
 
-  async function ensureReady({ serverEntry, workspaceDir, passFile, initParams }) {
-    if (!serverEntry || !workspaceDir || !passFile) {
+  async function ensureReady({ command, args, initParams }) {
+    if (!command || !Array.isArray(args)) {
       throw new Error("Local whiteboards helper configuration is incomplete.");
     }
-    const key = `${serverEntry}\0${workspaceDir}\0${passFile}`;
+    const key = JSON.stringify([command, ...args]);
     if (child && runningKey === key && initPromise) {
       await initPromise;
       return;
@@ -304,14 +314,10 @@ function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST
     }
 
     stderrTail = "";
-    const spawned = spawnImpl(
-      process.execPath,
-      [serverEntry, "--workspace", workspaceDir, "--pass-file", passFile],
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const spawned = spawnImpl(command, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
     child = spawned;
     runningKey = key;
 
@@ -352,13 +358,21 @@ function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST
       if (child === spawned) resetChild();
       const reason = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
       const detail = stderrTail.trim();
-      failAllPending(
-        new Error(
-          detail
+      const lastLine = detail ? detail.split("\n").at(-1)?.trim() || "" : "";
+      const isDirectDesktopHelperMsg =
+        lastLine.startsWith("Unpaged isn't running") ||
+        lastLine.startsWith("Unpaged didn't start in time");
+      const err = new Error(
+        isDirectDesktopHelperMsg
+          ? lastLine
+          : detail
             ? `Local whiteboards helper exited (${reason}): ${detail.split("\n").slice(-2).join(" ")}`
             : `Local whiteboards helper exited (${reason}).`,
-        ),
       );
+      if (isDirectDesktopHelperMsg) {
+        err.directUserMessage = true;
+      }
+      failAllPending(err);
     });
 
     initPromise = (async () => {
@@ -377,7 +391,11 @@ function createLocalChildManager({ spawnImpl = spawn, requestTimeoutMs = REQUEST
       };
       const initReply = await rawRequest("initialize", handshakeParams);
       if (initReply?.error) {
-        throw new Error(initReply.error.message || "Local whiteboards helper rejected initialize.");
+        const err = new Error(initReply.error.message || "Local whiteboards helper rejected initialize.");
+        if (initReply.error.code === DESKTOP_ACCESS_REFUSED_CODE) {
+          err.directUserMessage = true;
+        }
+        throw err;
       }
       sendRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
     })();
@@ -520,7 +538,9 @@ export function createMcpBridge({
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
   lockTimeoutMs = undefined,
+  platform = process.platform,
   spawnImpl = spawn,
+  isDesktopSocketPresentImpl = isDesktopAppSocketPresent,
   emit = async () => {},
 } = {}) {
   let sessionId = null;
@@ -533,32 +553,94 @@ export function createMcpBridge({
   const localChild = createLocalChildManager({ spawnImpl, requestTimeoutMs });
   const localDocumentIds = new Set();
   const cloudDocumentIds = new Set();
-  let lastLocalWorkspaceDir = null;
+  let lastLocalTargetKey = null;
   let localIndexSyncedAt = 0;
 
   async function getActiveLocalEnv() {
     const config = await readLocalConfig({ homeDir, allowLoopback }).catch(() => null);
     if (!config) return null;
+
+    if (config.mode === LOCAL_MODE_DESKTOP) {
+      const desktopPresent = await isDesktopExecutableInstalled(config, { platform });
+      const displayApp = desktopAppDisplayPath(config.desktopExecutable, homeDir);
+      if (!desktopPresent) {
+        // If a previous standalone installation still exists alongside a
+        // removed desktop app, fall back cleanly; otherwise return a clear
+        // desktop_missing sentinel so explicit `local: true` calls explain why.
+        if (config.workspaceDir && config.serverDir && (await isLocalServerInstalled({ homeDir, config }))) {
+          const { passFile } = localPaths(homeDir);
+          const serverEntry = join(config.serverDir, LOCAL_SERVER_ENTRY_NAME);
+          const targetKey = `standalone:${config.workspaceDir}`;
+          if (lastLocalTargetKey && lastLocalTargetKey !== targetKey) {
+            localDocumentIds.clear();
+            localIndexSyncedAt = 0;
+          }
+          lastLocalTargetKey = targetKey;
+          return {
+            kind: "standalone",
+            config,
+            command: process.execPath,
+            args: [serverEntry, "--workspace", config.workspaceDir, "--pass-file", passFile],
+            workspaceDir: config.workspaceDir,
+            displayLocation: formatDisplayPath(config.workspaceDir, homeDir),
+          };
+        }
+        return {
+          kind: "desktop_missing",
+          config,
+          displayApp,
+          displayLocation: `Unpaged for Mac (${displayApp})`,
+        };
+      }
+      const targetKey = `desktop:${config.desktopExecutable}`;
+      if (lastLocalTargetKey && lastLocalTargetKey !== targetKey) {
+        localDocumentIds.clear();
+        localIndexSyncedAt = 0;
+      }
+      lastLocalTargetKey = targetKey;
+      return {
+        kind: LOCAL_MODE_DESKTOP,
+        config,
+        command: config.desktopExecutable,
+        args: ["--mcp"],
+        displayApp,
+        displayLocation: "your Unpaged Mac app's workspace folder",
+      };
+    }
+
     const installed = await isLocalServerInstalled({ homeDir, config });
     if (!installed) return null;
     const { passFile } = localPaths(homeDir);
     const serverEntry = join(config.serverDir, LOCAL_SERVER_ENTRY_NAME);
-    if (lastLocalWorkspaceDir && lastLocalWorkspaceDir !== config.workspaceDir) {
+    const targetKey = `standalone:${config.workspaceDir}`;
+    if (lastLocalTargetKey && lastLocalTargetKey !== targetKey) {
       localDocumentIds.clear();
       localIndexSyncedAt = 0;
     }
-    lastLocalWorkspaceDir = config.workspaceDir;
+    lastLocalTargetKey = targetKey;
     return {
+      kind: "standalone",
       config,
+      command: process.execPath,
+      args: [serverEntry, "--workspace", config.workspaceDir, "--pass-file", passFile],
       workspaceDir: config.workspaceDir,
-      serverEntry,
-      passFile,
-      displayWorkspaceDir: formatDisplayPath(config.workspaceDir, homeDir),
+      displayLocation: formatDisplayPath(config.workspaceDir, homeDir),
     };
   }
 
+  function isRunnableLocalEnv(localEnv) {
+    return Boolean(localEnv && (localEnv.kind === LOCAL_MODE_DESKTOP || localEnv.kind === "standalone"));
+  }
+
+  function localUnavailableMessage(localEnv) {
+    if (localEnv?.kind === "desktop_missing") {
+      return `Unpaged for Mac was not found at ${localEnv.displayApp}. Reinstall the Mac app or run \`npx unpaged-cli\` in a terminal to switch to browser Local files.`;
+    }
+    return "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal to enable local whiteboards (if Local files are active on your account), then try again.";
+  }
+
   function passFailureMessage(outcome, localEnv) {
-    const folder = localEnv.displayWorkspaceDir;
+    const folder = localEnv.displayLocation;
     if (outcome.status === "denied") {
       if (outcome.reason === "unverified") {
         return `Local files need a verified email address on your Unpaged account. Your existing .unpaged files in ${folder} are untouched.`;
@@ -575,6 +657,10 @@ export function createMcpBridge({
   }
 
   async function ensurePassForLocalCall(localEnv) {
+    if (localEnv.kind === LOCAL_MODE_DESKTOP) {
+      // Unpaged for Mac enforces its own 30-day offline license inside the app.
+      return { ok: true };
+    }
     const passOutcome = await ensureLocalPassFresh({
       homeDir,
       serverOrigin: localEnv.config.serverOrigin,
@@ -620,18 +706,29 @@ export function createMcpBridge({
   }
 
   async function isLocalDocumentId(documentId, localEnv) {
-    if (!localEnv || typeof documentId !== "string" || !documentId) return false;
+    if (!isRunnableLocalEnv(localEnv) || typeof documentId !== "string" || !documentId) return false;
     if (localDocumentIds.has(documentId)) return true;
     if (cloudDocumentIds.has(documentId)) return false;
     if (now() - localIndexSyncedAt < LOCAL_INDEX_TTL_MS && localIndexSyncedAt > 0) {
       return false;
     }
-    // Cache miss: ask the local child for its folder listing so pasted local IDs
-    // in a fresh agent session still route strictly offline. If local pass is
-    // expired/missing, silently return false so online web documents still work.
-    const onDisk = await readLocalPass({ homeDir }).catch(() => null);
-    if (!isLocalPassValid(onDisk, now())) {
-      return false;
+    if (localEnv.kind === LOCAL_MODE_DESKTOP) {
+      // Never cold-launch the Unpaged Mac desktop app just to probe an unknown
+      // document ID (which may be a regular web whiteboard). Only probe if the
+      // desktop helper is already connected or the app's socket already exists.
+      const alreadyRunning =
+        localChild.isRunning() ||
+        (await isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false));
+      if (!alreadyRunning) {
+        return false;
+      }
+    } else {
+      // Standalone cache miss: only scan when an unexpired offline pass exists
+      // so an expired local pass never breaks online web whiteboards.
+      const onDisk = await readLocalPass({ homeDir }).catch(() => null);
+      if (!isLocalPassValid(onDisk, now())) {
+        return false;
+      }
     }
     try {
       const reply = await localChild.call(
@@ -668,12 +765,10 @@ export function createMcpBridge({
       );
     } catch (error) {
       if (hasId(message)) {
-        await emit(
-          makeToolErrorResult(
-            message.id,
-            `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`,
-          ),
-        );
+        const text = error?.directUserMessage
+          ? error.message
+          : `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`;
+        await emit(makeToolErrorResult(message.id, text));
       }
       return;
     }
@@ -686,22 +781,20 @@ export function createMcpBridge({
 
     let result = reply?.result ?? { content: [] };
     if (!result.isError) {
+      const extraMeta =
+        localEnv.kind === LOCAL_MODE_DESKTOP
+          ? { local: true, host: "desktop", app: localEnv.displayApp }
+          : { local: true, folder: localEnv.workspaceDir };
       if (toolName === "document_create") {
         const parsed = parseFirstJsonTextContent(result);
         if (typeof parsed?.id === "string" && parsed.id) {
           localDocumentIds.add(parsed.id);
           cloudDocumentIds.delete(parsed.id);
         }
-        result = enrichLocalJsonResult(result, {
-          local: true,
-          folder: localEnv.config.workspaceDir,
-        });
+        result = enrichLocalJsonResult(result, extraMeta);
       } else if (toolName === "document_list") {
         recordLocalIdsFromList(result);
-        result = enrichLocalJsonResult(result, {
-          local: true,
-          folder: localEnv.config.workspaceDir,
-        });
+        result = enrichLocalJsonResult(result, extraMeta);
       } else if (toolName === "document_delete" && typeof toolArgs?.documentId === "string") {
         localDocumentIds.delete(toolArgs.documentId);
       }
@@ -940,9 +1033,9 @@ export function createMcpBridge({
     const toolsCap = isPlainObject(capabilities.tools) ? { ...capabilities.tools } : {};
     capabilities.tools = { ...toolsCap, listChanged: true };
     const decorated = { ...base, capabilities };
-    if (localEnv) {
+    if (isRunnableLocalEnv(localEnv)) {
       const existingInstructions = typeof decorated.instructions === "string" ? decorated.instructions : "";
-      decorated.instructions = `${existingInstructions}${localInstructionsSuffix(localEnv.displayWorkspaceDir)}`.trim();
+      decorated.instructions = `${existingInstructions}${localInstructionsSuffix(localEnv)}`.trim();
     }
     return decorated;
   }
@@ -952,8 +1045,8 @@ export function createMcpBridge({
     const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
       ? requestedVersion
       : SUPPORTED_PROTOCOL_VERSIONS.at(-1);
-    const instructions = localEnv
-      ? `${STANDBY_INSTRUCTIONS}${localInstructionsSuffix(localEnv.displayWorkspaceDir)}`
+    const instructions = isRunnableLocalEnv(localEnv)
+      ? `${STANDBY_INSTRUCTIONS}${localInstructionsSuffix(localEnv)}`
       : STANDBY_INSTRUCTIONS;
     return {
       protocolVersion,
@@ -1135,15 +1228,20 @@ export function createMcpBridge({
 
     if (method === "tools/list") {
       const localEnv = await getActiveLocalEnv();
+      const canUseOfflineLocalTools = async () => {
+        if (!isRunnableLocalEnv(localEnv)) return false;
+        if (localEnv.kind === LOCAL_MODE_DESKTOP) return true;
+        const onDiskPass = await readLocalPass({ homeDir }).catch(() => null);
+        return isLocalPassValid(onDiskPass, now());
+      };
       const sessionState = await ensureRemoteSession();
       if (sessionState.kind === "auth_required") {
         standbyMode = true;
-        const onDiskPass = localEnv ? await readLocalPass({ homeDir }).catch(() => null) : null;
-        if (localEnv && isLocalPassValid(onDiskPass, now())) {
+        if (await canUseOfflineLocalTools()) {
           try {
             const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
             const localTools = Array.isArray(localReply?.result?.tools)
-              ? augmentToolsForLocal(localReply.result.tools, localEnv.displayWorkspaceDir)
+              ? augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation)
               : [];
             if (hasId(message)) {
               await emit({ jsonrpc: "2.0", id, result: { tools: [STANDBY_LOGIN_TOOL, ...localTools] } });
@@ -1160,10 +1258,9 @@ export function createMcpBridge({
       }
       if (sessionState.kind !== "ok") {
         // Offline resilience: if Unpaged cloud cannot be reached but local mode
-        // has a valid offline pass, still serve the local server's tool list so
-        // the user can work on local .unpaged files completely offline.
-        const onDiskPass = localEnv ? await readLocalPass({ homeDir }).catch(() => null) : null;
-        if (localEnv && isLocalPassValid(onDiskPass, now())) {
+        // is ready (Mac desktop app or valid 12-hour offline pass), serve the
+        // local tool list so local .unpaged files keep working completely offline.
+        if (await canUseOfflineLocalTools()) {
           try {
             const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
             if (Array.isArray(localReply?.result?.tools)) {
@@ -1172,7 +1269,7 @@ export function createMcpBridge({
                   jsonrpc: "2.0",
                   id,
                   result: {
-                    tools: augmentToolsForLocal(localReply.result.tools, localEnv.displayWorkspaceDir),
+                    tools: augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation),
                   },
                 });
               }
@@ -1186,7 +1283,7 @@ export function createMcpBridge({
         return;
       }
       standbyMode = false;
-      if (!localEnv) {
+      if (!isRunnableLocalEnv(localEnv)) {
         await forwardWithSessionRetry(message);
         return;
       }
@@ -1196,7 +1293,7 @@ export function createMcpBridge({
             ...outMessage,
             result: {
               ...outMessage.result,
-              tools: augmentToolsForLocal(outMessage.result.tools, localEnv.displayWorkspaceDir),
+              tools: augmentToolsForLocal(outMessage.result.tools, localEnv.displayLocation),
             },
           };
         }
@@ -1244,14 +1341,9 @@ export function createMcpBridge({
       // 1. Explicit `local: true` on document_create / document_list: never leak to cloud.
       if (toolName === "document_create" && rawArgs.local === true) {
         const localEnv = await getActiveLocalEnv();
-        if (!localEnv) {
+        if (!isRunnableLocalEnv(localEnv)) {
           if (hasId(message)) {
-            await emit(
-              makeToolErrorResult(
-                id,
-                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal to enable local whiteboards (if Local files are active on your account), then try again.",
-              ),
-            );
+            await emit(makeToolErrorResult(id, localUnavailableMessage(localEnv)));
           }
           return;
         }
@@ -1264,14 +1356,9 @@ export function createMcpBridge({
 
       if (toolName === "document_list" && rawArgs.local === true) {
         const localEnv = await getActiveLocalEnv();
-        if (!localEnv) {
+        if (!isRunnableLocalEnv(localEnv)) {
           if (hasId(message)) {
-            await emit(
-              makeToolErrorResult(
-                id,
-                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal to enable local whiteboards (if Local files are active on your account), then try again.",
-              ),
-            );
+            await emit(makeToolErrorResult(id, localUnavailableMessage(localEnv)));
           }
           return;
         }
@@ -1293,14 +1380,9 @@ export function createMcpBridge({
       // 2. image_import with `fileName` is strictly local-only.
       if (toolName === "image_import" && rawArgs.fileName !== undefined) {
         const localEnv = await getActiveLocalEnv();
-        if (!localEnv) {
+        if (!isRunnableLocalEnv(localEnv)) {
           if (hasId(message)) {
-            await emit(
-              makeToolErrorResult(
-                id,
-                "Local whiteboards are not set up on this computer yet. Run `npx unpaged-cli` in a terminal first.",
-              ),
-            );
+            await emit(makeToolErrorResult(id, localUnavailableMessage(localEnv)));
           }
           return;
         }
@@ -1327,13 +1409,13 @@ export function createMcpBridge({
       const documentId = typeof rawArgs.documentId === "string" ? rawArgs.documentId : null;
       if (documentId) {
         const localEnv = await getActiveLocalEnv();
-        if (localEnv && (await isLocalDocumentId(documentId, localEnv))) {
+        if (isRunnableLocalEnv(localEnv) && (await isLocalDocumentId(documentId, localEnv))) {
           if (!LOCAL_CAPABLE_DOC_TOOLS.has(toolName)) {
             if (hasId(message)) {
               await emit(
                 makeToolErrorResult(
                   id,
-                  `\`${toolName}\` is only available for online Unpaged whiteboards, not local .unpaged files. Your local file in ${localEnv.displayWorkspaceDir} stays completely offline.`,
+                  `\`${toolName}\` is only available for online Unpaged whiteboards, not local .unpaged files. Your local file in ${localEnv.displayLocation} stays completely offline.`,
                 ),
               );
             }
@@ -1344,7 +1426,7 @@ export function createMcpBridge({
               await emit(
                 makeToolErrorResult(
                   id,
-                  `Local whiteboards stay offline and cannot import web URLs. Place the picture file in ${localEnv.displayWorkspaceDir} and call \`image_import\` with \`fileName\` instead.`,
+                  `Local whiteboards stay offline and cannot import web URLs. Place the picture file in ${localEnv.displayLocation} and call \`image_import\` with \`fileName\` instead.`,
                 ),
               );
             }
@@ -1363,7 +1445,7 @@ export function createMcpBridge({
       const docId = extractDocumentIdFromResourceUri(params?.uri);
       if (docId) {
         const localEnv = await getActiveLocalEnv();
-        if (localEnv && (await isLocalDocumentId(docId, localEnv))) {
+        if (isRunnableLocalEnv(localEnv) && (await isLocalDocumentId(docId, localEnv))) {
           const passCheck = await ensurePassForLocalCall(localEnv);
           if (!passCheck.ok) {
             if (hasId(message)) {
@@ -1382,7 +1464,10 @@ export function createMcpBridge({
             }
           } catch (error) {
             if (hasId(message)) {
-              await emit(makeJsonRpcError(id, -32000, `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`));
+              const text = error?.directUserMessage
+                ? error.message
+                : `Local whiteboards helper failed: ${error?.message ?? "unknown error"}`;
+              await emit(makeJsonRpcError(id, -32000, text));
             }
           }
           return;

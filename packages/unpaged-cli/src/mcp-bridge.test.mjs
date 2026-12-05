@@ -18,6 +18,7 @@ import {
 } from "./auth-store.mjs";
 import {
   LOCAL_MCP_PASS_PATH,
+  LOCAL_MODE_DESKTOP,
   localPaths,
   readLocalPass,
   writeLocalConfig,
@@ -1206,5 +1207,292 @@ describe("mcp-bridge unified web + local routing", () => {
 
       await bridge.shutdown();
     });
+  });
+
+  it("routes local calls through Unpaged for Mac (--mcp), avoids launching the Mac app for web whiteboards, surfaces -32010 license refusals cleanly, and works offline", async () => {
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web whiteboard.", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web whiteboards.", inputSchema: { type: "object", properties: {} } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+
+    try {
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        // Fake `unpaged --mcp` binary enforcing exact single `--mcp` arg and supporting license refusal toggle via flag file
+        const refuseFlagFile = join(homeDir, "refuse-license.flag");
+        const fakeMacScript = `#!${process.execPath}
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+if (process.argv.length !== 3 || process.argv[2] !== "--mcp") {
+  process.stderr.write("Unpaged --mcp takes no other arguments.\\n");
+  process.exit(2);
+}
+
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (existsSync(${JSON.stringify(refuseFlagFile)})) {
+    if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32010, message: "Unpaged isn't activated yet. Open Unpaged to activate your license." } });
+    }
+    process.exit(0);
+  }
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-03-26", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "unpaged-desktop", version: "0.1.0" } },
+    });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List docs", inputSchema: { type: "object", properties: {} } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ documents: [{ id: "mac-doc-1", title: "Mac Live Plan", file: "Mac Live Plan.unpaged" }], skippedFiles: { locked: [], unreadable: [], duplicates: [] } }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_create") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ id: "mac-doc-1", title: msg.params.arguments.title, rootNodeId: "mac-root-1", file: msg.params.arguments.title + ".unpaged" }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ desktopTool: msg.params.name, args: msg.params.arguments }) }] },
+    });
+  }
+});
+`;
+        await writeFile(macExec, fakeMacScript, { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { mode: LOCAL_MODE_DESKTOP, desktopExecutable: macExec, serverOrigin: mock.origin },
+          { homeDir, allowLoopback: true },
+        );
+
+        let passCalls = 0;
+        const fetchSpy = async (url, init) => {
+          if (String(url).endsWith(LOCAL_MCP_PASS_PATH)) {
+            passCalls++;
+            throw new Error("desktop mode must never request a 12-hour local pass");
+          }
+          return globalThis.fetch(url, init);
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          fetchImpl: fetchSpy,
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          assert.match(emitted[0].result.instructions, /Unpaged for Mac/);
+          assert.equal(bridge.getState().localChildRunning, false, "initialize must not launch Mac app");
+
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.equal(bridge.getState().localChildRunning, false, "online tools/list must not launch Mac app");
+
+          // Calling a web document ID while Mac app is not running must NOT launch Mac app!
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "unseen-web-id" } },
+          });
+          assert.equal(bridge.getState().localChildRunning, false, "unseen web documentId must not cold-launch Mac app");
+          assert.equal(emitted[2].result.content[0].text, "ok:element_create");
+
+          const cloudBeforeLocal = mock.requests.length;
+
+          // Creating a local whiteboard launches `unpaged --mcp` with ZERO cloud or pass HTTP calls
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Mac Live Plan", local: true, folderId: "visual-plans" } },
+          });
+          assert.equal(bridge.getState().localChildRunning, true);
+          const created = JSON.parse(emitted[3].result.content[0].text);
+          assert.equal(created.id, "mac-doc-1");
+          assert.equal(created.local, true);
+          assert.equal(created.host, "desktop");
+          assert.equal(created.folder, undefined);
+
+          // Follow-up edit goes to Mac app; cloud-only tool is hard-blocked
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(JSON.parse(emitted[4].result.content[0].text).desktopTool, "element_create");
+
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: { name: "document_share", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(emitted[5].result.isError, true);
+          assert.equal(mock.requests.length, cloudBeforeLocal, "zero cloud requests during desktop local operations");
+          assert.equal(passCalls, 0, "desktop mode never mints 12-hour passes");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // Offline desktop session works from cold start with zero network calls and no local-pass.json
+        const offlineEmitted = [];
+        const offlineBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          fetchImpl: async () => {
+            throw new Error("ENETUNREACH");
+          },
+          emit: async (m) => offlineEmitted.push(m),
+        });
+        try {
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
+        } finally {
+          await offlineBridge.shutdown();
+        }
+
+        // Fresh bridge with an already-running Mac app socket probes on cache miss and routes offline without touching cloud
+        const cloudBeforeSocketProbe = mock.requests.length;
+        const socketEmitted = [];
+        const socketBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          fetchImpl: fetchSpy,
+          isDesktopSocketPresentImpl: async () => true,
+          emit: async (m) => socketEmitted.push(m),
+        });
+        try {
+          await socketBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(JSON.parse(socketEmitted[0].result.content[0].text).desktopTool, "element_create");
+          assert.equal(mock.requests.length, cloudBeforeSocketProbe, "running Mac app cache-miss probe never calls cloud");
+        } finally {
+          await socketBridge.shutdown();
+        }
+
+        // Desktop -32010 license refusal surfaces cleanly verbatim without cloud fallthrough
+        await writeFile(refuseFlagFile, "1", "utf8");
+        const refusedEmitted = [];
+        const refusedBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          emit: async (m) => refusedEmitted.push(m),
+        });
+        try {
+          await refusedBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Unlicensed", local: true } },
+          });
+          assert.equal(refusedEmitted[0].result.isError, true);
+          assert.equal(
+            refusedEmitted[0].result.content[0].text,
+            "Unpaged isn't activated yet. Open Unpaged to activate your license.",
+          );
+        } finally {
+          await refusedBridge.shutdown();
+        }
+
+        // Removed Mac app refuses local: true cleanly without leaking to cloud
+        await rm(macExec, { force: true });
+        const missingEmitted = [];
+        const missingBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          emit: async (m) => missingEmitted.push(m),
+        });
+        try {
+          await missingBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Missing App", local: true } },
+          });
+          assert.equal(missingEmitted[0].result.isError, true);
+          assert.match(missingEmitted[0].result.content[0].text, /Unpaged for Mac was not found/);
+        } finally {
+          await missingBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
   });
 });

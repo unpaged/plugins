@@ -47,7 +47,7 @@ rounds append new records instead of rewriting history.
   draw the nested `📐 As built` canvas with the same `node_create_with_elements`
   and `node_picture` calls (they route offline by `documentId`), skip
   `document_picture`, PR preview splicing, and listener checks, and reply with
-  the `.unpaged` file name and folder (**Local files → Open file**).
+  the `.unpaged` file name (**Unpaged for Mac** or **Local files → Open file**).
 
 Repository operations here are read-only, such as `git status`, `git rev-parse`,
 `git merge-base`, `git log`, `git diff`, `git show`, and `gh pr view` (with one

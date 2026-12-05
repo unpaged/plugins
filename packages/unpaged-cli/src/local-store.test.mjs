@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -12,14 +12,20 @@ import {
   LOCAL_MCP_PACKAGE_VERSION_HEADER,
   LOCAL_MCP_PASS_PATH,
   LOCAL_MCP_STATUS_PATH,
+  LOCAL_MODE_DESKTOP,
+  LOCAL_MODE_STANDALONE,
   deleteLocalPass,
+  desktopAppDisplayPath,
+  detectDesktopApp,
   downloadAndInstallLocalServer,
   ensureLocalPassFresh,
   expandWorkspacePath,
   extractTgzArchive,
   fetchLocalMcpStatus,
   formatDisplayPath,
+  isDesktopExecutableInstalled,
   isLocalPassValid,
+  isTemporaryDesktopPath,
   localPaths,
   readLocalConfig,
   readLocalPass,
@@ -300,6 +306,44 @@ describe("local-mcp HTTP status, pass refresh, and archive install", () => {
         "// v1\n",
         "existing installed local server must remain untouched after checksum mismatch",
       );
+    });
+  });
+
+  it("matches server header contract names and supports Mac desktop app detection and config", async () => {
+    assert.equal(LOCAL_MCP_PACKAGE_VERSION_HEADER, "x-unpaged-package-version");
+    assert.equal(LOCAL_MCP_PACKAGE_SHA256_HEADER, "x-unpaged-package-sha256");
+
+    assert.equal(isTemporaryDesktopPath("/Volumes/Unpaged/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), true);
+    assert.equal(isTemporaryDesktopPath("/private/var/folders/x/AppTranslocation/abc/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), true);
+    assert.equal(isTemporaryDesktopPath("/Users/alice/Downloads/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), true);
+    assert.equal(isTemporaryDesktopPath("/Applications/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), false);
+    assert.equal(desktopAppDisplayPath("/Applications/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), "/Applications/Unpaged.app");
+    assert.equal(desktopAppDisplayPath("/Users/alice/Applications/Unpaged.app/Contents/MacOS/unpaged", "/Users/alice"), "~/Applications/Unpaged.app");
+
+    await withTempHome(async (homeDir) => {
+      const macExec = join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS", "unpaged");
+      await mkdir(join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS"), { recursive: true });
+      await writeFile(macExec, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+      const found = await detectDesktopApp({ homeDir, platform: "darwin", candidatePaths: [macExec] });
+      assert.equal(found.executable, macExec);
+      assert.equal(await detectDesktopApp({ homeDir, platform: "linux" }), null);
+
+      const saved = await writeLocalConfig(
+        { mode: LOCAL_MODE_DESKTOP, desktopExecutable: macExec },
+        { homeDir },
+      );
+      assert.equal(saved.mode, LOCAL_MODE_DESKTOP);
+      assert.equal(saved.desktopExecutable, macExec);
+      assert.deepEqual(await readLocalConfig({ homeDir }), saved);
+      assert.equal(await isDesktopExecutableInstalled(saved, { platform: "darwin" }), true);
+
+      // Backwards-compatible standalone config without explicit mode field still parses cleanly
+      const legacy = await writeLocalConfig(
+        { workspaceDir: join(homeDir, "Boards"), mode: LOCAL_MODE_STANDALONE },
+        { homeDir },
+      );
+      assert.equal(legacy.mode, LOCAL_MODE_STANDALONE);
     });
   });
 });

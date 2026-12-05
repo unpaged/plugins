@@ -8,8 +8,9 @@
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
@@ -28,11 +29,15 @@ export const LOCAL_SERVER_ENTRY_NAME = "index.js";
 export const LOCAL_CONFIG_SCHEMA_VERSION = 1;
 export const LOCAL_PASS_SCHEMA_VERSION = 1;
 
+export const LOCAL_MODE_DESKTOP = "desktop";
+export const LOCAL_MODE_STANDALONE = "standalone";
+export const DESKTOP_APP_BUNDLE_ID = "io.unpaged.desktop";
+
 export const LOCAL_MCP_STATUS_PATH = "/local-mcp/status";
 export const LOCAL_MCP_PASS_PATH = "/local-mcp/pass";
 export const LOCAL_MCP_PACKAGE_PATH = "/local-mcp/package.tgz";
-export const LOCAL_MCP_PACKAGE_VERSION_HEADER = "x-unpaged-local-package-version";
-export const LOCAL_MCP_PACKAGE_SHA256_HEADER = "x-unpaged-local-package-sha256";
+export const LOCAL_MCP_PACKAGE_VERSION_HEADER = "x-unpaged-package-version";
+export const LOCAL_MCP_PACKAGE_SHA256_HEADER = "x-unpaged-package-sha256";
 
 export const LOCAL_PASS_REFRESH_MARGIN_MS = 4 * 60 * 60 * 1000;
 export const LOCAL_CONFIG_MAX_BYTES = 16 * 1024;
@@ -142,6 +147,108 @@ export function formatDisplayPath(absPath, homeDir = homedir()) {
   return normalizedPath;
 }
 
+export function defaultDesktopCandidatePaths(homeDir = homedir()) {
+  return [
+    "/Applications/Unpaged.app/Contents/MacOS/unpaged",
+    join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS", "unpaged"),
+  ];
+}
+
+export function isTemporaryDesktopPath(filePath, homeDir = homedir()) {
+  if (typeof filePath !== "string" || !filePath) return true;
+  const normalized = resolve(filePath);
+  const downloadsDir = resolve(homeDir, "Downloads");
+  return (
+    normalized.startsWith("/Volumes/") ||
+    normalized.includes("/AppTranslocation/") ||
+    normalized === downloadsDir ||
+    normalized.startsWith(`${downloadsDir}/`)
+  );
+}
+
+export function desktopAppDisplayPath(executable, homeDir = homedir()) {
+  if (typeof executable !== "string" || !executable) return "";
+  const normalized = resolve(executable);
+  const suffix = "/Contents/MacOS/unpaged";
+  const bundlePath = normalized.endsWith(suffix)
+    ? normalized.slice(0, -suffix.length)
+    : normalized;
+  return formatDisplayPath(bundlePath, homeDir);
+}
+
+async function isExecutableRegularFile(filePath, platform = process.platform) {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    await access(filePath, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects an installed copy of Unpaged for Mac in `/Applications` or
+ * `~/Applications` (ignoring temporary mount/Downloads locations). Returns
+ * `{ executable, appPath }` or `null`.
+ */
+export async function detectDesktopApp({
+  homeDir = homedir(),
+  platform = process.platform,
+  candidatePaths = null,
+} = {}) {
+  if (!candidatePaths && platform !== "darwin") {
+    return null;
+  }
+  const candidates = candidatePaths ?? defaultDesktopCandidatePaths(homeDir);
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "string") continue;
+    if (!candidatePaths && isTemporaryDesktopPath(candidate, homeDir)) continue;
+    if (await isExecutableRegularFile(candidate, platform)) {
+      const normalized = resolve(candidate);
+      const suffix = "/Contents/MacOS/unpaged";
+      return {
+        executable: normalized,
+        appPath: normalized.endsWith(suffix) ? normalized.slice(0, -suffix.length) : normalized,
+      };
+    }
+  }
+  return null;
+}
+
+export async function isDesktopExecutableInstalled(config, { platform = process.platform } = {}) {
+  if (!config || config.mode !== LOCAL_MODE_DESKTOP || typeof config.desktopExecutable !== "string") {
+    return false;
+  }
+  return isExecutableRegularFile(config.desktopExecutable, platform);
+}
+
+/**
+ * Returns true if the Unpaged Mac desktop app's Unix agent socket already
+ * exists on disk, meaning the app is currently running and can answer without
+ * being cold-launched.
+ */
+export async function isDesktopAppSocketPresent({
+  homeDir = homedir(),
+  platform = process.platform,
+  socketPaths = null,
+} = {}) {
+  if (!socketPaths && platform !== "darwin") return false;
+  const candidates = socketPaths ?? [
+    join(homeDir, "Library", "Application Support", DESKTOP_APP_BUNDLE_ID, "agent.sock"),
+    join(tmpdir(), DESKTOP_APP_BUNDLE_ID, "agent.sock"),
+  ];
+  for (const sockPath of candidates) {
+    try {
+      const info = await stat(sockPath);
+      if (info.isSocket()) return true;
+    } catch {
+      // Missing or inaccessible.
+    }
+  }
+  return false;
+}
+
 export function parseLocalConfig(raw, { allowLoopback = false } = {}) {
   let data;
   try {
@@ -151,20 +258,50 @@ export function parseLocalConfig(raw, { allowLoopback = false } = {}) {
   }
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   if (data.schemaVersion !== LOCAL_CONFIG_SCHEMA_VERSION) return null;
-  if (typeof data.workspaceDir !== "string" || !data.workspaceDir.trim() || data.workspaceDir.includes("\0")) {
-    return null;
-  }
-  if (typeof data.serverDir !== "string" || !data.serverDir.trim() || data.serverDir.includes("\0")) {
-    return null;
-  }
+
+  const mode = data.mode === undefined ? LOCAL_MODE_STANDALONE : data.mode;
+  if (mode !== LOCAL_MODE_DESKTOP && mode !== LOCAL_MODE_STANDALONE) return null;
+
   const serverOrigin =
     data.serverOrigin === undefined
       ? DEFAULT_SERVER_ORIGIN
       : normalizeAllowedOrigin(data.serverOrigin, { allowLoopback });
   if (!serverOrigin) return null;
 
+  if (mode === LOCAL_MODE_DESKTOP) {
+    if (
+      typeof data.desktopExecutable !== "string" ||
+      !data.desktopExecutable.trim() ||
+      data.desktopExecutable.includes("\0")
+    ) {
+      return null;
+    }
+    const record = {
+      schemaVersion: LOCAL_CONFIG_SCHEMA_VERSION,
+      mode: LOCAL_MODE_DESKTOP,
+      desktopExecutable: data.desktopExecutable.trim(),
+      serverOrigin,
+      updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : new Date(0).toISOString(),
+    };
+    if (typeof data.workspaceDir === "string" && data.workspaceDir.trim() && !data.workspaceDir.includes("\0")) {
+      record.workspaceDir = data.workspaceDir.trim();
+    }
+    if (typeof data.serverDir === "string" && data.serverDir.trim() && !data.serverDir.includes("\0")) {
+      record.serverDir = data.serverDir.trim();
+    }
+    return record;
+  }
+
+  if (typeof data.workspaceDir !== "string" || !data.workspaceDir.trim() || data.workspaceDir.includes("\0")) {
+    return null;
+  }
+  if (typeof data.serverDir !== "string" || !data.serverDir.trim() || data.serverDir.includes("\0")) {
+    return null;
+  }
+
   const record = {
     schemaVersion: LOCAL_CONFIG_SCHEMA_VERSION,
+    mode: LOCAL_MODE_STANDALONE,
     workspaceDir: data.workspaceDir.trim(),
     serverDir: data.serverDir.trim(),
     serverOrigin,
@@ -178,6 +315,9 @@ export function parseLocalConfig(raw, { allowLoopback = false } = {}) {
   }
   if (typeof data.nativeDepsOk === "boolean") {
     record.nativeDepsOk = data.nativeDepsOk;
+  }
+  if (typeof data.preferStandalone === "boolean") {
+    record.preferStandalone = data.preferStandalone;
   }
   return record;
 }
@@ -197,10 +337,12 @@ export async function readLocalConfig({ homeDir = homedir(), allowLoopback = fal
 
 export async function writeLocalConfig(record, { homeDir = homedir(), allowLoopback = false } = {}) {
   const { configFile, serverDir } = localPaths(homeDir);
+  const mode = record.mode ?? LOCAL_MODE_STANDALONE;
   const normalized = parseLocalConfig(
     {
       schemaVersion: LOCAL_CONFIG_SCHEMA_VERSION,
-      serverDir,
+      mode,
+      ...(mode === LOCAL_MODE_STANDALONE ? { serverDir } : {}),
       serverOrigin: DEFAULT_SERVER_ORIGIN,
       ...record,
       updatedAt: record.updatedAt ?? new Date().toISOString(),

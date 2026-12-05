@@ -21,13 +21,18 @@ import {
   parseOnlyList,
 } from "./agents.mjs";
 import {
+  LOCAL_MODE_DESKTOP,
+  LOCAL_MODE_STANDALONE,
   defaultInstallLocalDeps,
   deleteLocalPass,
+  desktopAppDisplayPath,
+  detectDesktopApp,
   downloadAndInstallLocalServer,
   ensureLocalPassFresh,
   expandWorkspacePath,
   fetchLocalMcpStatus,
   formatDisplayPath,
+  isDesktopExecutableInstalled,
   isLocalPassValid,
   isLocalServerInstalled,
   localPaths,
@@ -177,6 +182,7 @@ export async function runCli(
     loginImpl = loginWithOAuth,
     logoutImpl = logoutAndRevoke,
     confirmPrompt = defaultConfirm,
+    detectDesktopAppImpl = detectDesktopApp,
     installLocalDepsImpl = defaultInstallLocalDeps,
     installLocalServerImpl = downloadAndInstallLocalServer,
   } = {},
@@ -251,9 +257,21 @@ export async function runCli(
     const agents = await detectAgentsImpl({ env, platform, nodeMajor, homeDir });
     const localConfig = await readLocalConfig({ homeDir, allowLoopback });
     const localPass = await readLocalPass({ homeDir });
-    const serverInstalled = await isLocalServerInstalled({ homeDir, config: localConfig });
+    const isDesktopMode = localConfig?.mode === LOCAL_MODE_DESKTOP;
+    const desktopInstalled = isDesktopMode
+      ? await isDesktopExecutableInstalled(localConfig, { platform })
+      : false;
+    const serverInstalled = isDesktopMode
+      ? false
+      : await isLocalServerInstalled({ homeDir, config: localConfig });
     const nowMs = now();
-    const passStatus = !localPass ? "missing" : isLocalPassValid(localPass, nowMs) ? "valid" : "expired";
+    const passStatus = isDesktopMode
+      ? "managed-by-app"
+      : !localPass
+        ? "missing"
+        : isLocalPassValid(localPass, nowMs)
+          ? "valid"
+          : "expired";
 
     if (options.json) {
       out(
@@ -267,11 +285,14 @@ export async function runCli(
             },
             local: {
               configured: Boolean(localConfig),
+              mode: localConfig?.mode ?? null,
+              desktopExecutable: localConfig?.desktopExecutable ?? null,
+              desktopInstalled,
               workspaceDir: localConfig?.workspaceDir ?? null,
               serverInstalled,
               packageVersion: localConfig?.packageVersion ?? null,
               passStatus,
-              passExpiresAt: localPass?.expiresAt ?? null,
+              passExpiresAt: isDesktopMode ? null : (localPass?.expiresAt ?? null),
             },
             agents: agents.map((a) => ({
               id: a.id,
@@ -300,17 +321,24 @@ export async function runCli(
             : 'not signed in (run "npx unpaged-cli login")';
     out(`Unpaged sign-in: ${authSummary}`);
     if (localConfig || localPass) {
-      const folderDisplay = localConfig ? formatDisplayPath(localConfig.workspaceDir, homeDir) : "(no folder configured)";
       let localDetail;
-      if (!serverInstalled) {
-        localDetail = `${folderDisplay} (helper not installed — run "npx unpaged-cli")`;
-      } else if (passStatus === "valid") {
-        const versionTag = localConfig?.packageVersion ? `v${localConfig.packageVersion}, ` : "";
-        localDetail = `ready in ${folderDisplay} (${versionTag}offline pass valid until ${new Date(localPass.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`;
-      } else if (passStatus === "expired") {
-        localDetail = `${folderDisplay} (offline pass expired — run "npx unpaged-cli" to refresh)`;
+      if (isDesktopMode) {
+        const appDisplay = desktopAppDisplayPath(localConfig.desktopExecutable, homeDir);
+        localDetail = desktopInstalled
+          ? `ready via Unpaged for Mac (${appDisplay})`
+          : `Unpaged for Mac not found at ${appDisplay} — reinstall it or run "npx unpaged-cli"`;
       } else {
-        localDetail = `${folderDisplay} (offline pass missing — run "npx unpaged-cli")`;
+        const folderDisplay = localConfig ? formatDisplayPath(localConfig.workspaceDir, homeDir) : "(no folder configured)";
+        if (!serverInstalled) {
+          localDetail = `${folderDisplay} (helper not installed — run "npx unpaged-cli")`;
+        } else if (passStatus === "valid") {
+          const versionTag = localConfig?.packageVersion ? `v${localConfig.packageVersion}, ` : "";
+          localDetail = `ready in ${folderDisplay} (${versionTag}offline pass valid until ${new Date(localPass.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`;
+        } else if (passStatus === "expired") {
+          localDetail = `${folderDisplay} (offline pass expired — run "npx unpaged-cli" to refresh)`;
+        } else {
+          localDetail = `${folderDisplay} (offline pass missing — run "npx unpaged-cli")`;
+        }
       }
       out(`Local whiteboards: ${localDetail}`);
     }
@@ -405,6 +433,7 @@ export async function runCli(
       fetchImpl,
       now,
       confirmPrompt,
+      detectDesktopAppImpl,
       installLocalDepsImpl,
       installLocalServerImpl,
       env,
@@ -477,6 +506,7 @@ export async function runCli(
     fetchImpl,
     now,
     confirmPrompt,
+    detectDesktopAppImpl,
     installLocalDepsImpl,
     installLocalServerImpl,
     env,
@@ -509,7 +539,7 @@ export async function runCli(
 
 async function refreshExistingLocalPassAfterLogin({ homeDir, fetchImpl, now, allowLoopback }) {
   const existingConfig = await readLocalConfig({ homeDir, allowLoopback }).catch(() => null);
-  if (!existingConfig) return;
+  if (!existingConfig || existingConfig.mode === LOCAL_MODE_DESKTOP) return;
   const passOutcome = await ensureLocalPassFresh({
     homeDir,
     fetchImpl,
@@ -535,6 +565,7 @@ async function setupLocalWhiteboards({
   fetchImpl,
   now,
   confirmPrompt,
+  detectDesktopAppImpl,
   installLocalDepsImpl,
   installLocalServerImpl,
   env,
@@ -572,7 +603,7 @@ async function setupLocalWhiteboards({
     const permissionEnded = status.reason === "unavailable" || status.reason === "unverified";
     if (permissionEnded && existingPass) {
       await deleteLocalPass({ homeDir }).catch(() => false);
-      if (existingConfig) {
+      if (existingConfig?.workspaceDir) {
         out("");
         out(
           `Local files are no longer active on this account; removed the offline pass. Your existing .unpaged files in ${formatDisplayPath(existingConfig.workspaceDir, homeDir)} were left untouched.`,
@@ -588,20 +619,51 @@ async function setupLocalWhiteboards({
     return { ok: true, notes };
   }
 
+  // Prefer the installed Unpaged Mac desktop app when available, unless the
+  // user explicitly opted into a standalone folder via `--local-dir` (or pinned
+  // standalone mode previously and is running `update`).
+  const desktopApp = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
+  const keepExplicitStandalone = command === "update" && existingConfig?.preferStandalone === true;
+  if (desktopApp && !options.localDir && !keepExplicitStandalone) {
+    await deleteLocalPass({ homeDir }).catch(() => false);
+    await writeLocalConfig(
+      {
+        mode: LOCAL_MODE_DESKTOP,
+        desktopExecutable: desktopApp.executable,
+        serverOrigin: status.serverOrigin,
+        updatedAt: new Date(now()).toISOString(),
+      },
+      { homeDir, allowLoopback },
+    );
+    const appDisplay = desktopAppDisplayPath(desktopApp.executable, homeDir);
+    if (existingConfig?.mode === LOCAL_MODE_STANDALONE && existingConfig.workspaceDir) {
+      out(`  [ok] Switched local whiteboards to Unpaged for Mac (${appDisplay})`);
+      out(
+        `  Your existing .unpaged files in ${formatDisplayPath(existingConfig.workspaceDir, homeDir)} were left untouched.`,
+      );
+    } else {
+      out(`  [ok] Local whiteboards ready via Unpaged for Mac (${appDisplay})`);
+      out("  Coding agents will edit whiteboards directly inside the Unpaged Mac app.");
+    }
+    return { ok: true, notes };
+  }
+
   const { defaultWorkspaceDir, serverDir: defaultServerDir } = localPaths(homeDir);
-  const defaultDir = existingConfig?.workspaceDir ?? defaultWorkspaceDir;
+  const existingStandaloneConfig =
+    existingConfig?.mode === LOCAL_MODE_STANDALONE ? existingConfig : null;
+  const defaultDir = existingStandaloneConfig?.workspaceDir ?? defaultWorkspaceDir;
   let workspaceDir;
 
   try {
     if (options.localDir) {
       workspaceDir = expandWorkspacePath(options.localDir, { homeDir, cwd });
-    } else if (isTTY && !options.yes && (command === "install" || !existingConfig)) {
+    } else if (isTTY && !options.yes && (command === "install" || !existingStandaloneConfig)) {
       const displayDefault = formatDisplayPath(defaultDir, homeDir);
-      const promptText = existingConfig
+      const promptText = existingStandaloneConfig
         ? `\nLocal whiteboards folder [${displayDefault}] (Enter to keep, or enter a new folder path): `
         : `\nLocal whiteboards are enabled on your Unpaged account.\nFolder for local .unpaged files [${displayDefault}] (Enter to accept, enter a path, or "skip"): `;
       const answer = (await confirmPrompt(promptText)).trim();
-      if (!existingConfig && /^(skip|none|n|no)$/i.test(answer)) {
+      if (!existingStandaloneConfig && /^(skip|none|n|no)$/i.test(answer)) {
         out('Skipped local whiteboards setup. Run "npx unpaged-cli" again anytime to enable it.');
         return { ok: true, notes };
       }
@@ -633,16 +695,16 @@ async function setupLocalWhiteboards({
     return { ok: false, notes };
   }
 
-  const installed = await isLocalServerInstalled({ homeDir, config: existingConfig });
+  const installed = await isLocalServerInstalled({ homeDir, config: existingStandaloneConfig });
   const needsInstall =
     !installed ||
-    existingConfig?.packageSha256 !== status.packageSha256 ||
-    existingConfig?.nativeDepsOk === false;
+    existingStandaloneConfig?.packageSha256 !== status.packageSha256 ||
+    existingStandaloneConfig?.nativeDepsOk === false;
 
-  let serverDir = existingConfig?.serverDir ?? defaultServerDir;
-  let packageVersion = existingConfig?.packageVersion ?? status.packageVersion;
-  let packageSha256 = existingConfig?.packageSha256 ?? status.packageSha256;
-  let nativeDepsOk = existingConfig?.nativeDepsOk ?? true;
+  let serverDir = existingStandaloneConfig?.serverDir ?? defaultServerDir;
+  let packageVersion = existingStandaloneConfig?.packageVersion ?? status.packageVersion;
+  let packageSha256 = existingStandaloneConfig?.packageSha256 ?? status.packageSha256;
+  let nativeDepsOk = existingStandaloneConfig?.nativeDepsOk ?? true;
 
   if (needsInstall) {
     out("");
@@ -688,21 +750,24 @@ async function setupLocalWhiteboards({
     return { ok: false, notes };
   }
 
+  const preferStandalone = Boolean(options.localDir && desktopApp) || keepExplicitStandalone;
   await writeLocalConfig(
     {
+      mode: LOCAL_MODE_STANDALONE,
       workspaceDir,
       serverDir,
       packageVersion,
       packageSha256,
       serverOrigin: status.serverOrigin,
       nativeDepsOk,
+      ...(preferStandalone ? { preferStandalone: true } : {}),
       updatedAt: new Date(now()).toISOString(),
     },
     { homeDir, allowLoopback },
   );
 
   out(`  [ok] Local whiteboards ready in ${formatDisplayPath(workspaceDir, homeDir)}`);
-  if (!existingConfig || existingConfig.workspaceDir !== workspaceDir) {
+  if (!existingStandaloneConfig || existingStandaloneConfig.workspaceDir !== workspaceDir) {
     out("  Open them in Unpaged anytime from Local files -> Open file.");
   }
   return { ok: true, notes };
