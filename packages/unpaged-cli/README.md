@@ -31,7 +31,7 @@ npx unpaged-cli logout
 - `--force-login` — start a fresh browser sign-in even if already signed in
 - `--json` — print machine-readable JSON for `status`
 
-## How shared sign-in and local whiteboards work
+## How installation, shared sign-in, and local whiteboards work
 
 `npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards online whiteboard tool calls to `https://mcp.unpaged.io/mcp`.
 
@@ -39,6 +39,8 @@ If **Local files** are enabled on your Unpaged account, `npx unpaged-cli` sets u
 
 - **With Unpaged for Mac installed** (`/Applications/Unpaged.app` or `~/Applications/Unpaged.app`): `npx unpaged-cli` routes local whiteboard calls directly to the Mac app's built-in helper — no extra server download, no native drawing library install, and no duplicate folder prompt. If you subscribe and install Unpaged for Mac later, the agent connection picks it up automatically on the next session without needing to re-run `npx unpaged-cli`. Agents edit open whiteboards live inside Unpaged for Mac under its 30-day offline license (pass `--local-dir <path>` to use the standalone folder helper instead).
 - **Without the Mac app** (Chrome or Edge **Local files**, Windows, or Linux): `npx unpaged-cli` lets you confirm or choose one local folder, downloads the local whiteboards helper into `~/.unpaged/local-server/`, and stores a signed 12-hour offline pass at `~/.unpaged/local-pass.json` (mode `0600`). Open files in Unpaged from **Local files → Open file**. While online, the helper refreshes the 12-hour pass quietly; offline it keeps working until expiry, and if access ends or you run `npx unpaged-cli logout`, your `.unpaged` files stay untouched on disk.
+
+When an agent CLI (`claude`, `agy`, `codex`, `copilot`, or a CLI bundled inside Claude Desktop / ChatGPT / Codex on macOS or Linux) is found, `npx unpaged-cli` uses that official CLI to install and update the plugin. If no CLI binary is installed for Antigravity, Claude Code, or Codex (for example, desktop-only installs on Windows, macOS, or Linux), `npx unpaged-cli` detects the installed desktop app or config directory (`~/.gemini/config`, `~/.claude`, or `~/.codex`) and installs or updates the plugin directly on disk (Codex remains macOS and Linux only). Agents that are neither installed nor configured are left untouched.
 
 Requires Node.js 22+ (Node.js 24+ on macOS or Linux for the Codex preview plugin). Behind a corporate HTTP/HTTPS proxy (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, optional `NODE_EXTRA_CA_CERTS`), use Node.js 22.21+ or 24.5+ — `unpaged-cli` and every bundled MCP bridge enable `NODE_USE_ENV_PROXY=1` automatically.
 

@@ -2,6 +2,15 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [unpaged-cli 0.2.0] - 2026-12-05
+
+### Added
+
+- **Direct plugin installation and bundled desktop CLI discovery (`packages/unpaged-cli`):**
+  - Detects installed desktop apps and config directories across Windows, macOS, and Linux when standalone agent CLIs (`claude`, `agy`, `codex`) are not on `PATH`, while leaving unconfigured agents untouched.
+  - Discovers CLIs bundled inside Claude Desktop (`claude-code/<ver>/...`) and ChatGPT/Codex desktop bundles on macOS and Linux, and filters out the Windows Store `Microsoft\WindowsApps\Claude.exe` GUI alias from CLI lookup.
+  - Adds zero-dependency GitHub archive download (`https://github.com/unpaged/plugins/archive/refs/heads/main.tar.gz`) and atomic on-disk install/update (`src/direct-install.mjs`) for Antigravity, Claude Code, and Codex (macOS and Linux only for Codex), following symlinked configs, skipping Antigravity Marketplace-managed directories cleanly on update, and preserving disabled plugin preferences across updates.
+
 ## [1.25.0] - 2026-12-02
 
 ### Added

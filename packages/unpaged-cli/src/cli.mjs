@@ -21,6 +21,10 @@ import {
   parseOnlyList,
 } from "./agents.mjs";
 import {
+  createArchiveCache,
+  fetchPluginsArchive,
+} from "./direct-install.mjs";
+import {
   LOCAL_MODE_DESKTOP,
   LOCAL_MODE_STANDALONE,
   defaultInstallLocalDeps,
@@ -53,7 +57,7 @@ const AGENT_TO_PLUGIN_KEY = Object.freeze({
   codex: "unpaged-codex",
 });
 
-export const CLI_VERSION = "0.1.1";
+export const CLI_VERSION = "0.2.0";
 
 const HELP_TEXT = `Usage: npx unpaged-cli [command] [options]
 
@@ -310,6 +314,7 @@ export async function runCli(
               id: a.id,
               label: a.label,
               detected: a.detected,
+              installMode: a.installMode ?? null,
               supported: a.supported,
               unsupportedReason: a.unsupportedReason,
               installed: a.installed,
@@ -420,7 +425,11 @@ export async function runCli(
   let targets = candidates.filter((a) => a.detected && a.supported);
 
   for (const agent of missingRequested) {
-    err(`Skipped ${agent.label}: CLI not found on PATH.`);
+    const reason =
+      agent.id === "copilot"
+        ? "CLI not found on PATH."
+        : "not found (no CLI, desktop app, or config folder detected).";
+    err(`Skipped ${agent.label}: ${reason}`);
   }
   for (const agent of unsupported) {
     out(`Skipped ${agent.label}: ${agent.unsupportedReason}.`);
@@ -428,9 +437,9 @@ export async function runCli(
 
   if (targets.length === 0) {
     out("");
-    out("No supported coding agent CLIs were detected on PATH (checked claude, agy, codex, copilot).");
+    out("No supported coding agents were detected (checked Claude Code, Antigravity, Codex, and GitHub Copilot).");
     if (command === "install") {
-      out("Your Unpaged sign-in is saved — install a coding agent CLI and run \"npx unpaged-cli\" again.");
+      out('Your Unpaged sign-in is saved — install or open a coding agent and run "npx unpaged-cli" again.');
     }
     out(
       'Using the GitHub Copilot desktop app without the CLI? Run "/plugin marketplace add unpaged/plugins" then "/plugin install unpaged@unpaged" in Copilot chat.',
@@ -492,8 +501,16 @@ export async function runCli(
   out("");
   const notes = [];
   let failures = 0;
+  const getArchive = createArchiveCache(() => fetchPluginsArchive({ fetchImpl }));
   for (const agent of targets) {
-    const result = await applyAgentActionImpl(agent, command, { env, platform });
+    const result = await applyAgentActionImpl(agent, command, {
+      env,
+      platform,
+      homeDir,
+      getArchive,
+      fetchImpl,
+      now,
+    });
     if (result.ok) {
       const doneVerb = result.action === "update" ? "Updated" : "Installed";
       out(`  [ok] ${doneVerb} Unpaged plugin for ${result.label}`);
