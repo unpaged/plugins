@@ -14,7 +14,7 @@ Install Unpaged across Claude Code, Google Antigravity, OpenAI Codex, and GitHub
 npx unpaged-cli
 ```
 
-It signs you in once (storing the credential privately at `~/.unpaged/auth.json`, mode `0600`), detects which coding agents are installed, and installs the Unpaged plugin into each one using each tool's official CLI. Update every installed Unpaged plugin anytime without signing in again:
+It signs you in once (storing the credential privately at `~/.unpaged/auth.json`, mode `0600`), detects which coding agents are installed, and installs the Unpaged plugin into each one using each tool's official CLI — or directly on disk when Antigravity, Claude Code, or Codex is installed as a desktop app or config directory without a standalone terminal CLI (Windows, macOS, and Linux; Codex remains macOS and Linux only). Update every installed Unpaged plugin anytime without signing in again:
 
 ```sh
 npx unpaged-cli update

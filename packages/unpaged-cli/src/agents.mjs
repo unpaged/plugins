@@ -1,14 +1,27 @@
-// Official CLI adapters for detecting, installing, and updating Unpaged plugins
-// across Claude Code, Google Antigravity, OpenAI Codex, and GitHub Copilot.
+// Official CLI adapters and direct desktop/config fallback installers for
+// detecting, installing, and updating Unpaged plugins across Claude Code,
+// Google Antigravity, OpenAI Codex, and GitHub Copilot.
 //
-// Always delegates to each tool's official CLI — never hand-edits agent config
-// files. Zero external dependencies; requires Node.js 22+.
+// Prefers each tool's official CLI (including desktop-bundled CLI binaries)
+// and falls back to direct disk installation when an agent's desktop app or
+// config directory is present without a CLI binary. Zero external
+// dependencies; requires Node.js 22+.
 
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
+import {
+  createArchiveCache,
+  fetchPluginsArchive,
+  inspectAntigravityDisk,
+  inspectClaudeDisk,
+  inspectCodexDisk,
+  installAntigravityDirect,
+  installClaudeDirect,
+  installCodexDirect,
+} from "./direct-install.mjs";
 
 export const UNPAGED_MARKETPLACE_REPO = "unpaged/plugins";
 export const UNPAGED_MARKETPLACE_NAME = "unpaged";
@@ -20,6 +33,36 @@ export const AGENT_IDS = ["claude", "antigravity", "codex", "copilot"];
 const COMMAND_TIMEOUT_MS = 120 * 1000;
 const INSPECT_TIMEOUT_MS = 15 * 1000;
 
+function getEnvVar(env, name) {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (k.toLowerCase() === target && typeof v === "string") {
+      return v;
+    }
+  }
+  return "";
+}
+
+function getLocalAppData(home, env, joinPath) {
+  return getEnvVar(env, "LOCALAPPDATA").trim() || joinPath(home, "AppData", "Local");
+}
+
+function getRoamingAppData(home, env, joinPath) {
+  return getEnvVar(env, "APPDATA").trim() || joinPath(home, "AppData", "Roaming");
+}
+
+function getProgramFiles(env) {
+  return getEnvVar(env, "ProgramFiles").trim() || "C:\\Program Files";
+}
+
+function getXdgConfigHome(home, env, joinPath) {
+  return getEnvVar(env, "XDG_CONFIG_HOME").trim() || joinPath(home, ".config");
+}
+
+function getXdgDataHome(home, env, joinPath) {
+  return getEnvVar(env, "XDG_DATA_HOME").trim() || joinPath(home, ".local", "share");
+}
+
 export const AGENT_SPECS = Object.freeze({
   claude: {
     id: "claude",
@@ -27,6 +70,32 @@ export const AGENT_SPECS = Object.freeze({
     aliases: ["claude", "claude-code"],
     binary: "claude",
     extraDirs: (home, joinPath) => [joinPath(home, ".local", "bin"), joinPath(home, ".claude", "local")],
+    // The MSIX Claude Desktop app registers a WindowsApps\Claude.exe GUI alias
+    // on PATH that launches the desktop window instead of acting as the CLI.
+    isValidBinary: (candidate, platform) =>
+      platform !== "win32" || !/[/\\]microsoft[/\\]windowsapps[/\\]claude\.exe$/i.test(candidate),
+    presencePaths: (home, env, platform, joinPath) => {
+      const configDir = getEnvVar(env, "CLAUDE_CONFIG_DIR").trim() || joinPath(home, ".claude");
+      const paths = [configDir];
+      if (platform === "darwin") {
+        paths.push(
+          "/Applications/Claude.app",
+          joinPath(home, "Applications", "Claude.app"),
+          joinPath(home, "Library", "Application Support", "Claude"),
+        );
+      } else if (platform === "win32") {
+        const local = getLocalAppData(home, env, joinPath);
+        const roaming = getRoamingAppData(home, env, joinPath);
+        paths.push(
+          joinPath(roaming, "Claude"),
+          joinPath(local, "AnthropicClaude"),
+          joinPath(local, "Microsoft", "WindowsApps", "Claude.exe"),
+        );
+      } else {
+        paths.push(joinPath(getXdgConfigHome(home, env, joinPath), "Claude"));
+      }
+      return paths;
+    },
     pluginName: "unpaged",
     installSteps: [
       {
@@ -57,6 +126,9 @@ export const AGENT_SPECS = Object.freeze({
       const name = String(item?.name ?? "");
       return id === "unpaged@unpaged" || name === "unpaged";
     }),
+    inspectDisk: ({ homeDir, env }) => inspectClaudeDisk({ homeDir, env }),
+    directInstall: ({ homeDir, env, platform, getArchive, now }) =>
+      installClaudeDirect({ homeDir, env, platform, getArchive, now }),
   },
   antigravity: {
     id: "antigravity",
@@ -67,6 +139,38 @@ export const AGENT_SPECS = Object.freeze({
       platform === "win32"
         ? [joinPath(home, ".local", "bin")]
         : [joinPath(home, ".local", "bin"), "/usr/local/bin"],
+    presencePaths: (home, env, platform, joinPath) => {
+      const paths = [
+        joinPath(home, ".gemini", "config"),
+        joinPath(home, ".gemini", "antigravity"),
+      ];
+      if (platform === "darwin") {
+        paths.push(
+          "/Applications/Antigravity.app",
+          joinPath(home, "Applications", "Antigravity.app"),
+          "/Applications/Antigravity IDE.app",
+          joinPath(home, "Applications", "Antigravity IDE.app"),
+        );
+      } else if (platform === "win32") {
+        const local = getLocalAppData(home, env, joinPath);
+        const roaming = getRoamingAppData(home, env, joinPath);
+        const programFiles = getProgramFiles(env);
+        paths.push(
+          joinPath(local, "Programs", "Antigravity"),
+          joinPath(local, "Antigravity"),
+          joinPath(roaming, "Antigravity"),
+          joinPath(programFiles, "Antigravity"),
+        );
+      } else {
+        paths.push(
+          joinPath(getXdgConfigHome(home, env, joinPath), "Antigravity"),
+          joinPath(getXdgDataHome(home, env, joinPath), "antigravity"),
+          "/opt/Antigravity",
+          "/usr/share/antigravity",
+        );
+      }
+      return paths;
+    },
     pluginName: "unpaged",
     installSteps: [
       {
@@ -82,6 +186,9 @@ export const AGENT_SPECS = Object.freeze({
     ],
     inspectArgs: ["plugin", "list", "--json"],
     parseInstalled: (stdout) => parseJsonPluginList(stdout, (item) => String(item?.name ?? "") === "unpaged"),
+    inspectDisk: ({ homeDir }) => inspectAntigravityDisk({ homeDir }),
+    directInstall: ({ homeDir, platform, getArchive }) =>
+      installAntigravityDirect({ homeDir, platform, getArchive }),
   },
   codex: {
     id: "codex",
@@ -89,6 +196,32 @@ export const AGENT_SPECS = Object.freeze({
     aliases: ["codex"],
     binary: "codex",
     extraDirs: (home, joinPath) => [joinPath(home, ".local", "bin")],
+    presencePaths: (home, env, platform, joinPath) => {
+      const codexHome = getEnvVar(env, "CODEX_HOME").trim() || joinPath(home, ".codex");
+      const paths = [codexHome];
+      if (platform === "darwin") {
+        paths.push(
+          "/Applications/Codex.app",
+          joinPath(home, "Applications", "Codex.app"),
+          "/Applications/ChatGPT.app/Contents/Resources/codex-cli",
+        );
+      } else if (platform === "win32") {
+        const local = getLocalAppData(home, env, joinPath);
+        const roaming = getRoamingAppData(home, env, joinPath);
+        paths.push(
+          joinPath(local, "Programs", "Codex"),
+          joinPath(local, "Codex"),
+          joinPath(roaming, "Codex"),
+        );
+      } else {
+        paths.push(
+          joinPath(getXdgConfigHome(home, env, joinPath), "Codex"),
+          "/opt/Codex",
+          "/usr/lib/codex",
+        );
+      }
+      return paths;
+    },
     pluginName: "unpaged-codex",
     checkSupport: ({ platform, nodeMajor }) => {
       if (platform === "win32") {
@@ -128,6 +261,9 @@ export const AGENT_SPECS = Object.freeze({
       const name = String(item?.name ?? "");
       return name === "unpaged-codex" || id === "unpaged-codex@unpaged";
     }),
+    inspectDisk: ({ homeDir, env }) => inspectCodexDisk({ homeDir, env }),
+    directInstall: ({ homeDir, env, platform, getArchive }) =>
+      installCodexDirect({ homeDir, env, platform, getArchive }),
     postInstallNote:
       'Codex: run "codex", open "/hooks", and approve the Unpaged SessionStart hook once.',
   },
@@ -232,21 +368,26 @@ async function isExecutableFile(filePath, platform) {
   }
 }
 
-function getPathValue(env) {
-  for (const [k, v] of Object.entries(env ?? {})) {
-    if (k.toLowerCase() === "path" && typeof v === "string") return v;
+async function defaultPathExists(targetPath) {
+  try {
+    await access(targetPath, fsConstants.F_OK);
+    return true;
+  } catch {
+    return false;
   }
-  return "";
+}
+
+function getPathValue(env) {
+  return getEnvVar(env, "PATH");
 }
 
 function getWindowsExts(env) {
-  for (const [k, v] of Object.entries(env ?? {})) {
-    if (k.toLowerCase() === "pathext" && typeof v === "string" && v.trim()) {
-      return v
-        .split(";")
-        .map((e) => e.trim().toLowerCase())
-        .filter(Boolean);
-    }
+  const raw = getEnvVar(env, "PATHEXT").trim();
+  if (raw) {
+    return raw
+      .split(";")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
   }
   return [".exe", ".cmd", ".bat", ".com"];
 }
@@ -259,6 +400,7 @@ export async function findBinary(
     homeDir = homedir(),
     extraDirs = [],
     isExecutable = isExecutableFile,
+    isValidBinary = () => true,
   } = {},
 ) {
   const pathDelimiter = platform === "win32" ? ";" : ":";
@@ -273,11 +415,141 @@ export async function findBinary(
   for (const dir of dirs) {
     for (const suffix of suffixes) {
       const candidate = joinPath(dir, `${name}${suffix}`);
-      if (await isExecutable(candidate, platform)) {
+      if ((await isExecutable(candidate, platform)) && isValidBinary(candidate, platform)) {
         return candidate;
       }
     }
   }
+  return null;
+}
+
+function compareVersionNamesDesc(a, b) {
+  const partsA = a.split(/[^0-9]+/).filter(Boolean).map(Number);
+  const partsB = b.split(/[^0-9]+/).filter(Boolean).map(Number);
+  const max = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < max; i++) {
+    const va = partsA[i] ?? 0;
+    const vb = partsB[i] ?? 0;
+    if (va !== vb) return vb - va;
+  }
+  return b.localeCompare(a);
+}
+
+export async function findBundledBinary(
+  id,
+  {
+    homeDir = homedir(),
+    env = process.env,
+    platform = process.platform,
+    isExecutable = isExecutableFile,
+    readdirImpl = readdir,
+  } = {},
+) {
+  const joinPath = platform === "win32" ? win32.join : posix.join;
+  const isAbs = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
+
+  if (id === "claude") {
+    const claudeAppData =
+      platform === "darwin"
+        ? joinPath(homeDir, "Library", "Application Support", "Claude")
+        : platform === "win32"
+          ? joinPath(getRoamingAppData(homeDir, env, joinPath), "Claude")
+          : joinPath(getXdgConfigHome(homeDir, env, joinPath), "Claude");
+    const claudeCodeDir = joinPath(claudeAppData, "claude-code");
+
+    let versionEntries;
+    try {
+      versionEntries = await readdirImpl(claudeCodeDir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+
+    const versionDirs = versionEntries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort(compareVersionNamesDesc);
+
+    for (const ver of versionDirs) {
+      const verDir = joinPath(claudeCodeDir, ver);
+      try {
+        const children = await readdirImpl(verDir, { withFileTypes: true });
+        const subDirs = children
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort();
+        for (const sub of subDirs) {
+          const nestedCandidate =
+            platform === "darwin"
+              ? joinPath(verDir, sub, "claude.app", "Contents", "MacOS", "claude")
+              : platform === "win32"
+                ? joinPath(verDir, sub, "claude.exe")
+                : joinPath(verDir, sub, "claude");
+          if (await isExecutable(nestedCandidate, platform)) {
+            return nestedCandidate;
+          }
+        }
+      } catch {
+        // Check direct binary below if reading subdirectories failed.
+      }
+
+      const directCandidate = joinPath(verDir, platform === "win32" ? "claude.exe" : "claude");
+      if (await isExecutable(directCandidate, platform)) {
+        return directCandidate;
+      }
+    }
+    return null;
+  }
+
+  if (id === "codex") {
+    const candidates = [];
+    const customPath = getEnvVar(env, "UNPAGED_CODEX_PATH").trim();
+    if (customPath && isAbs(customPath)) {
+      candidates.push(customPath);
+    }
+    if (platform === "darwin") {
+      candidates.push(
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex",
+        "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+        joinPath(
+          homeDir,
+          "Applications",
+          "ChatGPT.app",
+          "Contents",
+          "Resources",
+          "codex-cli",
+          "bin",
+          "codex",
+        ),
+        joinPath(
+          homeDir,
+          "Applications",
+          "Codex.app",
+          "Contents",
+          "Resources",
+          "codex-cli",
+          "bin",
+          "codex",
+        ),
+        joinPath(homeDir, "Applications", "Codex.app", "Contents", "Resources", "codex"),
+      );
+    } else if (platform !== "win32") {
+      candidates.push(
+        "/usr/lib/chatgpt/resources/codex",
+        "/usr/lib/codex/resources/codex",
+        "/opt/Codex/resources/codex",
+      );
+    }
+
+    for (const candidate of candidates) {
+      if (await isExecutable(candidate, platform)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -327,56 +599,99 @@ export async function detectAgents({
   nodeMajor = Number(process.versions.node.split(".")[0]),
   homeDir = homedir(),
   findBinaryImpl = findBinary,
+  findBundledBinaryImpl = findBundledBinary,
+  pathExistsImpl = defaultPathExists,
   runCommand = defaultRunCommand,
 } = {}) {
   const joinPath = platform === "win32" ? win32.join : posix.join;
   return Promise.all(
     AGENT_IDS.map(async (id) => {
       const spec = AGENT_SPECS[id];
-      const binaryPath = await findBinaryImpl(spec.binary, {
+      let binaryPath = await findBinaryImpl(spec.binary, {
         env,
         platform,
         homeDir,
         extraDirs: spec.extraDirs(homeDir, joinPath, platform),
+        ...(spec.isValidBinary ? { isValidBinary: spec.isValidBinary } : {}),
       });
-      if (!binaryPath) {
-        return {
-          id,
-          label: spec.label,
-          detected: false,
-          supported: true,
-          unsupportedReason: null,
-          binaryPath: null,
-          installed: false,
-          version: null,
-        };
+      if (!binaryPath && typeof findBundledBinaryImpl === "function") {
+        binaryPath = await findBundledBinaryImpl(id, { homeDir, env, platform });
       }
 
       const support = spec.checkSupport ? spec.checkSupport({ platform, nodeMajor }) : { supported: true };
-      let installed = false;
-      let version = null;
-      if (support.supported && spec.inspectArgs) {
-        const inspected = await runCommand(binaryPath, spec.inspectArgs, {
-          timeoutMs: INSPECT_TIMEOUT_MS,
-          env,
-          platform,
-        });
-        if (inspected.ok) {
-          const parsed = spec.parseInstalled(inspected.stdout);
-          installed = parsed.installed;
-          version = parsed.version;
+
+      if (binaryPath) {
+        let installed = false;
+        let version = null;
+        if (support.supported && spec.inspectArgs) {
+          const inspected = await runCommand(binaryPath, spec.inspectArgs, {
+            timeoutMs: INSPECT_TIMEOUT_MS,
+            env,
+            platform,
+          });
+          if (inspected.ok) {
+            const parsed = spec.parseInstalled(inspected.stdout);
+            installed = parsed.installed;
+            version = parsed.version;
+          }
+        }
+
+        return {
+          id,
+          label: spec.label,
+          detected: true,
+          installMode: "cli",
+          supported: support.supported,
+          unsupportedReason: support.supported ? null : support.reason,
+          binaryPath,
+          detectedPath: binaryPath,
+          installed,
+          version,
+        };
+      }
+
+      if (spec.presencePaths && typeof pathExistsImpl === "function") {
+        let matchedPath = null;
+        for (const candidate of spec.presencePaths(homeDir, env, platform, joinPath)) {
+          if (await pathExistsImpl(candidate)) {
+            matchedPath = candidate;
+            break;
+          }
+        }
+        if (matchedPath) {
+          let installed = false;
+          let version = null;
+          if (support.supported && spec.inspectDisk) {
+            const inspected = await spec.inspectDisk({ homeDir, env, platform });
+            installed = inspected.installed;
+            version = inspected.version;
+          }
+          return {
+            id,
+            label: spec.label,
+            detected: true,
+            installMode: "direct",
+            supported: support.supported,
+            unsupportedReason: support.supported ? null : support.reason,
+            binaryPath: null,
+            detectedPath: matchedPath,
+            installed,
+            version,
+          };
         }
       }
 
       return {
         id,
         label: spec.label,
-        detected: true,
-        supported: support.supported,
-        unsupportedReason: support.supported ? null : support.reason,
-        binaryPath,
-        installed,
-        version,
+        detected: false,
+        installMode: null,
+        supported: true,
+        unsupportedReason: null,
+        binaryPath: null,
+        detectedPath: null,
+        installed: false,
+        version: null,
       };
     }),
   );
@@ -395,10 +710,18 @@ function summarizeFailure(res) {
 export async function applyAgentAction(
   agentInfo,
   action,
-  { runCommand = defaultRunCommand, env = process.env, platform = process.platform } = {},
+  {
+    runCommand = defaultRunCommand,
+    env = process.env,
+    platform = process.platform,
+    homeDir = homedir(),
+    getArchive = null,
+    fetchImpl = globalThis.fetch,
+    now = () => Date.now(),
+  } = {},
 ) {
   const spec = AGENT_SPECS[agentInfo.id];
-  if (!spec || !agentInfo.binaryPath) {
+  if (!spec) {
     return { id: agentInfo.id, label: agentInfo.label, ok: false, error: "CLI binary not found" };
   }
   if (!agentInfo.supported) {
@@ -412,36 +735,70 @@ export async function applyAgentAction(
   }
 
   const effectiveAction = action === "update" || agentInfo.installed ? "update" : "install";
-  const steps = effectiveAction === "update" ? spec.updateSteps : spec.installSteps;
 
-  for (const step of steps) {
-    let res = await runCommand(agentInfo.binaryPath, step.args, { env, platform });
-    if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
-      continue;
-    }
-    if (!res.ok && step.fallbackArgs) {
-      res = await runCommand(agentInfo.binaryPath, step.fallbackArgs, { env, platform });
+  if (agentInfo.binaryPath) {
+    const steps = effectiveAction === "update" ? spec.updateSteps : spec.installSteps;
+
+    for (const step of steps) {
+      let res = await runCommand(agentInfo.binaryPath, step.args, { env, platform });
       if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
         continue;
       }
+      if (!res.ok && step.fallbackArgs) {
+        res = await runCommand(agentInfo.binaryPath, step.fallbackArgs, { env, platform });
+        if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
+          continue;
+        }
+      }
+      if (!res.ok) {
+        return {
+          id: agentInfo.id,
+          label: agentInfo.label,
+          action: effectiveAction,
+          ok: false,
+          step: step.label,
+          error: summarizeFailure(res),
+        };
+      }
     }
-    if (!res.ok) {
+
+    return {
+      id: agentInfo.id,
+      label: agentInfo.label,
+      action: effectiveAction,
+      ok: true,
+      postInstallNote: spec.postInstallNote ?? null,
+    };
+  }
+
+  if (spec.directInstall && (agentInfo.installMode === "direct" || agentInfo.detected)) {
+    const archiveGetter = getArchive ?? createArchiveCache(() => fetchPluginsArchive({ fetchImpl }));
+    try {
+      const outcome = await spec.directInstall({
+        homeDir,
+        env,
+        platform,
+        getArchive: archiveGetter,
+        now,
+      });
+      return {
+        id: agentInfo.id,
+        label: agentInfo.label,
+        action: effectiveAction,
+        ok: true,
+        postInstallNote: outcome?.postInstallNote ?? spec.postInstallNote ?? null,
+      };
+    } catch (error) {
       return {
         id: agentInfo.id,
         label: agentInfo.label,
         action: effectiveAction,
         ok: false,
-        step: step.label,
-        error: summarizeFailure(res),
+        step: "direct install",
+        error: error?.message || "Direct plugin installation failed",
       };
     }
   }
 
-  return {
-    id: agentInfo.id,
-    label: agentInfo.label,
-    action: effectiveAction,
-    ok: true,
-    postInstallNote: spec.postInstallNote ?? null,
-  };
+  return { id: agentInfo.id, label: agentInfo.label, ok: false, error: "CLI binary not found" };
 }

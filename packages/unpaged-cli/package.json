@@ -12,6 +12,7 @@
     "src/agents.mjs",
     "src/auth-store.mjs",
     "src/cli.mjs",
+    "src/direct-install.mjs",
     "src/mcp-bridge.mjs",
     "src/oauth-client.mjs",
     "src/update-check-core.mjs",

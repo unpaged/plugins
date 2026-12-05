@@ -1,12 +1,49 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 import {
+  AGENT_SPECS,
   ANTIGRAVITY_PLUGIN_URL,
   applyAgentAction,
   detectAgents,
   findBinary,
+  findBundledBinary,
   parseOnlyList,
 } from "./agents.mjs";
+import { createArchiveCache, parseTarArchive } from "./direct-install.mjs";
+
+function writeOctal(buf, start, length, value) {
+  buf.write(value.toString(8).padStart(length - 1, "0"), start, length - 1, "ascii");
+  buf[start + length - 1] = 0;
+}
+
+function makeSimpleArchive({ name, version, pathPrefix }) {
+  const manifest = JSON.stringify({ name, version });
+  const content = Buffer.from(manifest, "utf8");
+  const fullPath = `plugins-main/${pathPrefix}`;
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(fullPath, 0, Buffer.byteLength(fullPath), "utf8");
+  writeOctal(hdr, 100, 8, 0o644);
+  writeOctal(hdr, 108, 8, 0);
+  writeOctal(hdr, 116, 8, 0);
+  writeOctal(hdr, 124, 12, content.length);
+  writeOctal(hdr, 136, 12, 1_700_000_000);
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = "0".charCodeAt(0);
+  hdr.write("ustar", 257, 5, "ascii");
+  hdr.write("00", 263, 2, "ascii");
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  writeOctal(hdr, 148, 7, sum);
+  hdr[155] = 0x20;
+  const rem = content.length % 512;
+  const pad = rem ? Buffer.alloc(512 - rem, 0) : Buffer.alloc(0);
+  const tarBuf = Buffer.concat([hdr, content, pad, Buffer.alloc(1024, 0)]);
+  return { tarBuf, tgzBuf: gzipSync(tarBuf) };
+}
 
 describe("agents parsing and discovery", () => {
   it("resolves agent aliases and rejects unknown names", () => {
@@ -20,7 +57,7 @@ describe("agents parsing and discovery", () => {
     assert.throws(() => parseOnlyList("cursor"), /Unknown agent/);
   });
 
-  it("resolves Windows PATHEXT suffixes cleanly", async () => {
+  it("resolves Windows PATHEXT suffixes cleanly and skips WindowsApps Claude GUI alias", async () => {
     const found = await findBinary("claude", {
       platform: "win32",
       env: { Path: "C:\\tools;C:\\bin", PATHEXT: ".EXE;.CMD" },
@@ -28,6 +65,70 @@ describe("agents parsing and discovery", () => {
       isExecutable: async (p) => p === "C:\\bin/claude.cmd" || p === "C:\\bin\\claude.cmd",
     });
     assert.ok(found && found.endsWith("claude.cmd"));
+
+    const skippedAlias = await findBinary("claude", {
+      platform: "win32",
+      env: {
+        Path: "C:\\Users\\t\\AppData\\Local\\Microsoft\\WindowsApps;C:\\Users\\t\\.local\\bin",
+        PATHEXT: ".EXE",
+      },
+      extraDirs: [],
+      isExecutable: async (p) =>
+        p.toLowerCase().endsWith("\\microsoft\\windowsapps\\claude.exe") ||
+        p.toLowerCase().endsWith("\\.local\\bin\\claude.exe"),
+      isValidBinary: AGENT_SPECS.claude.isValidBinary,
+    });
+    assert.equal(skippedAlias, "C:\\Users\\t\\.local\\bin\\claude.exe");
+
+    const onlyGuiAlias = await findBinary("claude", {
+      platform: "win32",
+      env: { Path: "C:\\Users\\t\\AppData\\Local\\Microsoft\\WindowsApps", PATHEXT: ".EXE" },
+      extraDirs: [],
+      isExecutable: async () => true,
+      isValidBinary: AGENT_SPECS.claude.isValidBinary,
+    });
+    assert.equal(onlyGuiAlias, null);
+  });
+
+  it("discovers bundled desktop CLIs for Claude and Codex across platforms", async () => {
+    const fakeDirs = {
+      "/Users/t/Library/Application Support/Claude/claude-code": ["2.1.99", "2.1.334"],
+      "/Users/t/Library/Application Support/Claude/claude-code/2.1.334": ["abc123"],
+    };
+    const claudeDarwin = await findBundledBinary("claude", {
+      homeDir: "/Users/t",
+      platform: "darwin",
+      readdirImpl: async (dir) =>
+        (fakeDirs[dir] ?? []).map((name) => ({ name, isDirectory: () => true })),
+      isExecutable: async (p) =>
+        p === "/Users/t/Library/Application Support/Claude/claude-code/2.1.334/abc123/claude.app/Contents/MacOS/claude",
+    });
+    assert.equal(
+      claudeDarwin,
+      "/Users/t/Library/Application Support/Claude/claude-code/2.1.334/abc123/claude.app/Contents/MacOS/claude",
+    );
+
+    const claudeWin = await findBundledBinary("claude", {
+      homeDir: "C:\\Users\\t",
+      env: { APPDATA: "C:\\Users\\t\\AppData\\Roaming" },
+      platform: "win32",
+      readdirImpl: async (dir) => {
+        if (dir === "C:\\Users\\t\\AppData\\Roaming\\Claude\\claude-code") {
+          return [{ name: "2.1.300", isDirectory: () => true }];
+        }
+        return [];
+      },
+      isExecutable: async (p) =>
+        p === "C:\\Users\\t\\AppData\\Roaming\\Claude\\claude-code\\2.1.300\\claude.exe",
+    });
+    assert.equal(claudeWin, "C:\\Users\\t\\AppData\\Roaming\\Claude\\claude-code\\2.1.300\\claude.exe");
+
+    const codexDarwin = await findBundledBinary("codex", {
+      homeDir: "/Users/t",
+      platform: "darwin",
+      isExecutable: async (p) => p === "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    });
+    assert.equal(codexDarwin, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
   });
 
   it("detects installed plugins and marks Codex unsupported on Windows or Node < 24", async () => {
@@ -37,6 +138,8 @@ describe("agents parsing and discovery", () => {
       nodeMajor: 22,
       homeDir: "/home/tester",
       findBinaryImpl: async (name) => (name === "claude" || name === "codex" || name === "agy" ? `/bin/${name}` : null),
+      findBundledBinaryImpl: async () => null,
+      pathExistsImpl: async () => false,
       runCommand: async (bin, args) => {
         calls.push([bin, args]);
         if (bin.endsWith("claude")) {
@@ -51,6 +154,7 @@ describe("agents parsing and discovery", () => {
 
     const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
     assert.equal(byId.claude.detected, true);
+    assert.equal(byId.claude.installMode, "cli");
     assert.equal(byId.claude.installed, true);
     assert.equal(byId.claude.version, "1.24.0");
     assert.equal(byId.antigravity.installed, true);
@@ -68,6 +172,8 @@ describe("agents parsing and discovery", () => {
       nodeMajor: 24,
       homeDir: "/Users/tester",
       findBinaryImpl: async (name) => (name === "codex" ? "/opt/homebrew/bin/codex" : null),
+      findBundledBinaryImpl: async () => null,
+      pathExistsImpl: async () => false,
       runCommand: async (bin, args) => {
         calls.push([bin, args]);
         return {
@@ -87,6 +193,78 @@ describe("agents parsing and discovery", () => {
     const codex = agents.find((a) => a.id === "codex");
     assert.equal(codex.installed, true);
     assert.equal(codex.version, "0.15.0");
+  });
+
+  it("detects Antigravity, Claude, and Codex in direct mode only when desktop app or config folder exists", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "unpaged-detect-direct-"));
+    try {
+      await mkdir(join(tmpHome, ".gemini", "config", "plugins", "unpaged"), { recursive: true });
+      await writeFile(
+        join(tmpHome, ".gemini", "config", "plugins", "unpaged", "plugin.json"),
+        JSON.stringify({ name: "unpaged", version: "0.12.0" }),
+      );
+
+      const presentSet = new Set([
+        "C:\\Users\\t\\AppData\\Local\\Programs\\Antigravity",
+        "C:\\Users\\t\\AppData\\Local\\Microsoft\\WindowsApps\\Claude.exe",
+        "C:\\Users\\t\\.codex",
+      ]);
+
+      const winAgents = await detectAgents({
+        platform: "win32",
+        nodeMajor: 24,
+        homeDir: tmpHome,
+        env: { LOCALAPPDATA: "C:\\Users\\t\\AppData\\Local", CODEX_HOME: "C:\\Users\\t\\.codex" },
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async () => null,
+        pathExistsImpl: async (p) =>
+          presentSet.has(p) || p === join(tmpHome, ".gemini", "config"),
+      });
+
+      const winById = Object.fromEntries(winAgents.map((a) => [a.id, a]));
+      assert.equal(winById.antigravity.detected, true);
+      assert.equal(winById.antigravity.installMode, "direct");
+      assert.equal(winById.antigravity.installed, true);
+      assert.equal(winById.antigravity.version, "0.12.0");
+
+      assert.equal(winById.claude.detected, true);
+      assert.equal(winById.claude.installMode, "direct");
+      assert.equal(winById.claude.supported, true);
+      assert.equal(winById.claude.installed, false);
+
+      assert.equal(winById.codex.detected, true);
+      assert.equal(winById.codex.installMode, "direct");
+      assert.equal(winById.codex.supported, false);
+
+      assert.equal(winById.copilot.detected, false);
+
+      // Nothing present -> nothing detected.
+      const noneAgents = await detectAgents({
+        platform: "linux",
+        nodeMajor: 24,
+        homeDir: "/home/nobody",
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async () => null,
+        pathExistsImpl: async () => false,
+      });
+      assert.equal(noneAgents.every((a) => !a.detected), true);
+
+      // Codex on Linux with ~/.codex present is supported in direct mode.
+      const linuxCodexAgents = await detectAgents({
+        platform: "linux",
+        nodeMajor: 24,
+        homeDir: "/home/dev",
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async () => null,
+        pathExistsImpl: async (p) => p === "/home/dev/.codex",
+      });
+      const linuxCodex = linuxCodexAgents.find((a) => a.id === "codex");
+      assert.equal(linuxCodex.detected, true);
+      assert.equal(linuxCodex.installMode, "direct");
+      assert.equal(linuxCodex.supported, true);
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
   });
 });
 
@@ -138,5 +316,75 @@ describe("applyAgentAction", () => {
     );
     assert.equal(codexRes.ok, true);
     assert.match(codexRes.postInstallNote, /\/hooks/);
+  });
+
+  it("installs directly when installMode is direct and rejects unsupported direct agents", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "unpaged-action-direct-"));
+    try {
+      const { tarBuf } = makeSimpleArchive({
+        name: "unpaged",
+        version: "0.12.0",
+        pathPrefix: "plugins/unpaged-antigravity/plugin.json",
+      });
+      const archive = parseTarArchive(tarBuf);
+      const getArchive = createArchiveCache(async () => archive);
+
+      const agyRes = await applyAgentAction(
+        {
+          id: "antigravity",
+          label: "Antigravity",
+          detected: true,
+          installMode: "direct",
+          supported: true,
+          binaryPath: null,
+          installed: false,
+        },
+        "install",
+        { homeDir: tmpHome, getArchive },
+      );
+      assert.equal(agyRes.ok, true);
+      assert.equal(agyRes.action, "install");
+
+      const unsupportedCodex = await applyAgentAction(
+        {
+          id: "codex",
+          label: "Codex",
+          detected: true,
+          installMode: "direct",
+          supported: false,
+          unsupportedReason: "Codex plugin currently supports macOS and Linux only",
+          binaryPath: null,
+          installed: false,
+        },
+        "install",
+        { homeDir: tmpHome, platform: "win32", getArchive },
+      );
+      assert.equal(unsupportedCodex.ok, false);
+      assert.equal(unsupportedCodex.skipped, true);
+
+      const failingDirect = await applyAgentAction(
+        {
+          id: "claude",
+          label: "Claude Code",
+          detected: true,
+          installMode: "direct",
+          supported: true,
+          binaryPath: null,
+          installed: false,
+        },
+        "install",
+        {
+          homeDir: tmpHome,
+          getArchive: async () => {
+            throw new Error("network down");
+          },
+        },
+      );
+      assert.equal(failingDirect.ok, false);
+      assert.equal(failingDirect.step, "direct install");
+      assert.match(failingDirect.error, /network down/);
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
   });
 });

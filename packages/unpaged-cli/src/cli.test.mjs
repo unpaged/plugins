@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import {
   AUTH_SCHEMA_VERSION,
   buildProxyReexecEnv,
@@ -264,7 +265,147 @@ describe("runCli flows", () => {
       });
       assert.equal(code, 1);
       assert.match(io.getOut(), /Updated Unpaged plugin for Claude Code/);
-      assert.match(io.getErr(), /Skipped GitHub Copilot/);
+      assert.match(io.getErr(), /Skipped GitHub Copilot: CLI not found on PATH/);
+    });
+  });
+
+  it("installs, reports status, and updates Antigravity and Claude directly without CLIs while leaving unconfigured Codex untouched", async () => {
+    const buildTestTgz = ({ agyVersion, claudeVersion }) => {
+      const writeOctal = (buf, start, length, value) => {
+        buf.write(value.toString(8).padStart(length - 1, "0"), start, length - 1, "ascii");
+        buf[start + length - 1] = 0;
+      };
+      const files = [
+        {
+          path: "plugins-main/plugins/unpaged-antigravity/plugin.json",
+          content: JSON.stringify({ name: "unpaged", version: agyVersion }),
+        },
+        {
+          path: "plugins-main/plugins/unpaged/.claude-plugin/plugin.json",
+          content: JSON.stringify({ name: "unpaged", version: claudeVersion }),
+        },
+        {
+          path: "plugins-main/plugins/unpaged/README.md",
+          content: "# Unpaged\n",
+        },
+      ];
+      const blocks = [];
+      for (const f of files) {
+        const content = Buffer.from(f.content, "utf8");
+        const hdr = Buffer.alloc(512, 0);
+        hdr.write(f.path, 0, Buffer.byteLength(f.path), "utf8");
+        writeOctal(hdr, 100, 8, 0o644);
+        writeOctal(hdr, 108, 8, 0);
+        writeOctal(hdr, 116, 8, 0);
+        writeOctal(hdr, 124, 12, content.length);
+        writeOctal(hdr, 136, 12, 1_700_000_000);
+        hdr.fill(0x20, 148, 156);
+        hdr[156] = "0".charCodeAt(0);
+        hdr.write("ustar", 257, 5, "ascii");
+        hdr.write("00", 263, 2, "ascii");
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += hdr[i];
+        writeOctal(hdr, 148, 7, sum);
+        hdr[155] = 0x20;
+        blocks.push(hdr, content);
+        const rem = content.length % 512;
+        if (rem) blocks.push(Buffer.alloc(512 - rem, 0));
+      }
+      blocks.push(Buffer.alloc(1024, 0));
+      return gzipSync(Buffer.concat(blocks));
+    };
+
+    await withTempHome(async (homeDir) => {
+      await mkdir(join(homeDir, ".gemini", "config"), { recursive: true });
+      await mkdir(join(homeDir, ".claude"), { recursive: true });
+
+      let tgz = buildTestTgz({ agyVersion: "0.12.0", claudeVersion: "1.25.0" });
+      let fetchCalls = 0;
+      const fetchImpl = async () => {
+        fetchCalls++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-length": String(tgz.length) }),
+          arrayBuffer: async () => tgz,
+        };
+      };
+
+      const installIo = makeIo();
+      const installCode = await runCli(["--yes"], {
+        stdout: installIo.stdout,
+        stderr: installIo.stderr,
+        homeDir,
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+        loginImpl: async () => ({ auth: { accessToken: "t" }, browserOpened: true }),
+        fetchImpl,
+      });
+
+      assert.equal(installCode, 0);
+      assert.equal(fetchCalls, 1, "should share one downloaded archive across agents");
+      assert.match(installIo.getOut(), /Installed Unpaged plugin for Claude Code/);
+      assert.match(installIo.getOut(), /Installed Unpaged plugin for Antigravity/);
+      await assert.rejects(() => lstat(join(homeDir, ".codex")));
+
+      const statusIo = makeIo();
+      const statusCode = await runCli(["status", "--json"], {
+        stdout: statusIo.stdout,
+        stderr: statusIo.stderr,
+        homeDir,
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+      });
+      assert.equal(statusCode, 0);
+      const statusJson = JSON.parse(statusIo.getOut());
+      const byId = Object.fromEntries(statusJson.agents.map((a) => [a.id, a]));
+      assert.equal(byId.antigravity.installMode, "direct");
+      assert.equal(byId.antigravity.installed, true);
+      assert.equal(byId.antigravity.version, "0.12.0");
+      assert.equal(byId.claude.installMode, "direct");
+      assert.equal(byId.claude.installed, true);
+      assert.equal(byId.claude.version, "1.25.0");
+      assert.equal(byId.codex.detected, false);
+      assert.equal(byId.copilot.detected, false);
+
+      // Update picks up newer version without re-logging in.
+      tgz = buildTestTgz({ agyVersion: "0.12.1", claudeVersion: "1.26.0" });
+      const updateIo = makeIo();
+      const updateCode = await runCli(["update", "--yes"], {
+        stdout: updateIo.stdout,
+        stderr: updateIo.stderr,
+        homeDir,
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+        fetchImpl,
+      });
+      assert.equal(updateCode, 0);
+      assert.equal(fetchCalls, 2);
+      assert.match(updateIo.getOut(), /Updated Unpaged plugin for Claude Code/);
+      assert.match(updateIo.getOut(), /Updated Unpaged plugin for Antigravity/);
+      const updatedManifest = JSON.parse(
+        await readFile(join(homeDir, ".gemini", "config", "plugins", "unpaged", "plugin.json"), "utf8"),
+      );
+      assert.equal(updatedManifest.version, "0.12.1");
+
+      // Missing requested direct-capable agent reports descriptive skip message.
+      const missingDirectIo = makeIo();
+      const missingDirectCode = await runCli(["update", "--only=antigravity", "--yes"], {
+        stdout: missingDirectIo.stdout,
+        stderr: missingDirectIo.stderr,
+        homeDir: join(homeDir, "empty-home"),
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+      });
+      assert.equal(missingDirectCode, 1);
+      assert.match(
+        missingDirectIo.getErr(),
+        /Skipped Antigravity: not found \(no CLI, desktop app, or config folder detected\)\./,
+      );
     });
   });
 });
