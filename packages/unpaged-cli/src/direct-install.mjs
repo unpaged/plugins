@@ -11,6 +11,8 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  readlink,
+  realpath,
   rename,
   rm,
   stat,
@@ -501,12 +503,41 @@ export async function extractSubtreeToDir(
   return count;
 }
 
+async function resolveWriteTarget(filePath) {
+  let current = resolve(filePath);
+  const visited = new Set();
+  for (let hop = 0; hop < 16; hop++) {
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (error) {
+      if (error?.code === "ENOENT") return current;
+      throw error;
+    }
+    if (!st.isSymbolicLink()) return current;
+
+    try {
+      return await realpath(current);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+
+    if (visited.has(current)) {
+      throw new Error(`Circular symlink encountered for "${filePath}"`);
+    }
+    visited.add(current);
+    const linkTarget = await readlink(current);
+    current = resolve(dirname(current), linkTarget);
+  }
+  throw new Error(`Too many symlink hops for "${filePath}"`);
+}
+
 export async function writeFileAtomic(
   filePath,
   content,
   { platform = process.platform, defaultMode = 0o600 } = {},
 ) {
-  const resolvedPath = resolve(filePath);
+  const resolvedPath = await resolveWriteTarget(filePath);
   const dir = dirname(resolvedPath);
   await mkdir(dir, { recursive: true, mode: 0o700 });
 
@@ -786,11 +817,12 @@ export async function installClaudeDirect({
     },
   };
 
+  const wasDisabled = existingSettings?.enabledPlugins?.["unpaged@unpaged"] === false;
   const nextSettings = {
     ...(existingSettings ?? {}),
     enabledPlugins: {
       ...(existingSettings?.enabledPlugins ?? {}),
-      "unpaged@unpaged": true,
+      "unpaged@unpaged": !wasDisabled,
     },
     extraKnownMarketplaces: {
       ...(existingSettings?.extraKnownMarketplaces ?? {}),
@@ -816,7 +848,12 @@ export async function installClaudeDirect({
     defaultMode: 0o600,
   });
 
-  return { version, postInstallNote: null };
+  return {
+    version,
+    postInstallNote: wasDisabled
+      ? 'Claude Code: Unpaged is currently disabled; enable it with "/plugin" to activate.'
+      : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,11 +1332,13 @@ export function upsertCodexConfigToml(tomlText = "") {
   if (pluginSec) {
     const enabledAssign = pluginSec.assignments.find((a) => samePath(a.keyPath, ["enabled"]));
     if (enabledAssign) {
-      ops.push({
-        type: "replace",
-        line: enabledAssign.line,
-        text: replaceAssignmentValue(lines[enabledAssign.line], "enabled", "true"),
-      });
+      if (enabledAssign.rawValue !== "false") {
+        ops.push({
+          type: "replace",
+          line: enabledAssign.line,
+          text: replaceAssignmentValue(lines[enabledAssign.line], "enabled", "true"),
+        });
+      }
     } else {
       ops.push({
         type: "insert",
@@ -1420,6 +1459,8 @@ export async function installCodexDirect({
     if (error?.code !== "ENOENT") throw error;
   }
   // Validate and compute updated config.toml before extracting files.
+  const prevState = parseCodexConfigState(existingToml);
+  const wasDisabled = prevState.hasPlugin && prevState.pluginEnabled === false;
   const nextToml = upsertCodexConfigToml(existingToml);
 
   const archive = await getArchive();
@@ -1457,7 +1498,8 @@ export async function installCodexDirect({
 
   return {
     version,
-    postInstallNote:
-      'Codex: open Settings -> Hooks -> From Plugins -> Unpaged for Codex and click Trust (or run "codex" and open "/hooks").',
+    postInstallNote: wasDisabled
+      ? "Codex: Unpaged for Codex is currently disabled; enable it in Settings -> Plugins (or config.toml), then trust the Unpaged SessionStart hook under Settings -> Hooks."
+      : 'Codex: open Settings -> Hooks -> From Plugins -> Unpaged for Codex and click Trust (or run "codex" and open "/hooks").',
   };
 }

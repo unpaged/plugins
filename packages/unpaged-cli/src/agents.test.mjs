@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
@@ -218,7 +218,7 @@ describe("agents parsing and discovery", () => {
         findBinaryImpl: async () => null,
         findBundledBinaryImpl: async () => null,
         pathExistsImpl: async (p) =>
-          presentSet.has(p) || p === join(tmpHome, ".gemini", "config"),
+          presentSet.has(p) || p === win32.join(tmpHome, ".gemini", "config"),
       });
 
       const winById = Object.fromEntries(winAgents.map((a) => [a.id, a]));
@@ -262,6 +262,29 @@ describe("agents parsing and discovery", () => {
       assert.equal(linuxCodex.detected, true);
       assert.equal(linuxCodex.installMode, "direct");
       assert.equal(linuxCodex.supported, true);
+
+      // Antigravity installed via Marketplace under a hash folder is reported unsupported in direct mode so update skips it cleanly.
+      const mpHome = join(tmpHome, "marketplace-home");
+      await mkdir(join(mpHome, ".gemini", "config", "plugins", "-1870732469773246571"), { recursive: true });
+      await writeFile(
+        join(mpHome, ".gemini", "config", "plugins", "-1870732469773246571", "plugin.json"),
+        JSON.stringify({ name: "unpaged", version: "0.11.0" }),
+      );
+      const mpAgents = await detectAgents({
+        platform: "win32",
+        nodeMajor: 24,
+        homeDir: mpHome,
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async () => null,
+        pathExistsImpl: async (p) => p === win32.join(mpHome, ".gemini", "config"),
+      });
+      const mpAgy = mpAgents.find((a) => a.id === "antigravity");
+      assert.equal(mpAgy.detected, true);
+      assert.equal(mpAgy.installMode, "direct");
+      assert.equal(mpAgy.installed, true);
+      assert.equal(mpAgy.version, "0.11.0");
+      assert.equal(mpAgy.supported, false);
+      assert.match(mpAgy.unsupportedReason, /Antigravity Customizations.*-1870732469773246571/);
     } finally {
       await rm(tmpHome, { recursive: true, force: true });
     }

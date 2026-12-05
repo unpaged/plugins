@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -17,6 +17,7 @@ import {
   parseTarArchive,
   replaceDirectorySafely,
   upsertCodexConfigToml,
+  writeFileAtomic,
 } from "./direct-install.mjs";
 
 async function withTempDir(fn) {
@@ -421,10 +422,26 @@ describe("Claude Code direct install and disk inspection", () => {
       await assert.rejects(() => lstat(join(pluginsDir, "marketplaces", "unpaged")));
     });
   });
+
+  it("preserves explicit user disable across updates and returns a reminder note", async () => {
+    await withTempDir(async (homeDir) => {
+      await mkdir(join(homeDir, ".claude"), { recursive: true });
+      await writeFile(
+        join(homeDir, ".claude", "settings.json"),
+        JSON.stringify({ enabledPlugins: { "unpaged@unpaged": false } }, null, 2),
+      );
+      const archive = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.25.0" })));
+      const res = await installClaudeDirect({ homeDir, getArchive: async () => archive });
+      assert.match(res.postInstallNote, /currently disabled/);
+
+      const settings = JSON.parse(await readFile(join(homeDir, ".claude", "settings.json"), "utf8"));
+      assert.equal(settings.enabledPlugins["unpaged@unpaged"], false);
+    });
+  });
 });
 
 describe("Codex TOML editor, direct install, and disk inspection", () => {
-  it("creates, preserves comments/multiline strings/CRLF, updates disabled plugin, and rejects conflicts", () => {
+  it("creates, preserves comments/multiline strings/CRLF/disabled state, inserts missing enabled, and rejects conflicts", () => {
     const fresh = upsertCodexConfigToml("");
     assert.match(fresh, /\[marketplaces\.unpaged\]/);
     assert.match(fresh, /source_type = "git"/);
@@ -456,12 +473,15 @@ describe("Codex TOML editor, direct install, and disk inspection", () => {
     assert.ok(updated.includes('prompt = """\r\n[marketplaces.unpaged]\r\n[plugins."unpaged-codex@unpaged"]\r\n"""'));
     assert.ok(updated.includes('source = "https://github.com/unpaged/plugins.git"'));
     assert.ok(updated.includes('source_type = "git"'));
-    assert.ok(updated.includes("enabled = true # keep note"));
+    assert.ok(updated.includes("enabled = false # keep note"));
     const state = parseCodexConfigState(updated);
     assert.equal(state.valid, true);
     assert.equal(state.hasMarketplace, true);
     assert.equal(state.hasPlugin, true);
-    assert.equal(state.pluginEnabled, true);
+    assert.equal(state.pluginEnabled, false);
+
+    const missingEnabledKey = upsertCodexConfigToml('[plugins."unpaged-codex@unpaged"]\n');
+    assert.match(missingEnabledKey, /\[plugins\."unpaged-codex@unpaged"\]\nenabled = true/);
 
     assert.throws(
       () => upsertCodexConfigToml('[marketplaces]\nunpaged = { source_type = "git" }\n'),
@@ -477,7 +497,7 @@ describe("Codex TOML editor, direct install, and disk inspection", () => {
     );
   });
 
-  it("extracts cache + marketplace metadata, picks highest semver, and respects CODEX_HOME", async () => {
+  it("extracts cache + marketplace metadata, picks highest semver, preserves disabled config, and respects CODEX_HOME", async () => {
     await withTempDir(async (dir) => {
       const homeDir = join(dir, "home");
       const codexHome = join(dir, "custom-codex");
@@ -504,9 +524,67 @@ describe("Codex TOML editor, direct install, and disk inspection", () => {
       assert.equal(meta.revision, "b".repeat(40));
       assert.equal(meta.source, "https://github.com/unpaged/plugins.git");
 
-      // Disabled in config.toml reports installed: false.
+      // Disabled in config.toml reports installed: false and stays disabled on update.
       await writeFile(join(codexHome, "config.toml"), '[plugins."unpaged-codex@unpaged"]\nenabled = false\n');
       assert.deepEqual(await inspectCodexDisk({ homeDir, env }), { installed: false, version: null });
+
+      const disabledRes = await installCodexDirect({ homeDir, env, getArchive: async () => archive });
+      assert.match(disabledRes.postInstallNote, /currently disabled/);
+      const tomlAfter = await readFile(join(codexHome, "config.toml"), "utf8");
+      assert.match(tomlAfter, /enabled = false/);
+      assert.doesNotMatch(tomlAfter, /enabled = true/);
+    });
+  });
+
+  it("follows symlinked config files without replacing the symlink", async (t) => {
+    await withTempDir(async (dir) => {
+      const dotfilesDir = join(dir, "dotfiles");
+      const codexHome = join(dir, "codex-home");
+      const claudeDir = join(dir, "claude-dir");
+      await mkdir(dotfilesDir, { recursive: true });
+      await mkdir(codexHome, { recursive: true });
+      await mkdir(claudeDir, { recursive: true });
+
+      const realCodexConfig = join(dotfilesDir, "config.toml");
+      const realClaudeSettings = join(dotfilesDir, "settings.json");
+      await writeFile(realCodexConfig, 'model = "gpt-5.4"\n', "utf8");
+      await writeFile(realClaudeSettings, JSON.stringify({ theme: "dark" }, null, 2), "utf8");
+
+      const linkedCodexConfig = join(codexHome, "config.toml");
+      const linkedClaudeSettings = join(claudeDir, "settings.json");
+      const danglingLink = join(dir, "dangling.txt");
+      const danglingTarget = join(dotfilesDir, "created-later.txt");
+
+      try {
+        await symlink(realCodexConfig, linkedCodexConfig);
+        await symlink(realClaudeSettings, linkedClaudeSettings);
+        await symlink(danglingTarget, danglingLink);
+      } catch (error) {
+        if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES")) {
+          t.skip("Windows symlink creation requires Developer Mode or Administrator privilege");
+          return;
+        }
+        throw error;
+      }
+
+      const archive = parseTarArchive(buildTarBuffer(makeStandardPluginEntries()));
+      await installCodexDirect({ homeDir: dir, env: { CODEX_HOME: codexHome }, getArchive: async () => archive });
+      await installClaudeDirect({ homeDir: dir, env: { CLAUDE_CONFIG_DIR: claudeDir }, getArchive: async () => archive });
+      await writeFileAtomic(danglingLink, "written-via-dangling-link\n");
+
+      assert.equal((await lstat(linkedCodexConfig)).isSymbolicLink(), true);
+      assert.equal((await lstat(linkedClaudeSettings)).isSymbolicLink(), true);
+      assert.equal((await lstat(danglingLink)).isSymbolicLink(), true);
+
+      const updatedToml = await readFile(realCodexConfig, "utf8");
+      assert.match(updatedToml, /model = "gpt-5\.4"/);
+      assert.match(updatedToml, /\[plugins\."unpaged-codex@unpaged"\]/);
+
+      const updatedSettings = JSON.parse(await readFile(realClaudeSettings, "utf8"));
+      assert.equal(updatedSettings.theme, "dark");
+      assert.equal(updatedSettings.enabledPlugins["unpaged@unpaged"], true);
+
+      assert.equal(await readFile(danglingTarget, "utf8"), "written-via-dangling-link\n");
     });
   });
 });

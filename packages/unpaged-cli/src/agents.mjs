@@ -661,18 +661,30 @@ export async function detectAgents({
         if (matchedPath) {
           let installed = false;
           let version = null;
-          if (support.supported && spec.inspectDisk) {
+          let effectiveSupport = support;
+          if (effectiveSupport.supported && spec.inspectDisk) {
             const inspected = await spec.inspectDisk({ homeDir, env, platform });
             installed = inspected.installed;
             version = inspected.version;
+            if (
+              id === "antigravity" &&
+              inspected.installed &&
+              inspected.dirName &&
+              inspected.dirName !== "unpaged"
+            ) {
+              effectiveSupport = {
+                supported: false,
+                reason: `installed through Antigravity Customizations ("${inspected.dirName}") — update it there`,
+              };
+            }
           }
           return {
             id,
             label: spec.label,
             detected: true,
             installMode: "direct",
-            supported: support.supported,
-            unsupportedReason: support.supported ? null : support.reason,
+            supported: effectiveSupport.supported,
+            unsupportedReason: effectiveSupport.supported ? null : effectiveSupport.reason,
             binaryPath: null,
             detectedPath: matchedPath,
             installed,

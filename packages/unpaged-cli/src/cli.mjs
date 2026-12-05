@@ -36,7 +36,7 @@ const AGENT_TO_PLUGIN_KEY = Object.freeze({
   codex: "unpaged-codex",
 });
 
-export const CLI_VERSION = "0.1.1";
+export const CLI_VERSION = "0.2.0";
 
 const HELP_TEXT = `Usage: npx unpaged-cli [command] [options]
 

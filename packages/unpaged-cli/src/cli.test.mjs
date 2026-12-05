@@ -406,6 +406,31 @@ describe("runCli flows", () => {
         missingDirectIo.getErr(),
         /Skipped Antigravity: not found \(no CLI, desktop app, or config folder detected\)\./,
       );
+
+      // Antigravity installed from Marketplace under a hash folder is skipped cleanly with exit 0 on update.
+      const marketplaceHome = join(homeDir, "marketplace-home");
+      await mkdir(join(marketplaceHome, ".gemini", "config", "plugins", "-1870732469773246571"), {
+        recursive: true,
+      });
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(
+        join(marketplaceHome, ".gemini", "config", "plugins", "-1870732469773246571", "plugin.json"),
+        JSON.stringify({ name: "unpaged", version: "0.11.0" }),
+      );
+      const mpUpdateIo = makeIo();
+      const mpUpdateCode = await runCli(["update", "--yes"], {
+        stdout: mpUpdateIo.stdout,
+        stderr: mpUpdateIo.stderr,
+        homeDir: marketplaceHome,
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+      });
+      assert.equal(mpUpdateCode, 0);
+      assert.match(
+        mpUpdateIo.getOut(),
+        /Skipped Antigravity: installed through Antigravity Customizations \("-1870732469773246571"\)/,
+      );
     });
   });
 });
