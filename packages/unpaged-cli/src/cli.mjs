@@ -257,10 +257,21 @@ export async function runCli(
     const agents = await detectAgentsImpl({ env, platform, nodeMajor, homeDir });
     const localConfig = await readLocalConfig({ homeDir, allowLoopback });
     const localPass = await readLocalPass({ homeDir });
-    const isDesktopMode = localConfig?.mode === LOCAL_MODE_DESKTOP;
-    const desktopInstalled = isDesktopMode
+    const configuredDesktop = localConfig?.mode === LOCAL_MODE_DESKTOP;
+    let desktopInstalled = configuredDesktop
       ? await isDesktopExecutableInstalled(localConfig, { platform })
       : false;
+    let effectiveDesktopExecutable = configuredDesktop ? localConfig.desktopExecutable : null;
+    let autoDetectedDesktop = false;
+    if (!desktopInstalled && (!localConfig || configuredDesktop)) {
+      const detected = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
+      if (detected && (configuredDesktop || !localPass)) {
+        desktopInstalled = true;
+        effectiveDesktopExecutable = detected.executable;
+        autoDetectedDesktop = !configuredDesktop;
+      }
+    }
+    const isDesktopMode = configuredDesktop || autoDetectedDesktop;
     const serverInstalled = isDesktopMode
       ? false
       : await isLocalServerInstalled({ homeDir, config: localConfig });
@@ -284,9 +295,10 @@ export async function runCli(
               expiresAt: fresh.auth?.expiresAt ?? auth?.expiresAt ?? null,
             },
             local: {
-              configured: Boolean(localConfig),
-              mode: localConfig?.mode ?? null,
-              desktopExecutable: localConfig?.desktopExecutable ?? null,
+              configured: Boolean(localConfig) || autoDetectedDesktop,
+              autoDetected: autoDetectedDesktop,
+              mode: isDesktopMode ? LOCAL_MODE_DESKTOP : (localConfig?.mode ?? null),
+              desktopExecutable: effectiveDesktopExecutable,
               desktopInstalled,
               workspaceDir: localConfig?.workspaceDir ?? null,
               serverInstalled,
@@ -320,12 +332,12 @@ export async function runCli(
             ? `stored locally (could not verify online: ${fresh.reason})`
             : 'not signed in (run "npx unpaged-cli login")';
     out(`Unpaged sign-in: ${authSummary}`);
-    if (localConfig || localPass) {
+    if (localConfig || localPass || autoDetectedDesktop) {
       let localDetail;
       if (isDesktopMode) {
-        const appDisplay = desktopAppDisplayPath(localConfig.desktopExecutable, homeDir);
+        const appDisplay = desktopAppDisplayPath(effectiveDesktopExecutable, homeDir);
         localDetail = desktopInstalled
-          ? `ready via Unpaged for Mac (${appDisplay})`
+          ? `ready via Unpaged for Mac (${appDisplay})${autoDetectedDesktop ? " (auto-detected)" : ""}`
           : `Unpaged for Mac not found at ${appDisplay} — reinstall it or run "npx unpaged-cli"`;
       } else {
         const folderDisplay = localConfig ? formatDisplayPath(localConfig.workspaceDir, homeDir) : "(no folder configured)";

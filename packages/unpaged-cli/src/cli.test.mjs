@@ -231,6 +231,7 @@ describe("runCli flows", () => {
         stdout: statusIo.stdout,
         stderr: statusIo.stderr,
         homeDir,
+        detectDesktopAppImpl: async () => null,
         detectAgentsImpl: async () => [
           { id: "claude", label: "Claude Code", detected: true, supported: true, unsupportedReason: null, binaryPath: "/bin/claude", installed: true, version: "1.24.0" },
         ],
@@ -708,6 +709,38 @@ describe("runCli flows", () => {
       assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_DESKTOP);
       assert.equal(await readLocalPass({ homeDir }), null);
       assert.equal(await readFile(userBoard, "utf8"), "precious");
+
+      // 5. status auto-detects Unpaged for Mac even with no local.json on disk
+      await rm(localPaths(homeDir).configFile, { force: true });
+      const autoStatusJsonIo = makeIo();
+      const autoStatusCode = await runCli(["status", "--json"], {
+        stdout: autoStatusJsonIo.stdout,
+        stderr: autoStatusJsonIo.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        detectAgentsImpl: claudeOnly,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(autoStatusCode, 0);
+      const autoJson = JSON.parse(autoStatusJsonIo.getOut());
+      assert.equal(autoJson.local.configured, true);
+      assert.equal(autoJson.local.autoDetected, true);
+      assert.equal(autoJson.local.mode, LOCAL_MODE_DESKTOP);
+      assert.equal(autoJson.local.desktopInstalled, true);
+      assert.equal(autoJson.local.passStatus, "managed-by-app");
+
+      const autoStatusHumanIo = makeIo();
+      await runCli(["status"], {
+        stdout: autoStatusHumanIo.stdout,
+        stderr: autoStatusHumanIo.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        detectAgentsImpl: claudeOnly,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.match(autoStatusHumanIo.getOut(), /ready via Unpaged for Mac.*auto-detected/);
     });
   });
 });

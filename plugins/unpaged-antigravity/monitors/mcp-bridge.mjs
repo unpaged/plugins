@@ -27,6 +27,7 @@ import {
   LOCAL_MODE_DESKTOP,
   LOCAL_SERVER_ENTRY_NAME,
   desktopAppDisplayPath,
+  detectDesktopApp,
   ensureLocalPassFresh,
   formatDisplayPath,
   isDesktopAppSocketPresent,
@@ -540,6 +541,7 @@ export function createMcpBridge({
   lockTimeoutMs = undefined,
   platform = process.platform,
   spawnImpl = spawn,
+  detectDesktopAppImpl = detectDesktopApp,
   isDesktopSocketPresentImpl = isDesktopAppSocketPresent,
   emit = async () => {},
 } = {}) {
@@ -556,14 +558,48 @@ export function createMcpBridge({
   let lastLocalTargetKey = null;
   let localIndexSyncedAt = 0;
 
+  function makeDesktopLocalEnv(executable, config = null, autoDetected = false) {
+    const displayApp = desktopAppDisplayPath(executable, homeDir);
+    const targetKey = `desktop:${executable}`;
+    if (lastLocalTargetKey && lastLocalTargetKey !== targetKey) {
+      localDocumentIds.clear();
+      localIndexSyncedAt = 0;
+    }
+    lastLocalTargetKey = targetKey;
+    return {
+      kind: LOCAL_MODE_DESKTOP,
+      config,
+      autoDetected,
+      command: executable,
+      args: ["--mcp"],
+      displayApp,
+      displayLocation: "your Unpaged Mac app's workspace folder",
+    };
+  }
+
   async function getActiveLocalEnv() {
     const config = await readLocalConfig({ homeDir, allowLoopback }).catch(() => null);
-    if (!config) return null;
+    if (!config) {
+      // If the user installed Unpaged for Mac after their initial `npx unpaged-cli`
+      // run (for example, after subscribing to Local files later), route local
+      // whiteboard calls straight to the Mac app without requiring a second CLI
+      // run. The Mac app enforces its own license and folder.
+      const detected = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
+      if (detected) {
+        return makeDesktopLocalEnv(detected.executable, null, true);
+      }
+      return null;
+    }
 
     if (config.mode === LOCAL_MODE_DESKTOP) {
       const desktopPresent = await isDesktopExecutableInstalled(config, { platform });
       const displayApp = desktopAppDisplayPath(config.desktopExecutable, homeDir);
       if (!desktopPresent) {
+        // Check if Unpaged for Mac moved between /Applications and ~/Applications.
+        const relocated = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
+        if (relocated) {
+          return makeDesktopLocalEnv(relocated.executable, config, true);
+        }
         // If a previous standalone installation still exists alongside a
         // removed desktop app, fall back cleanly; otherwise return a clear
         // desktop_missing sentinel so explicit `local: true` calls explain why.
@@ -592,24 +628,19 @@ export function createMcpBridge({
           displayLocation: `Unpaged for Mac (${displayApp})`,
         };
       }
-      const targetKey = `desktop:${config.desktopExecutable}`;
-      if (lastLocalTargetKey && lastLocalTargetKey !== targetKey) {
-        localDocumentIds.clear();
-        localIndexSyncedAt = 0;
-      }
-      lastLocalTargetKey = targetKey;
-      return {
-        kind: LOCAL_MODE_DESKTOP,
-        config,
-        command: config.desktopExecutable,
-        args: ["--mcp"],
-        displayApp,
-        displayLocation: "your Unpaged Mac app's workspace folder",
-      };
+      return makeDesktopLocalEnv(config.desktopExecutable, config, false);
     }
 
     const installed = await isLocalServerInstalled({ homeDir, config });
-    if (!installed) return null;
+    if (!installed) {
+      if (!config.preferStandalone) {
+        const detected = await detectDesktopAppImpl({ homeDir, platform }).catch(() => null);
+        if (detected) {
+          return makeDesktopLocalEnv(detected.executable, config, true);
+        }
+      }
+      return null;
+    }
     const { passFile } = localPaths(homeDir);
     const serverEntry = join(config.serverDir, LOCAL_SERVER_ENTRY_NAME);
     const targetKey = `standalone:${config.workspaceDir}`;
@@ -741,6 +772,10 @@ export function createMcpBridge({
         recordLocalIdsFromList(reply.result);
       }
     } catch {
+      // Cooldown failed cache-miss probes (for example when Unpaged for Mac is
+      // open on its activation screen) so subsequent web calls do not re-spawn
+      // the desktop helper on every request.
+      localIndexSyncedAt = now();
       return false;
     }
     return localDocumentIds.has(documentId);
@@ -1560,6 +1595,9 @@ export async function serveStdio({
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
   lockTimeoutMs = undefined,
+  platform = process.platform,
+  detectDesktopAppImpl = detectDesktopApp,
+  isDesktopSocketPresentImpl = isDesktopAppSocketPresent,
 } = {}) {
   let writeChain = Promise.resolve();
   const emit = (message) => {
@@ -1582,6 +1620,9 @@ export async function serveStdio({
     allowLoopback,
     requestTimeoutMs,
     lockTimeoutMs,
+    platform,
+    detectDesktopAppImpl,
+    isDesktopSocketPresentImpl,
     emit,
   });
 

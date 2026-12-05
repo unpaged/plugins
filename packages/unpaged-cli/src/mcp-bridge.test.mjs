@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -252,6 +252,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -316,6 +317,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -410,6 +412,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -458,7 +461,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       let collected = "";
       output.on("data", (d) => (collected += d.toString("utf8")));
 
-      const serving = serveStdio({ input, output, homeDir, allowLoopback: true });
+      const serving = serveStdio({ input, output, homeDir, allowLoopback: true, detectDesktopAppImpl: async () => null });
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
       input.write("not-json\n");
       input.end();
@@ -515,7 +518,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
           }
         });
 
-        const serving = serveStdio({ input, output, homeDir, allowLoopback: true, fetchImpl: slowFetch });
+        const serving = serveStdio({ input, output, homeDir, allowLoopback: true, fetchImpl: slowFetch, detectDesktopAppImpl: async () => null });
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
@@ -568,6 +571,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         homeDir,
         allowLoopback: true,
         lockTimeoutMs: 120,
+        detectDesktopAppImpl: async () => null,
       });
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
@@ -610,6 +614,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
           allowLoopback: true,
           now: () => nowMs,
           fetchImpl: trackingFetch,
+          detectDesktopAppImpl: async () => null,
           emit: async () => {},
         });
 
@@ -891,6 +896,7 @@ describe("mcp-bridge unified web + local routing", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (m) => emitted.push(m),
         });
         await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
@@ -1476,6 +1482,7 @@ rl.on("line", (line) => {
           homeDir,
           platform: "darwin",
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (m) => missingEmitted.push(m),
         });
         try {
@@ -1489,6 +1496,155 @@ rl.on("line", (line) => {
           assert.match(missingEmitted[0].result.content[0].text, /Unpaged for Mac was not found/);
         } finally {
           await missingBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("auto-detects Unpaged for Mac when installed after initial setup with no local.json, and cools down failed probes during web calls", async () => {
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web doc.", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web docs.", inputSchema: { type: "object", properties: {} } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    try {
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        const refuseFlagFile = join(homeDir, "refuse-autodetect.flag");
+        const spawnCountFile = join(homeDir, "spawn-count.txt");
+        await mkdir(macDir, { recursive: true });
+        const fakeMacScript = `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (existsSync(${JSON.stringify(refuseFlagFile)})) {
+    if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32010, message: "Unpaged isn't activated yet. Open Unpaged to activate your license." } });
+    }
+    process.exit(0);
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "unpaged-desktop", version: "0.1.0" } } });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/call" && msg.params?.name === "document_create") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "auto-mac-1", title: msg.params.arguments.title, file: "Auto.unpaged" }) }] } });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ desktopTool: msg.params.name }) }] } });
+  }
+});
+`;
+        await writeFile(macExec, fakeMacScript, { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-auto",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        // Deliberately NO local.json on disk (simulates initial `npx unpaged-cli` run before subscribing and installing Mac app)
+        let nowMs = 1_800_000_000_000;
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          assert.match(emitted[0].result.instructions, /Unpaged for Mac/);
+          assert.equal(bridge.getState().localChildRunning, false);
+
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          const createTool = emitted[1].result.tools.find((t) => t.name === "document_create");
+          assert.equal(createTool.inputSchema.properties.local.type, "boolean");
+
+          const cloudBefore = mock.requests.length;
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Installed Later", local: true } },
+          });
+          const created = JSON.parse(emitted[2].result.content[0].text);
+          assert.equal(created.id, "auto-mac-1");
+          assert.equal(created.host, "desktop");
+          assert.equal(mock.requests.length, cloudBefore, "auto-detected Mac app routes offline without cloud calls");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // When Mac app is open on its activation screen (socket present, returns -32010),
+        // web calls succeed and failed cache-miss probes cool down rather than spawning on every call.
+        await writeFile(refuseFlagFile, "1", "utf8");
+        await writeFile(spawnCountFile, "", "utf8");
+        const webEmitted = [];
+        const webBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => true,
+          emit: async (m) => webEmitted.push(m),
+        });
+        try {
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-b" } },
+          });
+          assert.equal(webEmitted[0].result.content[0].text, "ok:element_create");
+          assert.equal(webEmitted[1].result.content[0].text, "ok:element_create");
+          const spawns = (await readFile(spawnCountFile, "utf8")).trim().split("\n").filter(Boolean);
+          assert.equal(spawns.length, 1, "failed probe must cool down instead of re-spawning on every web call");
+        } finally {
+          await webBridge.shutdown();
         }
       });
     } finally {
