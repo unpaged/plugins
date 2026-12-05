@@ -196,6 +196,27 @@ export function createdDocumentFromResult(value) {
   return isDocumentId(value.id) ? { id: String(value.id), title: str(value.title) } : null;
 }
 
+export function isLocalToolResult(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
+    try {
+      return isLocalToolResult(JSON.parse(trimmed));
+    } catch {
+      return false;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.some((block) => isLocalToolResult(block?.text ?? block));
+  }
+  if (!value || typeof value !== "object") return false;
+  if (value.local === true) return true;
+  for (const key of ["textResultForLlm", "contents", "content", "structuredContent", "result"]) {
+    if (key in value && isLocalToolResult(value[key])) return true;
+  }
+  return false;
+}
+
 export function offerLine(documentId, title) {
   const name = title ? `"${title}"` : "this whiteboard";
   return `The unpaged plugin can bring @agent comments on ${name} into this session while you work. Unless this turn already arms it with mcp__unpaged__listen_arm (as /unpaged:visual-plan does), offer that in one short question when you hand the whiteboard back. Only if they say yes, call mcp__unpaged__listen_arm with documentId ${documentId}: the plugin keeps the key out of this conversation and starts listening.`;
@@ -294,6 +315,7 @@ export function createUnpagedCopilotController({
   const arming = new Map();
   const armedBefore = new Set();
   const offered = new Set();
+  const localDocuments = new Set();
   const unrevoked = new Map();
   const extensionMints = new Map();
   const extensionRevokes = new Set();
@@ -1630,6 +1652,7 @@ export function createUnpagedCopilotController({
 
       if (mcpTool && (CREATES.includes(mcpTool) || EDITS.includes(mcpTool))) {
         const targetCwd = wd || (await currentCwd());
+        const isLocal = args.local === true || isLocalToolResult(input?.toolResult);
         let documentId = str(args.documentId);
         let title = null;
         if (CREATES.includes(mcpTool)) {
@@ -1637,10 +1660,18 @@ export function createUnpagedCopilotController({
           if (!created) return;
           documentId = created.id;
           title = created.title || str(args.title) || null;
+          if (isLocal) {
+            if (isDocumentId(documentId)) localDocuments.add(documentId);
+            return;
+          }
           if (mcpTool === "document_create" && str(args.folderId) === "visual-plans") {
             await rememberPlan(targetCwd, documentId, title, { stage: "proposed" });
           }
         } else {
+          if (isLocal || (isDocumentId(documentId) && localDocuments.has(documentId))) {
+            if (isDocumentId(documentId)) localDocuments.add(documentId);
+            return;
+          }
           const stageUpdate = extractStatusStageFromToolArgs(mcpTool, args);
           if (stageUpdate && typeof store.updatePlanByDocumentId === "function") {
             await store

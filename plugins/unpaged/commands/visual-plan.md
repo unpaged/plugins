@@ -17,7 +17,15 @@ Resolve what to render, in this order:
 
 ## Preconditions
 
-The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge (requires Node.js 22+ on `PATH`). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `document_create`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once across Claude Code, GitHub Copilot, Antigravity, and Codex — free tier works) and re-run `/unpaged:visual-plan` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to ASCII art, Mermaid in chat, or a local file.
+The `unpaged` MCP server ships with this plugin as a bundled local stdio bridge (requires Node.js 22+ on `PATH`). If only `unpaged_login_status` is listed, call `unpaged_login_status` first — if the user already signed in, that loads all Unpaged tools without restarting. If its tools (e.g. `document_create`) are still missing or return an authentication error, tell the user to run `npx unpaged-cli login` once in a terminal (signs in once across Claude Code, GitHub Copilot, Antigravity, and Codex — free tier works) and re-run `/unpaged:visual-plan` (calling `unpaged_login_status` once to reload the tools with no restart). Do not fall back to ASCII art, Mermaid in chat, or a Markdown file.
+
+## Local whiteboards (only when the user asks for a local file)
+
+Online web whiteboards are the default. Only when the user explicitly asks for a **local** visual plan (an offline `.unpaged` file):
+- Call `document_create` with `local: true` and omit `folderId` / `folder`. Every follow-up tool call on that `documentId` routes offline automatically through the same `unpaged` connection.
+- Inspect canvases with `node_picture` (skip `document_picture`, which is online-only). For local image mocks, copy them into the local whiteboards folder and use `image_import` with `fileName`.
+- Skip all cloud-only steps: do not call `document_join_link`, do not attach to a GitHub pull request, do not record the plan for the side panel, and do not arm `@agent` comment listeners.
+- In your reply, name the `.unpaged` file (`file`): if the result reports `host: "desktop"`, tell the user it is ready inside **Unpaged for Mac** (edits appear live on screen); otherwise name its folder (`folder`) and note that clicking **Open file** in Unpaged's **Local files** section once adds it to **Recent files**, where later edits merge live on screen.
 
 ## Mocks (only when they already exist)
 

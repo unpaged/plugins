@@ -62,7 +62,7 @@ npx unpaged-cli login
 The [Codex catalog](../../.agents/plugins/marketplace.json) is named `unpaged`
 and points to this package, which contains all three skills, the startup hook,
 the local runtime, the bundled stdio `unpaged` MCP bridge to `https://mcp.unpaged.io/mcp`
-(reading the shared sign-in at `~/.unpaged/auth.json`),
+(reading the shared sign-in at `~/.unpaged/auth.json`, and when Local files are enabled or Unpaged for Mac is installed, routing local `.unpaged` calls offline to `Unpaged.app/Contents/MacOS/unpaged --mcp` or `node ~/.unpaged/local-server/index.js` using `~/.unpaged/local.json`, `~/.unpaged/local-docs.json`, and the 12-hour `~/.unpaged/local-pass.json` refreshed via `POST https://mcp.unpaged.io/local-mcp/pass`),
 and the local stdio `unpaged_review` server. Its `review` tool performs local
 setup and review bookkeeping; remote Unpaged tools read and change the canvas.
 You do not need a personal registration ID, a generated artifact or another
