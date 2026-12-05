@@ -1,6 +1,6 @@
 {
   "name": "unpaged-cli",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Install, sign in once, and update Unpaged plugins across Claude Code, Antigravity, Codex, and GitHub Copilot.",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,7 @@
     "src/agents.mjs",
     "src/auth-store.mjs",
     "src/cli.mjs",
+    "src/direct-install.mjs",
     "src/mcp-bridge.mjs",
     "src/oauth-client.mjs",
     "src/update-check-core.mjs",
