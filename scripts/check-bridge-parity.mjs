@@ -12,6 +12,7 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 export const BRIDGE_FILES = [
   "auth-store.mjs",
+  "local-store.mjs",
   "mcp-bridge.mjs",
   "update-check-core.mjs",
   "update-check.mjs",

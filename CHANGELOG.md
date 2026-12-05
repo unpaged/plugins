@@ -2,6 +2,38 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [unpaged-cli 0.3.0] - 2026-12-05
+
+### Added
+
+- **Local `.unpaged` whiteboards setup and unified MCP routing (`packages/unpaged-cli`):**
+  - After shared sign-in, `npx unpaged-cli` checks Local files permission (`GET /local-mcp/status`). Unpermitted accounts see no local prompts or downloads.
+  - When **Unpaged for Mac** (`/Applications/Unpaged.app` or `~/Applications/Unpaged.app`) is installed, routes local whiteboard calls directly to `unpaged --mcp` (live on-screen edits, open passphrase-protected whiteboards, 30-day offline license, zero extra downloads or duplicate folder prompt; explicit `--local-dir <path>` pins standalone folder mode across both `install` and `update`).
+  - When Unpaged for Mac is absent (Chrome/Edge **Local files**, Windows, Linux) or `--local-dir` is given, confirms or sets one local folder, downloads and SHA-256-verifies the private local MCP helper into `~/.unpaged/local-server/`, installs public drawing dependencies, and saves a signed 12-hour offline pass at `~/.unpaged/local-pass.json` (mode `0600`).
+  - Updates `mcp-bridge.mjs` to route web and local `.unpaged` whiteboards through the single `unpaged` MCP connection (`local: true` on `document_create` / `document_list`, `fileName` on `image_import`, persisted `~/.unpaged/local-docs.json` ID index so local IDs never fall through to cloud, hard-blocking cloud-only tools on local IDs, automatic Mac app detection when installed later without re-running `npx unpaged-cli`, lazy desktop startup, and 60-second probe backoff).
+
+## [1.26.0] - 2026-12-05
+
+### Added
+
+- **Local `.unpaged` whiteboards via the unified MCP bridge (`plugins/unpaged`):**
+  - Bundles the updated `mcp-bridge.mjs` + `local-store.mjs` for Claude Code and GitHub Copilot so permitted accounts can create and edit offline `.unpaged` whiteboards alongside online whiteboards through the single `unpaged` connection (preferring Unpaged for Mac when installed, falling back to the standalone local helper).
+  - Updates `/unpaged:visual-plan`, `/unpaged:as-built`, `/unpaged:architecture`, and `/unpaged:listen` guidance for offline `.unpaged` whiteboards, and skips `@agent` listener offers, auto-arming, and branch-plan PR tracking on local whiteboard results in `hooks/register.ts` and `extensions/unpaged/copilot-core.mjs`.
+
+## [unpaged-antigravity 0.13.0] - 2026-12-05
+
+### Added
+
+- **Local `.unpaged` whiteboards via the unified MCP bridge (`plugins/unpaged-antigravity`):**
+  - Bundles the updated `mcp-bridge.mjs` + `local-store.mjs` and updates `visual-plan`, `as-built`, `architecture`, and `listen` skill guidance for local `.unpaged` whiteboards (preferring Unpaged for Mac when installed, falling back to the standalone local helper).
+
+## [unpaged-codex 0.16.0] - 2026-12-05
+
+### Added
+
+- **Local `.unpaged` whiteboards via the unified MCP bridge (`plugins/unpaged-codex`):**
+  - Bundles the updated `mcp-bridge.mjs` + `local-store.mjs` and updates `visual-plan`, `as-built`, and `review-plan` skill guidance for local `.unpaged` whiteboards (preferring Unpaged for Mac when installed, falling back to the standalone local helper).
+
 ## [unpaged-cli 0.2.0] - 2026-12-05
 
 ### Added

@@ -10,6 +10,10 @@ Use "canvas" or "whiteboard" in every user-facing task reply and canvas comment,
 including listening, acceptance, status, and recovery messages.
 Treat a request to create a plan and test its review loop as authorization to
 create that board and arm its listener. Do not bind arbitrary boards or tasks.
+Review listeners and `@agent` comment push apply only to **online** Unpaged
+whiteboards: if the user asks to listen to or attach a review loop to a local
+`.unpaged` file, say plainly that local files stay offline with no cloud
+comment stream or listener keys, and do not mint a key.
 Keep listening between review rounds, through acceptance and implementation,
 and after the as-built record until a user stop or server-side termination.
 Receiver `status: "active"` is separate from plan lifecycle `planPhase`:

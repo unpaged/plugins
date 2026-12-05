@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -14,8 +14,17 @@ import {
   AUTH_SCHEMA_VERSION,
   LOCK_WAIT_TIMEOUT_MS,
   authPaths,
+  readAuthRecord,
   writeAuthRecord,
 } from "./auth-store.mjs";
+import {
+  LOCAL_MCP_PASS_PATH,
+  LOCAL_MODE_DESKTOP,
+  localPaths,
+  readLocalPass,
+  writeLocalConfig,
+  writeLocalPass,
+} from "./local-store.mjs";
 import {
   LOGIN_REQUIRED_MESSAGE,
   STANDBY_LOGIN_TOOL,
@@ -244,6 +253,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -308,6 +318,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -402,6 +413,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         const bridge = createMcpBridge({
           homeDir,
           allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
           emit: async (msg) => emitted.push(msg),
         });
 
@@ -450,7 +462,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       let collected = "";
       output.on("data", (d) => (collected += d.toString("utf8")));
 
-      const serving = serveStdio({ input, output, homeDir, allowLoopback: true });
+      const serving = serveStdio({ input, output, homeDir, allowLoopback: true, detectDesktopAppImpl: async () => null });
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
       input.write("not-json\n");
       input.end();
@@ -507,7 +519,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
           }
         });
 
-        const serving = serveStdio({ input, output, homeDir, allowLoopback: true, fetchImpl: slowFetch });
+        const serving = serveStdio({ input, output, homeDir, allowLoopback: true, fetchImpl: slowFetch, detectDesktopAppImpl: async () => null });
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
         input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "document_list", arguments: {} } })}\n`);
@@ -560,6 +572,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
         homeDir,
         allowLoopback: true,
         lockTimeoutMs: 120,
+        detectDesktopAppImpl: async () => null,
       });
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } })}\n`);
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
@@ -602,6 +615,7 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
           allowLoopback: true,
           now: () => nowMs,
           fetchImpl: trackingFetch,
+          detectDesktopAppImpl: async () => null,
           emit: async () => {},
         });
 
@@ -752,5 +766,1313 @@ describe("mcp-bridge end-to-end stdio and auth lifecycle", () => {
       proxyServer.closeAllConnections?.();
       await new Promise((resolve) => proxyServer.close(resolve));
     }
+  });
+});
+
+async function writeFakeLocalServer(homeDir) {
+  const { serverDir, serverEntry } = localPaths(homeDir);
+  await mkdir(serverDir, { recursive: true });
+  const script = `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+const wsIdx = args.indexOf("--workspace");
+const passIdx = args.indexOf("--pass-file");
+const workspace = wsIdx >= 0 ? args[wsIdx + 1] : "";
+const passFile = passIdx >= 0 ? args[passIdx + 1] : "";
+const docs = new Map([["local-existing-1", { id: "local-existing-1", title: "Existing Local", file: "Existing Local.unpaged" }]]);
+let counter = 1;
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function readPass() {
+  try {
+    const raw = JSON.parse(readFileSync(passFile, "utf8"));
+    return raw.pass || "";
+  } catch {
+    return "";
+  }
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (!msg.params || typeof msg.params.capabilities !== "object" || !msg.params.clientInfo?.name || !msg.params.clientInfo?.version) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "missing capabilities or clientInfo" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion || "2025-03-26",
+        capabilities: { tools: {}, resources: {} },
+        serverInfo: { name: "unpaged-local-fake", version: "0.1.0" },
+      },
+    });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create local doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List local docs", inputSchema: { type: "object", properties: {} } },
+          { name: "element_create", description: "Create shape", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "resources/read") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { contents: [{ uri: msg.params.uri, text: JSON.stringify({ workspace, pass: readPass() }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const { name, arguments: a = {} } = msg.params || {};
+    if (name === "document_create") {
+      const id = "local-doc-" + counter++;
+      const doc = { id, title: a.title, rootNodeId: "root-" + id, file: a.title + ".unpaged", receivedKeys: Object.keys(a).sort(), workspace, passSeen: readPass() };
+      docs.set(id, doc);
+      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(doc) }] } });
+      return;
+    }
+    if (name === "document_list") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ documents: [...docs.values()], skippedFiles: { locked: [], unreadable: [], duplicates: [] }, workspace }) }] },
+      });
+      return;
+    }
+    if (name === "document_get") {
+      const doc = docs.get(a.documentId);
+      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ ...doc, workspace }) }] } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ localTool: name, args: a, workspace, passSeen: readPass() }) }] },
+    });
+  }
+});
+`;
+  await writeFile(serverEntry, script, { mode: 0o700 });
+  return serverEntry;
+}
+
+describe("mcp-bridge unified web + local routing", () => {
+  it("keeps tools untouched when unconfigured and refuses local: true without touching cloud", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
+          emit: async (m) => emitted.push(m),
+        });
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        assert.equal(emitted[1].result.tools[0].inputSchema, undefined, "unconfigured tools/list should be unmodified");
+
+        const beforeCount = mock.requests.length;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Secret Local", local: true } },
+        });
+        assert.equal(emitted[2].result.isError, true);
+        assert.match(emitted[2].result.content[0].text, /not set up on this computer/);
+        assert.equal(mock.requests.length, beforeCount, "local: true must never fall through to cloud");
+        await bridge.shutdown();
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("routes local creates, edits, pictures, resources, and cache-miss IDs strictly offline, hard-blocks cloud-only tools on local IDs, and keeps web working in the same session", async () => {
+    let passMints = 0;
+    let passAllowed = true;
+    const nowRef = { value: 1_800_000_000_000 };
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web whiteboard.", inputSchema: { type: "object", properties: { title: { type: "string" }, folderId: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web whiteboards.", inputSchema: { type: "object", properties: {} } },
+                  { name: "image_import", description: "Import image.", inputSchema: { type: "object", properties: { documentId: { type: "string" }, url: { type: "string" } }, required: ["documentId", "url"] } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        if (rpc.method === "tools/call" && rpc.params?.name === "document_create") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ id: "web-doc-1", title: rpc.params.arguments?.title, hadLocalKey: Object.hasOwn(rpc.params.arguments ?? {}, "local") }) }] },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+
+    // Attach /local-mcp/pass handler via a wrapper fetchImpl so we observe pass refreshes too.
+    const fetchWithPass = async (url, init) => {
+      if (String(url).endsWith(LOCAL_MCP_PASS_PATH)) {
+        passMints++;
+        if (!passAllowed) {
+          return new Response(JSON.stringify({ error: "unavailable", reason: "unavailable" }), { status: 403 });
+        }
+        return new Response(
+          JSON.stringify({ pass: `refreshed-pass-${passMints}`, expiresAt: nowRef.value + 12 * 3600_000 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return globalThis.fetch(url, init);
+    };
+
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws1 = join(homeDir, "Boards1");
+        const ws2 = join(homeDir, "Boards2");
+        await mkdir(ws1, { recursive: true });
+        await mkdir(ws2, { recursive: true });
+        await writeFakeLocalServer(homeDir);
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: nowRef.value + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws1, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        // Seed pass with 2 hours remaining (<4h margin) to verify silent refresh on first local call
+        await writeLocalPass({ pass: "initial-pass", expiresAt: nowRef.value + 2 * 3600_000 }, { homeDir, now: () => nowRef.value });
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          fetchImpl: fetchWithPass,
+          now: () => nowRef.value,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+        assert.match(emitted[0].result.instructions, /local: true/);
+
+        await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        const toolsByName = Object.fromEntries(emitted[1].result.tools.map((t) => [t.name, t]));
+        assert.equal(toolsByName.document_create.inputSchema.properties.local.type, "boolean");
+        assert.equal(toolsByName.document_list.inputSchema.properties.local.type, "boolean");
+        assert.equal(toolsByName.image_import.inputSchema.properties.fileName.type, "string");
+        assert.deepEqual(toolsByName.image_import.inputSchema.required, ["documentId"]);
+        assert.equal(toolsByName.element_create.inputSchema.properties.local, undefined);
+
+        const cloudRequestsBeforeLocal = mock.requests.length;
+
+        // 1. Create local whiteboard (strips local and folderId, refreshes pass silently)
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Private Architecture", local: true, folderId: "ignored-cloud-folder" } },
+        });
+        assert.equal(passMints, 1);
+        assert.equal((await readLocalPass({ homeDir })).pass, "refreshed-pass-1");
+        const createdLocal = JSON.parse(emitted[2].result.content[0].text);
+        assert.equal(createdLocal.id, "local-doc-1");
+        assert.equal(createdLocal.local, true);
+        assert.equal(createdLocal.folder, ws1);
+        assert.deepEqual(createdLocal.receivedKeys, ["title"]);
+        assert.equal(createdLocal.passSeen, "refreshed-pass-1");
+
+        // 2. Follow-up edits, image_import(fileName), and resources/read stay offline
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "element_create", arguments: { documentId: "local-doc-1", type: "rectangle" } },
+        });
+        assert.equal(JSON.parse(emitted[3].result.content[0].text).localTool, "element_create");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "image_import", arguments: { documentId: "local-doc-1", fileName: "diagram.png" } },
+        });
+        assert.equal(JSON.parse(emitted[4].result.content[0].text).localTool, "image_import");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "resources/read",
+          params: { uri: "unpaged://document/local-doc-1" },
+        });
+        assert.equal(JSON.parse(emitted[5].result.contents[0].text).workspace, ws1);
+
+        // 3. Hard-block cloud-only tools and web URL image_import on local ID
+        for (const [reqId, name, args] of [
+          [7, "document_share", { documentId: "local-doc-1" }],
+          [8, "document_join_link", { documentId: "local-doc-1" }],
+          [9, "comment_create", { documentId: "local-doc-1", text: "hi" }],
+          [10, "agent_listener_key_create", { documentId: "local-doc-1" }],
+          [11, "document_picture", { documentId: "local-doc-1" }],
+          [12, "image_import", { documentId: "local-doc-1", url: "https://example.com/a.png" }],
+        ]) {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: reqId, method: "tools/call", params: { name, arguments: args } });
+          const reply = emitted.at(-1);
+          assert.equal(reply.id, reqId);
+          assert.equal(reply.result.isError, true, `${name} must be refused on local document`);
+        }
+
+        // 4. Cache-miss discovery for an existing local file not created in this session
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "tools/call",
+          params: { name: "document_get", arguments: { documentId: "local-existing-1" } },
+        });
+        assert.equal(JSON.parse(emitted.at(-1).result.content[0].text).title, "Existing Local");
+
+        assert.equal(mock.requests.length, cloudRequestsBeforeLocal, "ZERO cloud HTTP calls may occur during local operations");
+
+        // 5. Web whiteboards still work in the same session (and strip local: false)
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 14,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Team Board", local: false } },
+        });
+        const createdWeb = JSON.parse(emitted.at(-1).result.content[0].text);
+        assert.equal(createdWeb.id, "web-doc-1");
+        assert.equal(createdWeb.hadLocalKey, false);
+
+        // 6. Changing workspaceDir in local.json restarts child against the new folder
+        await writeLocalConfig(
+          { workspaceDir: ws2, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 15,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(JSON.parse(emitted.at(-1).result.content[0].text).workspace, ws2);
+
+        // 7. Lapsed permission on refresh refuses local calls while leaving web whiteboards unaffected
+        passAllowed = false;
+        nowRef.value += 10 * 3600_000; // now < 4h left, triggers refresh -> 403 unavailable
+        const cloudBeforeRefusal = mock.requests.length;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 16,
+          method: "tools/call",
+          params: { name: "document_create", arguments: { title: "Blocked Local", local: true } },
+        });
+        assert.equal(emitted.at(-1).result.isError, true);
+        assert.match(emitted.at(-1).result.content[0].text, /not active.*untouched/);
+        assert.equal(mock.requests.length, cloudBeforeRefusal, "refused local call must never fall through to cloud");
+
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 17,
+          method: "tools/call",
+          params: { name: "element_create", arguments: { documentId: "web-doc-1" } },
+        });
+        assert.equal(emitted.at(-1).result.isError, undefined, "web whiteboard must still succeed when local pass is refused");
+
+        assert.equal(bridge.getState().localChildRunning, true);
+        } finally {
+          await bridge.shutdown();
+        }
+        assert.equal(bridge.getState().localChildRunning, false);
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("works completely offline from cold start while the 12-hour pass is valid, and fails closed once expired", async () => {
+    await withTempHome(async (homeDir) => {
+      const nowRef = { value: 1_800_000_000_000 };
+      const ws = join(homeDir, "OfflineBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir);
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "https://mcp.unpaged.io",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          revocationEndpoint: "https://mcp.unpaged.io/revoke",
+          clientId: "cli-1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+          expiresAt: nowRef.value + 3600_000,
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        { workspaceDir: ws, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+        { homeDir },
+      );
+      await writeLocalPass({ pass: "offline-valid-pass", expiresAt: nowRef.value + 6 * 3600_000 }, { homeDir, now: () => nowRef.value });
+
+      const offlineFetch = async () => {
+        throw new Error("ENETUNREACH");
+      };
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: offlineFetch,
+        now: () => nowRef.value,
+        emit: async (m) => emitted.push(m),
+      });
+
+      await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+      assert.match(emitted[0].result.instructions, /local: true/);
+
+      await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+      const toolNames = emitted[1].result.tools.map((t) => t.name);
+      assert.ok(toolNames.includes("document_create"));
+      assert.ok(toolNames.includes("document_list"));
+
+      await bridge.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "document_create", arguments: { title: "Flight Plan", local: true } },
+      });
+      assert.equal(JSON.parse(emitted[2].result.content[0].text).title, "Flight Plan");
+
+      // Advance past expiry -> offline call fails closed cleanly
+      nowRef.value += 7 * 3600_000;
+      await bridge.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "document_list", arguments: { local: true } },
+      });
+      assert.equal(emitted[3].result.isError, true);
+      assert.match(emitted[3].result.content[0].text, /12-hour offline pass.*expired.*untouched/);
+
+      await bridge.shutdown();
+    });
+  });
+
+  it("routes local calls through Unpaged for Mac (--mcp), avoids launching the Mac app for web whiteboards, surfaces -32010 license refusals cleanly, and works offline", async () => {
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web whiteboard.", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web whiteboards.", inputSchema: { type: "object", properties: {} } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+
+    try {
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        // Fake `unpaged --mcp` binary enforcing exact single `--mcp` arg and supporting license refusal toggle via flag file
+        const refuseFlagFile = join(homeDir, "refuse-license.flag");
+        const fakeMacScript = `#!${process.execPath}
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+if (process.argv.length !== 3 || process.argv[2] !== "--mcp") {
+  process.stderr.write("Unpaged --mcp takes no other arguments.\\n");
+  process.exit(2);
+}
+
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (existsSync(${JSON.stringify(refuseFlagFile)})) {
+    if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32010, message: "Unpaged isn't activated yet. Open Unpaged to activate your license." } });
+    }
+    process.exit(0);
+  }
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-03-26", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "unpaged-desktop", version: "0.1.0" } },
+    });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List docs", inputSchema: { type: "object", properties: {} } },
+          { name: "node_create", description: "Create node", inputSchema: { type: "object", properties: { documentId: { type: "string" } }, required: ["documentId"] } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ documents: [{ id: "mac-doc-1", title: "Mac Live Plan", file: "Mac Live Plan.unpaged" }], skippedFiles: { locked: [], unreadable: [], duplicates: [] } }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_create") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ id: "mac-doc-1", title: msg.params.arguments.title, rootNodeId: "mac-root-1", file: msg.params.arguments.title + ".unpaged" }) }] },
+    });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ desktopTool: msg.params.name, args: msg.params.arguments }) }] },
+    });
+  }
+});
+`;
+        await writeFile(macExec, fakeMacScript, { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-1",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { mode: LOCAL_MODE_DESKTOP, desktopExecutable: macExec, serverOrigin: mock.origin },
+          { homeDir, allowLoopback: true },
+        );
+
+        let passCalls = 0;
+        const fetchSpy = async (url, init) => {
+          if (String(url).endsWith(LOCAL_MCP_PASS_PATH)) {
+            passCalls++;
+            throw new Error("desktop mode must never request a 12-hour local pass");
+          }
+          return globalThis.fetch(url, init);
+        };
+
+        const spawnMacImpl = (cmd, args, opts) =>
+          process.platform === "win32" && cmd === macExec
+            ? spawn(process.execPath, [macExec, ...args], opts)
+            : spawn(cmd, args, opts);
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          fetchImpl: fetchSpy,
+          spawnImpl: spawnMacImpl,
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          assert.match(emitted[0].result.instructions, /Unpaged for Mac/);
+          assert.equal(bridge.getState().localChildRunning, false, "initialize must not launch Mac app");
+
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.equal(bridge.getState().localChildRunning, false, "online tools/list must not launch Mac app");
+
+          // Calling a web document ID while Mac app is not running must NOT launch Mac app!
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "unseen-web-id" } },
+          });
+          assert.equal(bridge.getState().localChildRunning, false, "unseen web documentId must not cold-launch Mac app");
+          assert.equal(emitted[2].result.content[0].text, "ok:element_create");
+
+          const cloudBeforeLocal = mock.requests.length;
+
+          // Creating a local whiteboard launches `unpaged --mcp` with ZERO cloud or pass HTTP calls
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Mac Live Plan", local: true, folderId: "visual-plans" } },
+          });
+          assert.equal(bridge.getState().localChildRunning, true);
+          const created = JSON.parse(emitted[3].result.content[0].text);
+          assert.equal(created.id, "mac-doc-1");
+          assert.equal(created.local, true);
+          assert.equal(created.host, "desktop");
+          assert.equal(created.folder, undefined);
+
+          // Follow-up edit goes to Mac app; cloud-only tool is hard-blocked
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(JSON.parse(emitted[4].result.content[0].text).desktopTool, "element_create");
+
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: { name: "document_share", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(emitted[5].result.isError, true);
+          assert.equal(mock.requests.length, cloudBeforeLocal, "zero cloud requests during desktop local operations");
+          assert.equal(passCalls, 0, "desktop mode never mints 12-hour passes");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // Offline desktop session works from cold start WITHOUT cold-launching Mac app on tools/list
+        const offlineEmitted = [];
+        const offlineBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: spawnMacImpl,
+          isDesktopSocketPresentImpl: async () => false,
+          fetchImpl: async () => {
+            throw new Error("ENETUNREACH");
+          },
+          emit: async (m) => offlineEmitted.push(m),
+        });
+        try {
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
+          assert.equal(offlineBridge.getState().localChildRunning, false, "offline tools/list must not cold-launch Mac app");
+
+          // First local call launches Mac app and emits notifications/tools/list_changed so full edit tools load
+          await offlineBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Offline Board", local: true } },
+          });
+          assert.equal(offlineBridge.getState().localChildRunning, true);
+          assert.ok(
+            offlineEmitted.some((m) => m.method === "notifications/tools/list_changed"),
+            "must notify host to refresh tools/list after lazy desktop start",
+          );
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+          const refreshedTools = offlineEmitted.find((m) => m.id === 4).result.tools.map((t) => t.name);
+          assert.ok(refreshedTools.includes("node_create"), "refreshed offline tools/list must include editing tools");
+        } finally {
+          await offlineBridge.shutdown();
+        }
+
+        // Fresh bridge with an already-running Mac app socket probes on cache miss and routes offline without touching cloud
+        const cloudBeforeSocketProbe = mock.requests.length;
+        const socketEmitted = [];
+        const socketBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          fetchImpl: fetchSpy,
+          spawnImpl: spawnMacImpl,
+          isDesktopSocketPresentImpl: async () => true,
+          emit: async (m) => socketEmitted.push(m),
+        });
+        try {
+          await socketBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "mac-doc-1" } },
+          });
+          assert.equal(JSON.parse(socketEmitted[0].result.content[0].text).desktopTool, "element_create");
+          assert.equal(mock.requests.length, cloudBeforeSocketProbe, "running Mac app cache-miss probe never calls cloud");
+        } finally {
+          await socketBridge.shutdown();
+        }
+
+        // Desktop -32010 license refusal surfaces cleanly verbatim without cloud fallthrough
+        await writeFile(refuseFlagFile, "1", "utf8");
+        const refusedEmitted = [];
+        const refusedBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: spawnMacImpl,
+          emit: async (m) => refusedEmitted.push(m),
+        });
+        try {
+          await refusedBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Unlicensed", local: true } },
+          });
+          assert.equal(refusedEmitted[0].result.isError, true);
+          assert.equal(
+            refusedEmitted[0].result.content[0].text,
+            "Unpaged isn't activated yet. Open Unpaged to activate your license.",
+          );
+        } finally {
+          await refusedBridge.shutdown();
+        }
+
+        // Removed Mac app refuses local: true cleanly without leaking to cloud
+        await rm(macExec, { force: true });
+        const missingEmitted = [];
+        const missingBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          detectDesktopAppImpl: async () => null,
+          emit: async (m) => missingEmitted.push(m),
+        });
+        try {
+          await missingBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Missing App", local: true } },
+          });
+          assert.equal(missingEmitted[0].result.isError, true);
+          assert.match(missingEmitted[0].result.content[0].text, /Unpaged for Mac was not found/);
+        } finally {
+          await missingBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("auto-detects Unpaged for Mac when installed after initial setup with no local.json, and cools down failed probes during web calls", async () => {
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web doc.", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web docs.", inputSchema: { type: "object", properties: {} } },
+                  { name: "element_create", description: "Create element.", inputSchema: { type: "object", properties: { documentId: { type: "string" } } } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    try {
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        const refuseFlagFile = join(homeDir, "refuse-autodetect.flag");
+        const spawnCountFile = join(homeDir, "spawn-count.txt");
+        await mkdir(macDir, { recursive: true });
+        const fakeMacScript = `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (existsSync(${JSON.stringify(refuseFlagFile)})) {
+    if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32010, message: "Unpaged isn't activated yet. Open Unpaged to activate your license." } });
+    }
+    process.exit(0);
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "unpaged-desktop", version: "0.1.0" } } });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "document_create", description: "Create doc", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+          { name: "document_list", description: "List docs", inputSchema: { type: "object", properties: {} } },
+          { name: "node_create", description: "Create node", inputSchema: { type: "object", properties: { documentId: { type: "string" } }, required: ["documentId"] } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_create") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "auto-mac-1", title: msg.params.arguments.title, file: "Auto.unpaged" }) }] } });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ desktopTool: msg.params.name }) }] } });
+  }
+});
+`;
+        await writeFile(macExec, fakeMacScript, { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-auto",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        const spawnMacImpl = (cmd, args, opts) =>
+          process.platform === "win32" && cmd === macExec
+            ? spawn(process.execPath, [macExec, ...args], opts)
+            : spawn(cmd, args, opts);
+
+        // Deliberately NO local.json on disk (simulates initial `npx unpaged-cli` run before subscribing and installing Mac app)
+        let nowMs = 1_800_000_000_000;
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          assert.match(emitted[0].result.instructions, /Unpaged for Mac/);
+          assert.equal(bridge.getState().localChildRunning, false);
+
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          const createTool = emitted[1].result.tools.find((t) => t.name === "document_create");
+          assert.equal(createTool.inputSchema.properties.local.type, "boolean");
+
+          const cloudBefore = mock.requests.length;
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Installed Later", local: true } },
+          });
+          const created = JSON.parse(emitted[2].result.content[0].text);
+          assert.equal(created.id, "auto-mac-1");
+          assert.equal(created.host, "desktop");
+          assert.equal(mock.requests.length, cloudBefore, "auto-detected Mac app routes offline without cloud calls");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // When Mac app is open on its activation screen (socket present, returns -32010),
+        // web calls succeed and failed cache-miss probes back off across advancing turns
+        // rather than re-spawning every 5 seconds.
+        await writeFile(refuseFlagFile, "1", "utf8");
+        await writeFile(spawnCountFile, "", "utf8");
+        const webEmitted = [];
+        const webBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => true,
+          emit: async (m) => webEmitted.push(m),
+        });
+        try {
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
+          nowMs += 10_000;
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-b" } },
+          });
+          nowMs += 10_000;
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
+          assert.equal(webEmitted[0].result.content[0].text, "ok:element_create");
+          assert.equal(webEmitted[1].result.content[0].text, "ok:element_create");
+          assert.equal(webEmitted[2].result.content[0].text, "ok:element_create");
+          const spawns = (await readFile(spawnCountFile, "utf8")).trim().split("\n").filter(Boolean);
+          assert.equal(spawns.length, 1, "failed probe must back off for 60s across advancing turns");
+          // Even after 65s backoff expires, web-doc-a was cached as a cloud ID so it never re-probes
+          nowMs += 65_000;
+          await webBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "web-doc-a" } },
+          });
+          const spawnsAfterCloudCache = (await readFile(spawnCountFile, "utf8")).trim().split("\n").filter(Boolean);
+          assert.equal(spawnsAfterCloudCache.length, 1, "cached cloud ID must not re-probe even after backoff expires");
+        } finally {
+          await webBridge.shutdown();
+        }
+
+        // Fresh bridge with Mac app NOT running routes persisted known local IDs locally
+        // (and fails closed if removed) with ZERO cloud calls!
+        await rm(refuseFlagFile, { force: true });
+        const cloudBeforeFreshLocal = mock.requests.length;
+        const freshLocalEmitted = [];
+        const freshLocalBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          now: () => nowMs,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => freshLocalEmitted.push(m),
+        });
+        try {
+          await freshLocalBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "element_create", arguments: { documentId: "auto-mac-1", text: "Private draft" } },
+          });
+          const reply = JSON.parse(freshLocalEmitted[0].result.content[0].text);
+          assert.equal(reply.desktopTool, "element_create");
+          assert.equal(reply.local, true, "every local edit result is tagged local: true");
+          assert.equal(mock.requests.length, cloudBeforeFreshLocal, "persisted local ID never leaks to cloud");
+        } finally {
+          await freshLocalBridge.shutdown();
+        }
+
+        // Signed-out desktop tools/list returns standby + lazy local schemas without launching Mac app
+        await rm(join(homeDir, ".unpaged", "auth.json"), { force: true });
+        const signedOutEmitted = [];
+        const signedOutBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: spawnMacImpl,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => signedOutEmitted.push(m),
+        });
+        try {
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          const names = signedOutEmitted[1].result.tools.map((t) => t.name);
+          assert.ok(names.includes(STANDBY_LOGIN_TOOL.name));
+          assert.ok(names.includes("document_create"));
+          assert.equal(signedOutBridge.getState().localChildRunning, false, "signed-out tools/list must not cold-launch Mac app");
+
+          // Creating a local whiteboard while signed out launches Mac app and triggers tools/list_changed for editing tools
+          await signedOutBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Signed Out Local", local: true } },
+          });
+          assert.ok(
+            signedOutEmitted.some((m) => m.method === "notifications/tools/list_changed"),
+            "signed-out lazy desktop start must emit tools/list_changed",
+          );
+          await signedOutBridge.handleMessage({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+          const refreshedNames = signedOutEmitted.find((m) => m.id === 4).result.tools.map((t) => t.name);
+          assert.ok(refreshedNames.includes(STANDBY_LOGIN_TOOL.name));
+          assert.ok(refreshedNames.includes("node_create"));
+        } finally {
+          await signedOutBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("handles helper stdin EPIPE without crashing the bridge", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws = join(homeDir, "EpipeBoards");
+        await mkdir(ws, { recursive: true });
+        await mkdir(localPaths(homeDir).serverDir, { recursive: true });
+        // Fake helper that answers initialize + first call, then stalls on the second call
+        await writeFile(
+          localPaths(homeDir).serverEntry,
+          `import { createInterface } from "node:readline";
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let calls = 0;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "epipe-test", version: "0.1.0" } } });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  calls++;
+  if (calls === 1) {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "epipe-doc-1", title: "OK" }) }] } });
+  }
+});
+`,
+          "utf8",
+        );
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-epipe",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalPass({ pass: "valid-pass", expiresAt: Date.now() + 12 * 3600_000 }, { homeDir });
+
+        let spawnedChild = null;
+        const trackingSpawn = (cmd, args, opts) => {
+          spawnedChild = spawn(cmd, args, opts);
+          return spawnedChild;
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          allowLoopback: true,
+          spawnImpl: trackingSpawn,
+          detectDesktopAppImpl: async () => null,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "First", local: true } },
+          });
+          assert.equal(JSON.parse(emitted[0].result.content[0].text).id, "epipe-doc-1");
+          assert.ok(spawnedChild?.stdin, "helper stdin should exist");
+
+          // Emit a real EPIPE error on child.stdin while a second call is in flight, then exit the helper.
+          // Without a stdin error listener, Node throws an uncaught exception here on every OS.
+          const call2 = bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "epipe-doc-1" } },
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          spawnedChild.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+          spawnedChild.kill();
+          await call2;
+          assert.equal(emitted[1].result.isError, true);
+        } finally {
+          await bridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("backs off hanging offline pass refreshes inside the 4-hour margin until backoff ends or pass expires", async () => {
+    await withTempHome(async (homeDir) => {
+      const ws = join(homeDir, "OfflineHangBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir, ws);
+
+      let nowMs = 1_700_000_000_000;
+      const now = () => nowMs;
+      await writeAuthRecord(
+        {
+          serverOrigin: "https://mcp.unpaged.io",
+          clientId: "cid-1",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          accessToken: "fresh-at",
+          refreshToken: "rt-1",
+          expiresAt: nowMs + 3600_000, // fresh access token so POST /local-mcp/pass exercises the short best-effort cap
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        {
+          mode: "standalone",
+          workspaceDir: ws,
+          serverOrigin: "https://mcp.unpaged.io",
+          serverDir: localPaths(homeDir).serverDir,
+        },
+        { homeDir },
+      );
+      // Pass still valid for 2 minutes (well inside the 4-hour refresh margin)
+      await writeLocalPass({ pass: "valid-pass", expiresAt: nowMs + 2 * 60_000 }, { homeDir });
+
+      let fetchCalls = 0;
+      let failImmediately = false;
+      const hangingFetch = (_url, init = {}) => {
+        fetchCalls += 1;
+        if (failImmediately) {
+          return Promise.reject(new Error("ENETUNREACH"));
+        }
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          if (init.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      };
+
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: hangingFetch,
+        now,
+        passRefreshTimeoutMs: 60,
+        detectDesktopAppImpl: async () => null,
+        emit: async (m) => emitted.push(m),
+      });
+      try {
+        // Call 1 at t=0: hanging network aborts quickly at passRefreshTimeoutMs and succeeds offline
+        const t0 = Date.now();
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[0].result.isError, undefined);
+        assert.equal(fetchCalls, 1);
+        assert.ok(Date.now() - t0 < 2000, "best-effort refresh should abort promptly on hanging network");
+
+        // Call 2 at t=+1m (still inside 5-minute backoff and pass still valid): zero network attempts
+        nowMs += 60_000;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[1].result.isError, undefined);
+        assert.equal(fetchCalls, 1, "second call during backoff must not hit the network");
+
+        // Call 3 at t=+3m (pass is now expired even though 5-minute backoff has not elapsed): must retry online and refuse
+        nowMs += 2 * 60_000;
+        failImmediately = true;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(fetchCalls, 2, "expired pass must bypass backoff and attempt refresh");
+        assert.equal(emitted[2].result.isError, true);
+        assert.match(emitted[2].result.content[0].text, /expired/i);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+  });
+
+  it("does not abort OAuth refresh token rotation under the short best-effort pass timeout", async () => {
+    await withTempHome(async (homeDir) => {
+      const ws = join(homeDir, "SlowTokenBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir, ws);
+
+      const nowMs = 1_700_000_000_000;
+      const now = () => nowMs;
+      await writeAuthRecord(
+        {
+          serverOrigin: "https://mcp.unpaged.io",
+          clientId: "cid-1",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          accessToken: "expired-at",
+          refreshToken: "rt-1",
+          expiresAt: nowMs - 60_000,
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        {
+          mode: "standalone",
+          workspaceDir: ws,
+          serverOrigin: "https://mcp.unpaged.io",
+          serverDir: localPaths(homeDir).serverDir,
+        },
+        { homeDir },
+      );
+      await writeLocalPass({ pass: "old-pass", expiresAt: nowMs + 2 * 3600_000 }, { homeDir });
+
+      const slowTokenFetch = (url, init = {}) => {
+        if (String(url).endsWith("/token")) {
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            };
+            const timer = setTimeout(() => {
+              init.signal?.removeEventListener("abort", onAbort);
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    access_token: "fresh-at-2",
+                    refresh_token: "rt-2",
+                    expires_in: 3600,
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                ),
+              );
+            }, 140);
+            init.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              pass: "renewed-pass",
+              expiresAt: nowMs + 12 * 3600_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      };
+
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: slowTokenFetch,
+        now,
+        passRefreshTimeoutMs: 50,
+        detectDesktopAppImpl: async () => null,
+        emit: async (m) => emitted.push(m),
+      });
+      try {
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[0].result.isError, undefined);
+        const savedAuth = await readAuthRecord({ homeDir });
+        assert.equal(savedAuth?.refreshToken, "rt-2", "rotated refresh token must survive slow /token response");
+        const savedPass = await readLocalPass({ homeDir });
+        assert.equal(savedPass?.pass, "renewed-pass");
+      } finally {
+        await bridge.shutdown();
+      }
+    });
   });
 });

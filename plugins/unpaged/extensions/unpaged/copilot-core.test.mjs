@@ -1036,3 +1036,60 @@ test("logs one ephemeral startup update notice when a newer version is available
 
   controller.shutdown();
 });
+
+test("never offers listening or records a branch plan for local .unpaged whiteboards", async () => {
+  const remembered = [];
+  const controller = createUnpagedCopilotController({
+    executeTool: async () => ({}),
+    log: async () => {},
+    store: {
+      loadKeys: async () => [],
+      saveKey: async () => {},
+      deleteKey: async () => {},
+      readArchitecturePointer: async () => null,
+      loadVerdict: async () => null,
+      saveVerdict: async () => {},
+      saveBranchPlan: async (...args) => {
+        remembered.push(args);
+      },
+    },
+    poll: async () => ({ events: [], nextCursor: null }),
+  });
+
+  const created = await controller.hooks.onPostToolUse({
+    toolName: "unpaged-document_create",
+    toolArgs: { title: "Local Plan", folderId: "visual-plans", local: true },
+    toolResult: {
+      resultType: "success",
+      textResultForLlm: JSON.stringify({ id: DOC_A, title: "Local Plan", file: "Local Plan.unpaged", local: true }),
+    },
+    workingDirectory: "/repo",
+  });
+  assert.equal(created, undefined);
+  assert.equal(remembered.length, 0);
+
+  const edited = await controller.hooks.onPostToolUse({
+    toolName: "unpaged-element_create",
+    toolArgs: { documentId: DOC_A, type: "rectangle" },
+    toolResult: {
+      resultType: "success",
+      textResultForLlm: JSON.stringify({ id: "el-1", local: true }),
+    },
+    workingDirectory: "/repo",
+  });
+  assert.equal(edited, undefined);
+
+  // Follow-up edit on a local ID learned in a previous session (only result carries local: true)
+  const editedOther = await controller.hooks.onPostToolUse({
+    toolName: "unpaged-element_create",
+    toolArgs: { documentId: DOC_B, type: "rectangle" },
+    toolResult: {
+      resultType: "success",
+      textResultForLlm: JSON.stringify({ id: "el-2", local: true }),
+    },
+    workingDirectory: "/repo",
+  });
+  assert.equal(editedOther, undefined);
+
+  controller.shutdown();
+});

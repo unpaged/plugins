@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,20 @@ import {
   writeAuthRecord,
 } from "./auth-store.mjs";
 import { CLI_VERSION, parseCliArgs, runCli } from "./cli.mjs";
+import {
+  LOCAL_MCP_PACKAGE_PATH,
+  LOCAL_MCP_PACKAGE_SHA256_HEADER,
+  LOCAL_MCP_PACKAGE_VERSION_HEADER,
+  LOCAL_MCP_PASS_PATH,
+  LOCAL_MCP_STATUS_PATH,
+  LOCAL_MODE_DESKTOP,
+  LOCAL_MODE_STANDALONE,
+  localPaths,
+  readLocalConfig,
+  readLocalPass,
+  writeLocalConfig,
+  writeLocalPass,
+} from "./local-store.mjs";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN_PATH = fileURLToPath(new URL("../bin/unpaged-cli.mjs", import.meta.url));
@@ -71,12 +86,26 @@ describe("cli argument parsing and version sync", () => {
   it("parses default install, subcommands, and flags", () => {
     assert.deepEqual(parseCliArgs([]), {
       command: "install",
-      options: { yes: false, noBrowser: false, forceLogin: false, json: false, help: false, version: false, only: null },
+      options: {
+        yes: false,
+        noBrowser: false,
+        forceLogin: false,
+        json: false,
+        help: false,
+        version: false,
+        only: null,
+        localDir: null,
+        noLocal: false,
+      },
     });
-    const parsed = parseCliArgs(["update", "--only=claude,agy", "-y"]);
+    const parsed = parseCliArgs(["update", "--only=claude,agy", "-y", "--local-dir", "~/Boards"]);
     assert.equal(parsed.command, "update");
     assert.equal(parsed.options.yes, true);
+    assert.equal(parsed.options.localDir, "~/Boards");
     assert.deepEqual(parsed.options.only, ["claude", "antigravity"]);
+    assert.equal(parseCliArgs(["--no-local"]).options.noLocal, true);
+    assert.equal(parseCliArgs(["--local-dir=/tmp/boards"]).options.localDir, "/tmp/boards");
+    assert.throws(() => parseCliArgs(["--local-dir"]), /--local-dir requires/);
     assert.throws(() => parseCliArgs(["unknown-cmd"]), /Unknown command/);
     assert.throws(() => parseCliArgs(["--bogus"]), /Unknown option/);
   });
@@ -159,6 +188,7 @@ describe("runCli flows", () => {
         homeDir,
         nodeMajor: 24,
         platform: "darwin",
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
         loginImpl: async () => {
           loginCalls++;
           throw new Error("should not call login during update");
@@ -201,6 +231,7 @@ describe("runCli flows", () => {
         stdout: statusIo.stdout,
         stderr: statusIo.stderr,
         homeDir,
+        detectDesktopAppImpl: async () => null,
         detectAgentsImpl: async () => [
           { id: "claude", label: "Claude Code", detected: true, supported: true, unsupportedReason: null, binaryPath: "/bin/claude", installed: true, version: "1.24.0" },
         ],
@@ -431,6 +462,503 @@ describe("runCli flows", () => {
         mpUpdateIo.getOut(),
         /Skipped Antigravity: installed through Antigravity Customizations \("-1870732469773246571"\)/,
       );
+    });
+  });
+
+  it("sets up local whiteboards automatically when account is permitted, skips silently when unpermitted, updates on SHA change, and clears pass on lapse or logout without touching user files", async () => {
+    const buildTar = (name, text) => {
+      const body = Buffer.from(text, "utf8");
+      const header = Buffer.alloc(512, 0);
+      header.write(name, 0, Math.min(100, name.length), "utf8");
+      header.write("0000755\0", 100, 8, "ascii");
+      header.write("0000000\0", 108, 8, "ascii");
+      header.write("0000000\0", 116, 8, "ascii");
+      header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+      header.write("00000000000\0", 136, 12, "ascii");
+      header.fill(0x20, 148, 156);
+      header.write("0", 156, 1, "ascii");
+      header.write("ustar\0", 257, 6, "ascii");
+      header.write("00", 263, 2, "ascii");
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+      const pad = (512 - (body.length % 512)) % 512;
+      return Buffer.concat([header, body, Buffer.alloc(pad, 0)]);
+    };
+    const makeArchive = (version) =>
+      gzipSync(
+        Buffer.concat([
+          buildTar("package/index.js", `// local-server ${version}\n`),
+          buildTar("package/package.json", JSON.stringify({ name: "unpaged-mcp-local", version })),
+          Buffer.alloc(1024, 0),
+        ]),
+      );
+
+    await withTempHome(async (homeDir) => {
+      const nowMs = 1_800_000_000_000;
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "https://mcp.unpaged.io",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          revocationEndpoint: "https://mcp.unpaged.io/revoke",
+          clientId: "cli-1",
+          accessToken: "tok",
+          refreshToken: "ref",
+          expiresAt: nowMs + 3600_000,
+        },
+        { homeDir },
+      );
+
+      const claudeOnly = async () => [
+        { id: "claude", label: "Claude Code", detected: true, supported: true, unsupportedReason: null, binaryPath: "/bin/claude", installed: true, version: "1.24.0" },
+      ];
+      const okAgent = async (agent, action) => ({ id: agent.id, label: agent.label, action, ok: true, postInstallNote: null });
+
+      // 1. Unpermitted user -> zero local prompts, zero local output, no local.json created
+      const unpermIo = makeIo();
+      let prompted = false;
+      const unpermCode = await runCli([], {
+        stdout: unpermIo.stdout,
+        stderr: unpermIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        confirmPrompt: async (q) => {
+          if (/Local whiteboards/i.test(q)) prompted = true;
+          return "y";
+        },
+      });
+      assert.equal(unpermCode, 0);
+      assert.equal(prompted, false);
+      assert.doesNotMatch(unpermIo.getOut(), /Local whiteboards/);
+      assert.equal(await readLocalConfig({ homeDir }), null);
+
+      // 2. Permitted first run -> prompts for folder, downloads archive, verifies SHA, saves pass & config
+      const archiveV1 = makeArchive("0.1.0");
+      const shaV1 = createHash("sha256").update(archiveV1).digest("hex");
+      const chosenFolder = join(homeDir, "MyBoards");
+      let archiveDownloads = 0;
+
+      const makePermittedFetch = (version, archiveBuf, sha) => async (url) => {
+        const href = String(url);
+        if (href.endsWith(LOCAL_MCP_STATUS_PATH)) {
+          return new Response(
+            JSON.stringify({ allowed: true, packageVersion: version, packageSha256: sha, packageBytes: archiveBuf.length }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (href.endsWith(LOCAL_MCP_PACKAGE_PATH)) {
+          archiveDownloads++;
+          return new Response(archiveBuf, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/gzip",
+              [LOCAL_MCP_PACKAGE_VERSION_HEADER]: version,
+              [LOCAL_MCP_PACKAGE_SHA256_HEADER]: sha,
+            },
+          });
+        }
+        if (href.endsWith(LOCAL_MCP_PASS_PATH)) {
+          return new Response(
+            JSON.stringify({ pass: `pass-${version}.sig`, expiresAt: nowMs + 12 * 3600_000, packageVersion: version, packageSha256: sha }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`unexpected fetch ${href}`);
+      };
+
+      const firstIo = makeIo();
+      const firstCode = await runCli([], {
+        stdout: firstIo.stdout,
+        stderr: firstIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.1.0", archiveV1, shaV1),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: async () => null,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+        confirmPrompt: async (q) => (/Local whiteboards/i.test(q) ? "~/MyBoards" : "y"),
+      });
+      assert.equal(firstCode, 0);
+      assert.equal(archiveDownloads, 1);
+      assert.match(firstIo.getOut(), /Local whiteboards ready in ~[/\\]MyBoards/);
+      assert.match(firstIo.getOut(), /Local files -> Open file/);
+      assert.equal((await stat(chosenFolder)).isDirectory(), true);
+      const cfg1 = await readLocalConfig({ homeDir });
+      assert.equal(cfg1.workspaceDir, chosenFolder);
+      assert.equal(cfg1.packageSha256, shaV1);
+      assert.equal((await readLocalPass({ homeDir })).pass, "pass-0.1.0.sig");
+
+      // Drop a real user whiteboard in chosenFolder to verify we NEVER touch it
+      const userBoard = join(chosenFolder, "Architecture.unpaged");
+      await writeFile(userBoard, "keep-me-forever", "utf8");
+
+      // 3. Re-run with same SHA -> keeps folder on Enter, skips re-download
+      const rerunIo = makeIo();
+      const rerunCode = await runCli([], {
+        stdout: rerunIo.stdout,
+        stderr: rerunIo.stderr,
+        isTTY: true,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.1.0", archiveV1, shaV1),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: async () => null,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+        confirmPrompt: async (q) => (/Local whiteboards/i.test(q) ? "" : "y"),
+      });
+      assert.equal(rerunCode, 0);
+      assert.equal(archiveDownloads, 1, "unchanged SHA should not re-download archive");
+      assert.equal((await readLocalConfig({ homeDir })).workspaceDir, chosenFolder);
+
+      // 4. `update` when server ships a new SHA -> downloads v0.2.0 and upgrades local-server
+      const archiveV2 = makeArchive("0.2.0");
+      const shaV2 = createHash("sha256").update(archiveV2).digest("hex");
+      const updIo = makeIo();
+      const updCode = await runCli(["update", "--yes"], {
+        stdout: updIo.stdout,
+        stderr: updIo.stderr,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: makePermittedFetch("0.2.0", archiveV2, shaV2),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: async () => null,
+        installLocalDepsImpl: async () => ({ ok: true, error: null }),
+      });
+      assert.equal(updCode, 0);
+      assert.equal(archiveDownloads, 2);
+      assert.equal((await readLocalConfig({ homeDir })).packageVersion, "0.2.0");
+      assert.match(await readFile(localPaths(homeDir).serverEntry, "utf8"), /0\.2\.0/);
+
+      // 5. `status` (human and --json) reports local folder and valid pass
+      const stJsonIo = makeIo();
+      assert.equal(
+        await runCli(["status", "--json"], {
+          stdout: stJsonIo.stdout,
+          stderr: stJsonIo.stderr,
+          homeDir,
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      const stJson = JSON.parse(stJsonIo.getOut());
+      assert.equal(stJson.local.configured, true);
+      assert.equal(stJson.local.workspaceDir, chosenFolder);
+      assert.equal(stJson.local.serverInstalled, true);
+      assert.equal(stJson.local.passStatus, "valid");
+
+      const stHumanIo = makeIo();
+      assert.equal(
+        await runCli(["status"], {
+          stdout: stHumanIo.stdout,
+          stderr: stHumanIo.stderr,
+          homeDir,
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      assert.match(stHumanIo.getOut(), /Local whiteboards: ready in ~[/\\]MyBoards/);
+
+      // 6. Lapsed permission on `update` drops pass but leaves user's .unpaged files untouched
+      const lapsedIo = makeIo();
+      const lapsedCode = await runCli(["update", "--yes"], {
+        stdout: lapsedIo.stdout,
+        stderr: lapsedIo.stderr,
+        homeDir,
+        now: () => nowMs,
+        fetchImpl: async () => new Response(JSON.stringify({ allowed: false, reason: "unavailable" }), { status: 200 }),
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+      });
+      assert.equal(lapsedCode, 0);
+      assert.equal(await readLocalPass({ homeDir }), null);
+      assert.match(lapsedIo.getOut(), /left untouched/);
+      assert.equal(await readFile(userBoard, "utf8"), "keep-me-forever");
+
+      // 7. `logout` clears pass and leaves user's whiteboards untouched
+      await writeLocalPass({ pass: "temp.sig", expiresAt: nowMs + 3600_000 }, { homeDir, now: () => nowMs });
+      const logoutIo = makeIo();
+      assert.equal(
+        await runCli(["logout"], {
+          stdout: logoutIo.stdout,
+          stderr: logoutIo.stderr,
+          homeDir,
+          logoutImpl: async () => ({ hadAuth: true, revokedOnServer: true }),
+        }),
+        0,
+      );
+      assert.equal(await readLocalPass({ homeDir }), null);
+      assert.equal(await readFile(userBoard, "utf8"), "keep-me-forever");
+    });
+  });
+
+  it("prefers installed Unpaged for Mac without downloading standalone helper, switches cleanly on update, and honors explicit --local-dir override", async () => {
+    await withTempHome(async (homeDir) => {
+      const nowMs = 1_800_000_000_000;
+      const macExec = join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS", "unpaged");
+      await mkdir(join(homeDir, "Applications", "Unpaged.app", "Contents", "MacOS"), { recursive: true });
+      await writeFile(macExec, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+      await writeAuthRecord(
+        {
+          schemaVersion: AUTH_SCHEMA_VERSION,
+          serverOrigin: "https://mcp.unpaged.io",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          revocationEndpoint: "https://mcp.unpaged.io/revoke",
+          clientId: "cli-1",
+          accessToken: "tok",
+          refreshToken: "ref",
+          expiresAt: nowMs + 3600_000,
+        },
+        { homeDir },
+      );
+
+      const claudeOnly = async () => [
+        { id: "claude", label: "Claude Code", detected: true, supported: true, unsupportedReason: null, binaryPath: "/bin/claude", installed: true, version: "1.24.0" },
+      ];
+      const okAgent = async (agent, action) => ({ id: agent.id, label: agent.label, action, ok: true, postInstallNote: null });
+      const desktopFound = async () => ({ executable: macExec, appPath: join(homeDir, "Applications", "Unpaged.app") });
+      const sha = "c".repeat(64);
+      let downloaded = 0;
+      let passFetched = 0;
+      const statusOnlyFetch = async (url) => {
+        const href = String(url);
+        if (href.endsWith(LOCAL_MCP_STATUS_PATH)) {
+          return new Response(JSON.stringify({ allowed: true, packageVersion: "0.1.0", packageSha256: sha, packageBytes: 100 }), { status: 200 });
+        }
+        if (href.endsWith(LOCAL_MCP_PASS_PATH)) {
+          passFetched++;
+          return new Response(JSON.stringify({ pass: "standalone.pass", expiresAt: nowMs + 12 * 3600_000 }), { status: 200 });
+        }
+        throw new Error(`unexpected fetch ${href}`);
+      };
+
+      // 1. Permitted Mac user with Unpaged.app installed -> skips download, folder prompt, and pass mint
+      let folderPrompted = false;
+      const io1 = makeIo();
+      const code1 = await runCli([], {
+        stdout: io1.stdout,
+        stderr: io1.stderr,
+        isTTY: true,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        installLocalServerImpl: async () => {
+          downloaded++;
+          throw new Error("should not download standalone archive when Mac app is installed");
+        },
+        confirmPrompt: async (q) => {
+          if (/Local whiteboards/i.test(q)) folderPrompted = true;
+          return "y";
+        },
+      });
+      assert.equal(code1, 0);
+      assert.equal(folderPrompted, false);
+      assert.equal(downloaded, 0);
+      assert.equal(passFetched, 0);
+      assert.match(io1.getOut(), /Local whiteboards ready via Unpaged for Mac/);
+      const cfg1 = await readLocalConfig({ homeDir });
+      assert.equal(cfg1.mode, LOCAL_MODE_DESKTOP);
+      assert.equal(cfg1.desktopExecutable, macExec);
+
+      // 2. status (human & --json) reports desktop mode
+      const stJsonIo = makeIo();
+      assert.equal(
+        await runCli(["status", "--json"], {
+          stdout: stJsonIo.stdout,
+          stderr: stJsonIo.stderr,
+          homeDir,
+          platform: "darwin",
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      const stJson = JSON.parse(stJsonIo.getOut());
+      assert.equal(stJson.local.mode, LOCAL_MODE_DESKTOP);
+      assert.equal(stJson.local.desktopInstalled, true);
+      assert.equal(stJson.local.passStatus, "managed-by-app");
+
+      const stHumanIo = makeIo();
+      assert.equal(
+        await runCli(["status"], {
+          stdout: stHumanIo.stdout,
+          stderr: stHumanIo.stderr,
+          homeDir,
+          platform: "darwin",
+          now: () => nowMs,
+          detectAgentsImpl: claudeOnly,
+        }),
+        0,
+      );
+      assert.match(stHumanIo.getOut(), /Local whiteboards: ready via Unpaged for Mac/);
+
+      // 3. Explicit --local-dir opts into standalone mode (preferStandalone: true) and update preserves it
+      const customFolder = join(homeDir, "ExplicitStandalone");
+      const io2 = makeIo();
+      const code2 = await runCli(["--yes", "--local-dir", customFolder], {
+        stdout: io2.stdout,
+        stderr: io2.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        installLocalServerImpl: async () => {
+          downloaded++;
+          await mkdir(localPaths(homeDir).serverDir, { recursive: true });
+          await writeFile(localPaths(homeDir).serverEntry, "// ok\n");
+          return { serverDir: localPaths(homeDir).serverDir, packageVersion: "0.1.0", packageSha256: sha, nativeDepsOk: true, nativeDepsError: null };
+        },
+      });
+      assert.equal(code2, 0);
+      assert.equal(downloaded, 1);
+      assert.equal(passFetched, 1);
+      const cfg2 = await readLocalConfig({ homeDir });
+      assert.equal(cfg2.mode, LOCAL_MODE_STANDALONE);
+      assert.equal(cfg2.preferStandalone, true);
+
+      // Both `update --yes` and plain `npx unpaged-cli --yes` respect explicit --local-dir pin
+      const io3 = makeIo();
+      const code3 = await runCli(["update", "--yes"], {
+        stdout: io3.stdout,
+        stderr: io3.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(code3, 0);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+
+      const io3b = makeIo();
+      const code3b = await runCli(["--yes"], {
+        stdout: io3b.stdout,
+        stderr: io3b.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(code3b, 0);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+      assert.equal((await readLocalConfig({ homeDir })).workspaceDir, customFolder);
+
+      // Interactive `npx unpaged-cli` offers to switch back from a `--local-dir` pin to Unpaged for Mac (default No)
+      const io3Keep = makeIo();
+      const code3Keep = await runCli([], {
+        stdout: io3Keep.stdout,
+        stderr: io3Keep.stderr,
+        isTTY: true,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        confirmPrompt: async (q) => (/Switch local whiteboards/i.test(q) ? "" : ""),
+      });
+      assert.equal(code3Keep, 0);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_STANDALONE);
+
+      const io3Switch = makeIo();
+      const code3Switch = await runCli([], {
+        stdout: io3Switch.stdout,
+        stderr: io3Switch.stderr,
+        isTTY: true,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+        confirmPrompt: async (q) => (/Switch local whiteboards/i.test(q) ? "y" : ""),
+      });
+      assert.equal(code3Switch, 0);
+      assert.match(io3Switch.getOut(), /Switched local whiteboards to Unpaged for Mac/);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_DESKTOP);
+      assert.equal(await readLocalPass({ homeDir }), null);
+
+      // 4. Switching from regular standalone (no preferStandalone) to Mac app drops old pass and keeps user files untouched
+      const userBoard = join(customFolder, "Keep.unpaged");
+      await writeFile(userBoard, "precious", "utf8");
+      await writeLocalConfig(
+        { mode: LOCAL_MODE_STANDALONE, workspaceDir: customFolder, packageVersion: "0.1.0", packageSha256: sha },
+        { homeDir },
+      );
+      const io4 = makeIo();
+      const code4 = await runCli(["update", "--yes"], {
+        stdout: io4.stdout,
+        stderr: io4.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        fetchImpl: statusOnlyFetch,
+        detectAgentsImpl: claudeOnly,
+        applyAgentActionImpl: okAgent,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(code4, 0);
+      assert.match(io4.getOut(), /Switched local whiteboards to Unpaged for Mac/);
+      assert.equal((await readLocalConfig({ homeDir })).mode, LOCAL_MODE_DESKTOP);
+      assert.equal(await readLocalPass({ homeDir }), null);
+      assert.equal(await readFile(userBoard, "utf8"), "precious");
+
+      // 5. status auto-detects Unpaged for Mac even with no local.json on disk
+      await rm(localPaths(homeDir).configFile, { force: true });
+      const autoStatusJsonIo = makeIo();
+      const autoStatusCode = await runCli(["status", "--json"], {
+        stdout: autoStatusJsonIo.stdout,
+        stderr: autoStatusJsonIo.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        detectAgentsImpl: claudeOnly,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.equal(autoStatusCode, 0);
+      const autoJson = JSON.parse(autoStatusJsonIo.getOut());
+      assert.equal(autoJson.local.configured, true);
+      assert.equal(autoJson.local.autoDetected, true);
+      assert.equal(autoJson.local.mode, LOCAL_MODE_DESKTOP);
+      assert.equal(autoJson.local.desktopInstalled, true);
+      assert.equal(autoJson.local.passStatus, "managed-by-app");
+
+      const autoStatusHumanIo = makeIo();
+      await runCli(["status"], {
+        stdout: autoStatusHumanIo.stdout,
+        stderr: autoStatusHumanIo.stderr,
+        homeDir,
+        platform: "darwin",
+        now: () => nowMs,
+        detectAgentsImpl: claudeOnly,
+        detectDesktopAppImpl: desktopFound,
+      });
+      assert.match(autoStatusHumanIo.getOut(), /ready via Unpaged for Mac.*auto-detected/);
     });
   });
 });

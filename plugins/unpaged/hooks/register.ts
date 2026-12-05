@@ -108,7 +108,7 @@ import {
   normalizeUpdateCache,
 } from '../monitors/update-check-core.mjs'
 
-const PLUGIN_VERSION = '1.25.0'
+const PLUGIN_VERSION = '1.26.0'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>
@@ -193,6 +193,7 @@ const armedBefore = new Set<string>()
 const ackedEvents = new Set<string>()
 /** Canvases whose mint the rules do not leave to the plugin: the agent was told once to offer listening (nothing, where the rules deny the mint). */
 const offered = new Set<string>()
+const localDocuments = new Set<string>()
 /** Keys the agent minted in its own turn, by canvas: the arm that follows keeps that key instead of minting another. */
 const agentMints = new Map<string, unknown>()
 /** Titles listen_arm was given for a canvas whose key it left to the agent, for the band once the agent mints. */
@@ -714,6 +715,26 @@ function createdDocument(value: unknown): { id: string; title: string } | null {
   const record = value as Record<string, unknown>
   if (Array.isArray(record.content)) return createdDocument(record.content)
   return isDocumentId(record.id) ? { id: String(record.id), title: text(record.title) } : null
+}
+
+function isLocalToolResult(value: unknown): boolean {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false
+    try {
+      return isLocalToolResult(JSON.parse(trimmed))
+    } catch {
+      return false
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.some(block => isLocalToolResult((block as { text?: unknown } | null)?.text ?? block))
+  }
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  if (record.local === true) return true
+  if (Array.isArray(record.content)) return isLocalToolResult(record.content)
+  return false
 }
 
 /** What the agent reads, once per canvas, where the rules keep the plugin from minting the canvas's key on its own. */
@@ -2103,17 +2124,25 @@ export const register: Register = on => {
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     const input = e as unknown as Record<string, unknown>
+    const answer = ran as { text?: unknown; result?: unknown }
+    const isLocal = input.local === true || isLocalToolResult(answer.text) || isLocalToolResult(answer.result)
     let documentId = text(input.documentId)
     let title: string | null = null
     if (CREATES.some(name => e.tool.endsWith(`__${name}`))) {
-      const answer = ran as { text?: unknown; result?: unknown }
       const created = createdDocument(answer.text) ?? createdDocument(answer.result)
       if (!created) return ran
       documentId = created.id
       title = created.title || text(input.title) || null
+      if (isLocal) {
+        if (isDocumentId(documentId)) localDocuments.add(documentId)
+        return ran
+      }
       if (e.tool.endsWith('__document_create') && text(input.folderId) === 'visual-plans') {
         await rememberBranchPlan($, documentId, title)
       }
+    } else if (isLocal || (isDocumentId(documentId) && localDocuments.has(documentId))) {
+      if (isDocumentId(documentId)) localDocuments.add(documentId)
+      return ran
     }
     if (!isDocumentId(documentId) || armedBefore.has(documentId) || offered.has(documentId) || arming.has(documentId) || loops.has(documentId)) return ran
     const rule = await mintRule($, documentId)

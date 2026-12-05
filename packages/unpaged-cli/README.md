@@ -24,14 +24,21 @@ npx unpaged-cli logout
 ### Options
 
 - `--only claude,antigravity,codex,copilot` — target specific coding agents
-- `-y, --yes` — skip the confirmation prompt
+- `--local-dir <path>` — folder for local `.unpaged` whiteboards (when Local files are active on your account)
+- `--no-local` — skip local whiteboards setup during `install` or `update`
+- `-y, --yes` — skip interactive confirmation prompts
 - `--no-browser` — print the authorization URL instead of opening a browser (for SSH/remote sessions)
 - `--force-login` — start a fresh browser sign-in even if already signed in
 - `--json` — print machine-readable JSON for `status`
 
-## How installation and shared sign-in work
+## How installation, shared sign-in, and local whiteboards work
 
-`npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards all tool calls to `https://mcp.unpaged.io/mcp`.
+`npx unpaged-cli` completes one standard OAuth 2.1 PKCE sign-in against `https://mcp.unpaged.io` and saves the credential privately at `~/.unpaged/auth.json` (mode `0600`). Each Unpaged plugin bundles a zero-dependency local `stdio` MCP bridge that reads that file, serializes token refreshes under `~/.unpaged/auth.lock`, and forwards online whiteboard tool calls to `https://mcp.unpaged.io/mcp`.
+
+If **Local files** are enabled on your Unpaged account, `npx unpaged-cli` sets up local `.unpaged` whiteboards automatically through the same single Unpaged MCP connection (accounts without Local files see no local prompts or downloads):
+
+- **With Unpaged for Mac installed** (`/Applications/Unpaged.app` or `~/Applications/Unpaged.app`): `npx unpaged-cli` routes local whiteboard calls directly to the Mac app's built-in helper — no extra server download, no native drawing library install, and no duplicate folder prompt. If you subscribe and install Unpaged for Mac later, the agent connection picks it up automatically on the next session without needing to re-run `npx unpaged-cli`. Agents edit open whiteboards live inside Unpaged for Mac under its 30-day offline license (pass `--local-dir <path>` to pin the standalone folder helper instead; running `npx unpaged-cli` interactively later offers to switch back to Unpaged for Mac).
+- **Without the Mac app** (Chrome or Edge **Local files**, Windows, or Linux): `npx unpaged-cli` lets you confirm or choose one local folder, downloads the local whiteboards helper into `~/.unpaged/local-server/`, and stores a signed 12-hour offline pass at `~/.unpaged/local-pass.json` (mode `0600`). Open files in Unpaged from **Local files → Open file**. While online, the helper refreshes the 12-hour pass quietly; offline it keeps working until expiry, and if access ends or you run `npx unpaged-cli logout`, your `.unpaged` files stay untouched on disk.
 
 When an agent CLI (`claude`, `agy`, `codex`, `copilot`, or a CLI bundled inside Claude Desktop / ChatGPT / Codex on macOS or Linux) is found, `npx unpaged-cli` uses that official CLI to install and update the plugin. If no CLI binary is installed for Antigravity, Claude Code, or Codex (for example, desktop-only installs on Windows, macOS, or Linux), `npx unpaged-cli` detects the installed desktop app or config directory (`~/.gemini/config`, `~/.claude`, or `~/.codex`) and installs or updates the plugin directly on disk (Codex remains macOS and Linux only). Agents that are neither installed nor configured are left untouched.
 
