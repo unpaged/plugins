@@ -76,6 +76,8 @@ export const STANDBY_LOGIN_TOOL = {
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LOCAL_INDEX_TTL_MS = 5 * 1000;
 const LOCAL_PROBE_BACKOFF_MS = 60 * 1000;
+const LOCAL_PASS_REFRESH_BACKOFF_MS = 5 * 60 * 1000;
+const LOCAL_PASS_BEST_EFFORT_TIMEOUT_MS = 3 * 1000;
 const LOCAL_CHILD_STOP_TIMEOUT_MS = 1000;
 const DESKTOP_ACCESS_REFUSED_CODE = -32010;
 
@@ -575,6 +577,7 @@ export function createMcpBridge({
   now = () => Date.now(),
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  passRefreshTimeoutMs = LOCAL_PASS_BEST_EFFORT_TIMEOUT_MS,
   lockTimeoutMs = undefined,
   platform = process.platform,
   spawnImpl = spawn,
@@ -597,6 +600,7 @@ export function createMcpBridge({
   let lastLocalTargetKey = null;
   let localIndexSyncedAt = 0;
   let localProbeBackoffUntil = 0;
+  let passRefreshBackoffUntil = 0;
   let servedLazyDesktopTools = false;
 
   async function isKnownPersistedLocalId(documentId) {
@@ -751,15 +755,23 @@ export function createMcpBridge({
       // Unpaged for Mac enforces its own 30-day offline license inside the app.
       return { ok: true };
     }
+    const currentNow = now();
+    const onDisk = await readLocalPass({ homeDir }).catch(() => null);
+    const hasValidOnDiskPass = isLocalPassValid(onDisk, currentNow);
+    if (hasValidOnDiskPass && currentNow < passRefreshBackoffUntil) {
+      return { ok: true };
+    }
     const passOutcome = await ensureLocalPassFresh({
       homeDir,
       serverOrigin: localEnv.config.serverOrigin,
       fetchImpl,
       now,
       allowLoopback,
+      ...(hasValidOnDiskPass ? { timeoutMs: passRefreshTimeoutMs } : {}),
       ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
     });
     if (passOutcome.status === "ok") {
+      passRefreshBackoffUntil = passOutcome.offline ? now() + LOCAL_PASS_REFRESH_BACKOFF_MS : 0;
       return { ok: true };
     }
     return { ok: false, message: passFailureMessage(passOutcome, localEnv) };
@@ -1472,6 +1484,7 @@ export function createMcpBridge({
         }
         const wasStandby = standbyMode;
         standbyMode = false;
+        passRefreshBackoffUntil = 0;
         if (wasStandby) {
           await emit({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
         }
@@ -1725,6 +1738,7 @@ export async function serveStdio({
   now = () => Date.now(),
   allowLoopback = false,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  passRefreshTimeoutMs = LOCAL_PASS_BEST_EFFORT_TIMEOUT_MS,
   lockTimeoutMs = undefined,
   platform = process.platform,
   detectDesktopAppImpl = detectDesktopApp,
@@ -1750,6 +1764,7 @@ export async function serveStdio({
     now,
     allowLoopback,
     requestTimeoutMs,
+    passRefreshTimeoutMs,
     lockTimeoutMs,
     platform,
     detectDesktopAppImpl,

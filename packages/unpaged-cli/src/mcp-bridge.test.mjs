@@ -1884,4 +1884,103 @@ rl.on("line", (line) => {
       await mock.close();
     }
   });
+
+  it("backs off hanging offline pass refreshes inside the 4-hour margin until backoff ends or pass expires", async () => {
+    await withTempHome(async (homeDir) => {
+      const ws = join(homeDir, "OfflineHangBoards");
+      await mkdir(ws, { recursive: true });
+      await writeFakeLocalServer(homeDir, ws);
+
+      let nowMs = 1_700_000_000_000;
+      const now = () => nowMs;
+      await writeAuthRecord(
+        {
+          serverOrigin: "https://mcp.unpaged.io",
+          clientId: "cid-1",
+          tokenEndpoint: "https://mcp.unpaged.io/token",
+          accessToken: "expired-at",
+          refreshToken: "rt-1",
+          expiresAt: nowMs - 60_000, // expired access token exercises OAuth refresh timeout too
+        },
+        { homeDir },
+      );
+      await writeLocalConfig(
+        {
+          mode: "standalone",
+          workspaceDir: ws,
+          serverOrigin: "https://mcp.unpaged.io",
+          serverDir: localPaths(homeDir).serverDir,
+        },
+        { homeDir },
+      );
+      // Pass still valid for 2 minutes (well inside the 4-hour refresh margin)
+      await writeLocalPass({ pass: "valid-pass", expiresAt: nowMs + 2 * 60_000 }, { homeDir });
+
+      let fetchCalls = 0;
+      let failImmediately = false;
+      const hangingFetch = (_url, init = {}) => {
+        fetchCalls += 1;
+        if (failImmediately) {
+          return Promise.reject(new Error("ENETUNREACH"));
+        }
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          if (init.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      };
+
+      const emitted = [];
+      const bridge = createMcpBridge({
+        homeDir,
+        fetchImpl: hangingFetch,
+        now,
+        passRefreshTimeoutMs: 60,
+        detectDesktopAppImpl: async () => null,
+        emit: async (m) => emitted.push(m),
+      });
+      try {
+        // Call 1 at t=0: hanging network aborts quickly at passRefreshTimeoutMs and succeeds offline
+        const t0 = Date.now();
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[0].result.isError, undefined);
+        assert.equal(fetchCalls, 1);
+        assert.ok(Date.now() - t0 < 2000, "best-effort refresh should abort promptly on hanging network");
+
+        // Call 2 at t=+1m (still inside 5-minute backoff and pass still valid): zero network attempts
+        nowMs += 60_000;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(emitted[1].result.isError, undefined);
+        assert.equal(fetchCalls, 1, "second call during backoff must not hit the network");
+
+        // Call 3 at t=+3m (pass is now expired even though 5-minute backoff has not elapsed): must retry online and refuse
+        nowMs += 2 * 60_000;
+        failImmediately = true;
+        await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "document_list", arguments: { local: true } },
+        });
+        assert.equal(fetchCalls, 2, "expired pass must bypass backoff and attempt refresh");
+        assert.equal(emitted[2].result.isError, true);
+        assert.match(emitted[2].result.content[0].text, /expired/i);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+  });
 });

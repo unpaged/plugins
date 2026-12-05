@@ -563,6 +563,7 @@ async function authorizedLocalFetch({
     fetchImpl,
     now,
     allowLoopback,
+    refreshTimeoutMs: timeoutMs,
     ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
   };
   let authResult = await ensureFreshAuth(authOpts);
@@ -811,6 +812,7 @@ export async function ensureLocalPassFresh({
     fetchImpl,
     now,
     allowLoopback,
+    refreshTimeoutMs: timeoutMs,
     ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
   };
   let authResult = await ensureFreshAuth(authOpts);
