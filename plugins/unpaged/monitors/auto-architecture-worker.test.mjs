@@ -539,8 +539,10 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       prompt2.includes("Interactive hover focus") &&
         prompt2.includes("startElementId") &&
         prompt2.includes('endMarker "none"') &&
-        prompt2.includes("ungrouped and unconnected"),
-      "Stage 2 must include interactive hover focus conventions for connectors, grouping, and backdrops"
+        prompt2.includes("on elements this run created") &&
+        prompt2.includes("ungrouped and unconnected") &&
+        prompt2.includes("Outside a flow you are redrawing, never group, ungroup, or replace existing cards, connectors, or lines."),
+      "Stage 2 must scope interactive hover focus edits to elements this run creates"
     );
 
     const discoverPrompt = buildStage1Prompt({
