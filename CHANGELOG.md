@@ -2,6 +2,27 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [1.26.1] - 2026-12-06
+
+### Changed
+
+- **Interactive diagram hover-focus guidance (`plugins/unpaged`):**
+  - Updates `/unpaged:architecture`, `/unpaged:visual-plan`, and the Stage 2 Auto-update worker prompt (`monitors/auto-architecture-worker-core.mjs`) to explain Unpaged's interactive hover focus (hovering a connected card or connector dims unrelated elements and highlights incoming amber and outgoing animated blue connections), instruct agents to connect components and flow steps with bound `connector` elements (explicit `endMarker: "none"` for undirected ties, since omitted `endMarker` defaults to `"arrow"`), group multi-piece component cards, and keep section titles, date notes, scaffolding docks, and backdrop zone frames ungrouped and unconnected.
+
+## [unpaged-antigravity 0.13.1] - 2026-12-06
+
+### Changed
+
+- **Interactive diagram hover-focus guidance (`plugins/unpaged-antigravity`):**
+  - Updates `architecture` (`references/create.md`, `references/compare-and-update.md`), `visual-plan`, and the Stage 2 Auto-update worker prompt (`monitors/auto-architecture-worker-core.mjs`) to explain interactive hover focus, instruct agents to use bound directional `connector`s (explicit `endMarker: "none"` for undirected ties), group multi-piece component cards, and keep section titles, date notes, scaffolding docks, and backdrop zone frames ungrouped and unconnected.
+
+## [unpaged-codex 0.16.1] - 2026-12-06
+
+### Changed
+
+- **Interactive diagram hover-focus guidance (`plugins/unpaged-codex`):**
+  - Updates `visual-plan` to explain interactive hover focus, instruct agents to use bound directional `connector`s (explicit `endMarker: "none"` for undirected ties), group multi-piece component cards, and keep section headers, scaffolding docks, and backdrop zone frames ungrouped and unconnected.
+
 ## [unpaged-cli 0.3.0] - 2026-12-05
 
 ### Added

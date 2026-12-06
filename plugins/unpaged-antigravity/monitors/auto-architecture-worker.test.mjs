@@ -535,6 +535,15 @@ describe("auto-architecture-worker-core pure guarantees", () => {
         prompt2.includes('stop immediately with verdict "claimed_by_peer"'),
       "Stage 2 must take an atomic expectedRevision claim on the commit note and yield on CONFLICT"
     );
+    assert.ok(
+      prompt2.includes("Interactive hover focus") &&
+        prompt2.includes("startElementId") &&
+        prompt2.includes('endMarker "none"') &&
+        prompt2.includes("on elements this run created") &&
+        prompt2.includes("ungrouped and unconnected") &&
+        prompt2.includes("Outside a flow you are redrawing, never group, ungroup, or replace existing cards, connectors, or lines."),
+      "Stage 2 must scope interactive hover focus edits to elements this run creates"
+    );
 
     const discoverPrompt = buildStage1Prompt({
       documentId: DOC_ID,
