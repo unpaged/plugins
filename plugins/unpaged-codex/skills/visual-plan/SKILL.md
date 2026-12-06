@@ -155,10 +155,14 @@ minimal cognitive load:
   risks, non-goals, and open decisions.
 - **Whole-document navigation & zero dead clicks:** use short parallel titles
   (`Overview`, `Phase 1 · …`, optional `Context · …` / `Decisions · …`,
-  `📝 Decision log`); group every multi-element clickable card (shadow + linked
-  `rectangle` with top-level `isLink: true, linkTarget` + interior `text`) with
-  `group` / `group_elements` so clicking anywhere on the card navigates; keep
-  the top-right `48×48` corner of every linked card clear for Unpaged's live
+  `📝 Decision log`); group every multi-element card — clickable navigation
+  cards (shadow + linked `rectangle` with top-level `isLink: true, linkTarget`
+  + interior `text`) and multi-piece diagram or component cards — with `group`
+  / `group_elements` so clicking anywhere on a linked card navigates and
+  hovering any piece lights up the whole card on hover focus; keep section
+  headers, scaffolding docks, and backdrop zone frames ungrouped and
+  unconnected; keep the top-right `48×48` corner of every linked card clear for
+  Unpaged's live
   numbered badge (`1`–`9`); create child nodes first and root links in strict
   `1`–`9` reading order (Phases `1..k`, optional reference canvases, then
   `📝 Decision log` last); put grouped top-right walking pills on every child
@@ -203,8 +207,13 @@ Use the root node as the reviewer-first overview:
   stroke `2`, `PHASE 01` eyebrow + bold `Outfit` title + 1–2 line summary drawn
   strictly from the phase's stated scope/tasks without inventing rationale,
   top-level `isLink: true` and `linkTarget: <phase node ID>`, created in exact
-  `1..k` `linkOrder`). Use anchored `connector` arrows (`startMarker: "none"`,
-  `endMarker: "arrow"`, `#8c7a66`) for actual dependencies; never use `line`
+  `1..k` `linkOrder`). Bound `connector`s (`startElementId`, `endElementId`,
+  `startAnchor`, `endAnchor`) drive Unpaged's interactive hover focus
+  (hovering a card or connector dims unrelated elements and highlights incoming
+  amber and outgoing animated blue connections): use anchored `connector`s
+  (`startMarker: "none"`, `endMarker: "arrow"`, `#8c7a66`) for actual
+  dependencies (or explicit `endMarker: "none"` for undirected ties, since
+  omitted `endMarker` defaults to `"arrow"`); never use loose `line` elements
   with `endMarker: "arrow"` and do not invent dependencies. Give every
   rectangle, and any other basic shape (`triangle`, `diamond`, `hexagon`,
   `ellipse`, `block-arrow`), both a `fillColor` and a `strokeColor`: older
