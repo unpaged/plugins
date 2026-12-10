@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { describe, it } from "node:test";
@@ -23,6 +25,7 @@ import {
   extractTgzArchive,
   fetchLocalMcpStatus,
   formatDisplayPath,
+  isDesktopAppSocketPresent,
   isDesktopExecutableInstalled,
   isLocalPassValid,
   isTemporaryDesktopPath,
@@ -362,5 +365,77 @@ describe("local-mcp HTTP status, pass refresh, and archive install", () => {
       );
       assert.equal(legacy.mode, LOCAL_MODE_STANDALONE);
     });
+  });
+
+  it("verifies a live desktop Unix socket listener and rejects stale socket files left on disk", async () => {
+    assert.equal(await isDesktopAppSocketPresent({ platform: "linux" }), false);
+
+    if (process.platform === "win32") return;
+
+    const shortDir = join(tmpdir(), `u-sock-${process.pid}-${randomBytes(3).toString("hex")}`);
+    await mkdir(shortDir, { recursive: true });
+    const staleSock = join(shortDir, "stale.sock");
+    const liveSock = join(shortDir, "live.sock");
+    const regularFile = join(shortDir, "not-a-socket");
+
+    try {
+      await writeFile(regularFile, "plain file", "utf8");
+      assert.equal(await isDesktopAppSocketPresent({ socketPaths: [regularFile] }), false);
+      assert.equal(await isDesktopAppSocketPresent({ socketPaths: [join(shortDir, "missing.sock")] }), false);
+
+      // Spawn a child that binds staleSock and exits immediately via process.exit(0)
+      // without calling server.close(), leaving a real stale Unix socket on disk.
+      await new Promise((resolveReady, rejectReady) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `import("node:net").then(({ createServer }) => {
+              const s = createServer();
+              s.listen(process.argv[1], () => process.exit(0));
+            });`,
+            staleSock,
+          ],
+          { stdio: "ignore" },
+        );
+        child.once("error", rejectReady);
+        child.once("exit", (code) => {
+          if (code === 0) resolveReady();
+          else rejectReady(new Error(`stale socket child exited ${code}`));
+        });
+      });
+
+      // Confirm the stale socket file still exists and stat().isSocket() is true.
+      const staleInfo = await stat(staleSock);
+      assert.equal(staleInfo.isSocket(), true, "test setup must leave a real stale Unix socket on disk");
+      assert.equal(
+        await isDesktopAppSocketPresent({ socketPaths: [staleSock] }),
+        false,
+        "stale Unix socket with no active listener must return false",
+      );
+
+      // Bind an active Unix socket listener and verify it returns true (even after a stale first candidate).
+      const server = createServer();
+      await new Promise((resolveListen, rejectListen) => {
+        server.once("error", rejectListen);
+        server.listen(liveSock, resolveListen);
+      });
+      try {
+        assert.equal(
+          await isDesktopAppSocketPresent({ socketPaths: [liveSock] }),
+          true,
+          "live Unix socket listener must return true",
+        );
+        assert.equal(
+          await isDesktopAppSocketPresent({ socketPaths: [staleSock, liveSock] }),
+          true,
+          "must skip stale socket candidate and match a live fallback candidate",
+        );
+      } finally {
+        await new Promise((resolveClose) => server.close(resolveClose));
+      }
+    } finally {
+      await rm(shortDir, { recursive: true, force: true });
+    }
   });
 });
