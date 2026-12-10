@@ -1,6 +1,6 @@
 {
   "name": "unpaged-cli",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Install, sign in once, and update Unpaged plugins across Claude Code, Antigravity, Codex, and GitHub Copilot.",
   "license": "MIT",
   "type": "module",

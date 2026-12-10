@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -20,6 +21,7 @@ import {
 import {
   LOCAL_MCP_PASS_PATH,
   LOCAL_MODE_DESKTOP,
+  isDesktopAppSocketPresent,
   localPaths,
   readLocalPass,
   writeLocalConfig,
@@ -1787,6 +1789,113 @@ rl.on("line", (line) => {
         }
       });
     } finally {
+      await mock.close();
+    }
+  });
+
+  it("never cold-launches Unpaged for Mac when a stale agent.sock file is left behind on disk", async () => {
+    if (process.platform === "win32") return;
+
+    const mock = await startMockMcpServer();
+    const shortDir = join(tmpdir(), `u-bridge-stale-${process.pid}-${randomBytes(3).toString("hex")}`);
+    await mkdir(shortDir, { recursive: true });
+    const staleSock = join(shortDir, "agent.sock");
+    try {
+      // Leave a real stale Unix socket file on disk (no active listener).
+      await new Promise((resolveReady, rejectReady) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `import("node:net").then(({ createServer }) => {
+              const s = createServer();
+              s.listen(process.argv[1], () => process.exit(0));
+            });`,
+            staleSock,
+          ],
+          { stdio: "ignore" },
+        );
+        child.once("error", rejectReady);
+        child.once("exit", (code) => {
+          if (code === 0) resolveReady();
+          else rejectReady(new Error(`stale socket helper exited ${code}`));
+        });
+      });
+      assert.equal((await stat(staleSock)).isSocket(), true, "stale agent.sock must exist as a socket file");
+
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        await writeFile(macExec, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-stale-sock",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        let spawnCount = 0;
+        const failIfSpawned = () => {
+          spawnCount++;
+          throw new Error("stale agent.sock must never spawn unpaged --mcp");
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: failIfSpawned,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: () => isDesktopAppSocketPresent({ socketPaths: [staleSock] }),
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "cloud-arch-canvas-id" } },
+          });
+          assert.equal(spawnCount, 0, "unseen cloud documentId with stale agent.sock must not launch Mac app");
+          assert.equal(emitted[0].result.content[0].text, "ok:document_get");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // Offline tools/list with a stale socket must also serve lazy local schemas without launching Mac app.
+        const offlineEmitted = [];
+        const offlineBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: failIfSpawned,
+          fetchImpl: async () => {
+            throw new Error("ENETUNREACH");
+          },
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: () => isDesktopAppSocketPresent({ socketPaths: [staleSock] }),
+          emit: async (m) => offlineEmitted.push(m),
+        });
+        try {
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.equal(spawnCount, 0, "offline tools/list with stale agent.sock must not launch Mac app");
+          assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
+        } finally {
+          await offlineBridge.shutdown();
+        }
+      });
+    } finally {
+      await rm(shortDir, { recursive: true, force: true });
       await mock.close();
     }
   });

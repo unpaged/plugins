@@ -837,7 +837,7 @@ export function createMcpBridge({
     if (localEnv.kind === LOCAL_MODE_DESKTOP) {
       // Never cold-launch the Unpaged Mac desktop app just to probe an unknown
       // document ID (which may be a regular web whiteboard). Only probe if the
-      // desktop helper is already connected or the app's socket already exists.
+      // desktop helper is already connected or the app's socket has a live listener.
       const alreadyRunning =
         localChild.isRunning() ||
         (await isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false));
