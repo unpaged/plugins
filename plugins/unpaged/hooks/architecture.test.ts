@@ -897,6 +897,34 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     await turnOver($)
   })
 
+  test('verdictFromDocument preserves behind state when Checked note appears after Behind since', async ($, on) => {
+    const wMixed = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: {
+        id: ARCH,
+        title: 'shop-api',
+        rootNodeId: 'root',
+        nodes: [
+          {
+            id: 'root',
+            backgroundColor: '#f6efe3',
+            elements: [
+              { properties: { text: '**Behind since:** 2026-11-05' } },
+              { properties: { text: '**Checked:** 2026-11-20' } },
+              { properties: { text: 'compared at def5678 on 2026-11-08' } },
+            ],
+          },
+        ],
+      },
+    })
+    repo(on, wMixed)
+    await start($, wMixed, l => l?.state === 'behind')
+    expect(wMixed.calls.architecture).toEqual(
+      expect.objectContaining({ state: 'behind', behindSince: Date.parse('2026-11-05T00:00:00Z'), legacyStyle: false }),
+    )
+  })
+
   test('turning Auto-update off clears actionable attention and stays green across SessionStart resume', async ($, on) => {
     const w = world(on, {
       now: NOW,

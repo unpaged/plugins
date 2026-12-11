@@ -225,7 +225,7 @@ Use the root node as the reviewer-first overview:
 - **Bottom scaffolding dock:** recessed `#efe6d6` strip holding the grouped
   `📝 Decision log` link card (created last in root link order), open space to
   its right for future `📐 As built · <date>` links, and a muted right-aligned
-  shortcut hint (`Press 1–N to jump · Backspace for overview · G for map`).
+  shortcut hint (`1–N jump · Cmd/Ctrl+O map · Cmd/Ctrl+F find · Cmd/Ctrl+Enter present`).
 
 For a small plan, keep its task checklist and sage verification card on the
 root (above the bottom scaffolding dock). For a larger plan, use

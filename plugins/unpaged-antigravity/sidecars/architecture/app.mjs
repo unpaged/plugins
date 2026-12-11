@@ -46,6 +46,7 @@ import {
   readRepoPointer,
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
+import { createLiveCanvasFetcher } from "../../monitors/auto-architecture-mcp.mjs";
 import {
   buildCliSpawnPlan,
   createTwoStageWorker,
@@ -732,6 +733,7 @@ export function createArchitectureSidecarServer({
               immediate,
               retryActionable,
               now,
+              fetchLiveCanvas: createLiveCanvasFetcher({ homeDir }),
               runWorker: createTwoStageWorker({ runtime: "antigravity-desktop", homeDir }),
             });
     Promise.resolve()

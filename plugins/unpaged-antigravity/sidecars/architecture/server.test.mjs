@@ -47,6 +47,7 @@ test("panel.js stays DOM-safe and renders Redraw in Warm Paper only for legacy c
   assert.equal(source.includes("/api/sync-status"), false);
   assert.ok(source.includes("Redraw in Warm Paper"));
   assert.ok(source.includes("repo.legacyStyle === true"));
+  assert.ok(source.includes('repo.documentId && repo.shown !== "comparing" && repo.shown !== "none"'));
 });
 
 test("sidecar HTTP server enforces loopback token auth, serves assets, tracks repo status/runs, and bridges agentapi", async () => {

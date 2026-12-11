@@ -42,7 +42,7 @@ Follow these steps when running `architecture` with no argument (`create`) or wi
    EOF
    ```
 
-9. **Reply** with `https://unpaged.io/document/<documentId>/edit` (call it a canvas, never a board), one line naming the questions answered, `.unpaged/architecture.json`, truthful Auto-update status (say **Auto-update** is now on for the default branch only when step 8's output ends with `auto on`; otherwise report the exact reason printed), truthful `@agent` listener status, and `[Unpaged](sidecar://unpaged/architecture/)`.
+9. **Reply** with `https://unpaged.io/document/<documentId>/edit` (call it a canvas, never a board), one line naming the questions answered, `.unpaged/architecture.json`, truthful Auto-update status (say **Auto-update** is now on for the default branch only when step 8's output ends with `auto on`; otherwise report the exact reason printed), truthful `@agent` listener status (run read-only `node "<plugin-root>/monitors/keys.mjs" desktop-host <documentId> --this-chat`, falling back to `keys.mjs alive <documentId>` and `keys.mjs check <documentId>`, and offer `/unpaged:listen` when unarmed), and `[Unpaged](sidecar://unpaged/architecture/)`.
 
 ## Redraw (upgrading an older canvas to Warm Paper)
 

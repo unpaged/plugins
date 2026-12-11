@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPrStatusTracker } from "../../monitors/pr-status.mjs";
@@ -669,4 +669,12 @@ test("heredoc commit with apostrophe still attaches visual plan PR preview and r
       await panelServer.close();
     }
   });
+});
+
+test("Copilot panel.js stays DOM-safe, renders Redraw for legacy canvases, and shows Sync status on any loaded canvas", async () => {
+  const source = await readFile(new URL("./panel/panel.js", import.meta.url), "utf8");
+  assert.equal(/\.innerHTML\s*=|\binsertAdjacentHTML\s*\(/.test(source), false);
+  assert.ok(source.includes("Redraw in Warm Paper"));
+  assert.ok(source.includes("arch.legacyStyle === true"));
+  assert.ok(source.includes('arch.documentId && arch.shown !== "comparing" && arch.shown !== "none"'));
 });

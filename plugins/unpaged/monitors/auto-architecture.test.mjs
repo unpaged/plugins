@@ -56,6 +56,7 @@ import {
   parseNodeMajorVersion,
   runAutoArchitectureSync,
 } from "./auto-architecture-sync.mjs";
+import { createLiveCanvasFetcher } from "./auto-architecture-mcp.mjs";
 
 const DOC_1 = "21655eba-fa32-4a7d-8249-4ee28c8f1157";
 const CORE_PATH = fileURLToPath(new URL("./auto-architecture-core.mjs", import.meta.url));
@@ -2442,6 +2443,7 @@ test("shared auto-architecture modules stay byte-for-byte identical between Anti
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [
     "auto-architecture-core.mjs",
+    "auto-architecture-mcp.mjs",
     "auto-architecture-store.mjs",
     "auto-architecture-git.mjs",
     "auto-architecture-sync.mjs",
@@ -2454,4 +2456,142 @@ test("shared auto-architecture modules stay byte-for-byte identical between Anti
     const b = await readFile(join(repoRoot, "plugins", "unpaged", "monitors", name), "utf8");
     assert.equal(a, b, `drift detected in ${name}`);
   }
+});
+
+test("createLiveCanvasFetcher fails open without auth, handles expired/404 errors, parses JSON/SSE document_get, and retries once after 401 refresh", async () => {
+  await withTempDir(async (dir) => {
+    let calls = 0;
+    const missingFetcher = createLiveCanvasFetcher({
+      homeDir: join(dir, "empty-home"),
+      fetchImpl: async () => {
+        calls += 1;
+        throw new Error("should not call fetch");
+      },
+    });
+    assert.equal(await missingFetcher(DOC_1), null);
+    assert.equal(calls, 0);
+
+    const homeDir = join(dir, "home");
+    await mkdir(join(homeDir, ".unpaged"), { recursive: true });
+    await writeFile(
+      join(homeDir, ".unpaged", "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        serverOrigin: "https://mcp.unpaged.io",
+        tokenEndpoint: "https://mcp.unpaged.io/oauth/token",
+        clientId: "cid-1",
+        accessToken: "tok-1",
+        refreshToken: "ref-1",
+        expiresAt: Date.now() + 3600_000,
+      }),
+      "utf8"
+    );
+    const seenOps = [];
+    const sseFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (_url, opts) => {
+        seenOps.push({
+          method: opts.method,
+          session: opts.headers["Mcp-Session-Id"] || null,
+          auth: opts.headers.Authorization,
+        });
+        if (opts.method === "DELETE") {
+          return new Response("", { status: 204 });
+        }
+        const body = JSON.parse(opts.body);
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-99" },
+            }
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response("", { status: 202 });
+        }
+        const sse = `data: ${JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ id: DOC_1, title: "Demo", rootNodeId: "r", nodes: [] }),
+              },
+            ],
+          },
+        })}\n\n`;
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    const docRes = await sseFetcher(DOC_1);
+    assert.equal(docRes?.document?.id, DOC_1);
+    assert.equal(seenOps.some((op) => op.method === "DELETE" && op.session === "sess-99"), true);
+
+    let docAttempts = 0;
+    const refreshFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (url, opts) => {
+        if (String(url).includes("/oauth/token")) {
+          return new Response(JSON.stringify({ access_token: "tok-2", refresh_token: "ref-2", expires_in: 3600 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (opts.method === "DELETE") return new Response("", { status: 204 });
+        const body = JSON.parse(opts.body);
+        if (body.method === "initialize") {
+          if (opts.headers.Authorization === "Bearer tok-1") {
+            return new Response("unauthorized", { status: 401 });
+          }
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        docAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { isError: true, content: [{ type: "text", text: "Document not found" }] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    const errRes = await refreshFetcher(DOC_1);
+    assert.equal(docAttempts, 1);
+    assert.equal(errRes?.error?.source, "unpaged_mcp");
+    assert.equal(errRes?.error?.code, "canvas_deleted");
+
+    await writeFile(
+      join(homeDir, ".unpaged", "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        serverOrigin: "https://mcp.unpaged.io",
+        tokenEndpoint: "https://mcp.unpaged.io/oauth/token",
+        clientId: "cid-1",
+        accessToken: "tok-old",
+        refreshToken: "ref-bad",
+        expiresAt: 1000,
+      }),
+      "utf8"
+    );
+    const expiredFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (url) => {
+        assert.ok(String(url).includes("/oauth/token"));
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    const expiredRes = await expiredFetcher(DOC_1);
+    assert.equal(expiredRes?.error?.code, "auth_expired");
+    assert.equal(expiredRes?.error?.source, "unpaged_mcp");
+  });
 });

@@ -70,6 +70,7 @@ import {
   sweepOrphanWorktrees,
   withSafeWindowsSpawnEnv,
 } from "./auto-architecture-git.mjs";
+import { createLiveCanvasFetcher } from "./auto-architecture-mcp.mjs";
 import { createTwoStageWorker } from "./auto-architecture-worker.mjs";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -1116,6 +1117,7 @@ async function runCli() {
           immediate: Boolean(flags.immediate),
           retryActionable: Boolean(flags.retry),
           skipRemoteFetch: Boolean(flags.skipRemote),
+          fetchLiveCanvas: flags.prepareOnly ? null : createLiveCanvasFetcher(),
           runWorker,
           signal: controller.signal,
         });

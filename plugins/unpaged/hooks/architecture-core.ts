@@ -150,8 +150,8 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
   for (const element of Array.isArray(root.elements) ? root.elements : []) {
     const content = text(element?.properties?.text).trim()
     if (content.startsWith(CHECKED_PREFIX)) {
-      state = 'current'
-      noteDay = day(content.slice(CHECKED_PREFIX.length))
+      if (state !== 'behind') state = 'current'
+      noteDay = day(content.slice(CHECKED_PREFIX.length)) ?? noteDay
     } else if (content.startsWith(BEHIND_PREFIX)) {
       state = 'behind'
       behindSince = day(content.slice(BEHIND_PREFIX.length))

@@ -924,7 +924,7 @@ function buildArchitectureSection(repo) {
     card.appendChild(redrawRow);
   }
 
-  if (repo.shown === "unknown" && repo.documentId) {
+  if (repo.documentId && repo.shown !== "comparing" && repo.shown !== "none") {
     const syncRow = el("div", "sync-retry-row");
     const syncBtn = el("button", "btn-link", pendingAction === "sync" ? "Starting…" : "Sync status");
     syncBtn.type = "button";
