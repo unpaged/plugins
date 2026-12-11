@@ -214,6 +214,7 @@ export function createLiveCanvasFetcher({
         }
       };
 
+      const usedSession = Boolean(includeSession && sessionId);
       let http;
       try {
         http = await sendOnce(currentAuth.accessToken, includeSession);
@@ -249,8 +250,8 @@ export function createLiveCanvasFetcher({
         }
       }
 
-      if (http.status === 403 || http.status === 404) {
-        return { error: classifyToolError(http.errorText || `HTTP ${http.status}`, http.status) };
+      if (http.status === 404 || (http.status === 403 && usedSession)) {
+        return { kind: "session_retry" };
       }
       if (http.status < 200 || http.status >= 300) {
         return { kind: "transient" };
@@ -261,7 +262,8 @@ export function createLiveCanvasFetcher({
       return { kind: "ok", messages: http.messages };
     }
 
-    try {
+    async function initializeSession() {
+      sessionId = null;
       const initRes = await postRpc(
         {
           jsonrpc: "2.0",
@@ -281,31 +283,36 @@ export function createLiveCanvasFetcher({
       if (sessionId) {
         await postRpc({ jsonrpc: "2.0", method: "notifications/initialized" }, { includeSession: true }).catch(() => {});
       }
+      return { kind: "ok" };
+    }
 
-      const callRes = await postRpc(
-        {
-          jsonrpc: "2.0",
-          id: "auto-arch-doc-get",
-          method: "tools/call",
-          params: {
-            name: "document_get",
-            arguments: { documentId },
-          },
+    try {
+      const init = await initializeSession();
+      if (!init || init.error) return init ?? null;
+
+      const callPayload = {
+        jsonrpc: "2.0",
+        id: "auto-arch-doc-get",
+        method: "tools/call",
+        params: {
+          name: "document_get",
+          arguments: { documentId },
         },
-        { includeSession: true }
-      );
+      };
+
+      let callRes = await postRpc(callPayload, { includeSession: true });
+      if (callRes.kind === "session_retry") {
+        const reinit = await initializeSession();
+        if (!reinit || reinit.error) return reinit ?? null;
+        callRes = await postRpc(callPayload, { includeSession: true });
+      }
       if (callRes.error) return { error: callRes.error };
       if (callRes.kind !== "ok") return null;
 
       const replyMsg =
         callRes.messages.find((m) => m.id === "auto-arch-doc-get") ??
         callRes.messages.find((m) => "result" in m || "error" in m);
-      if (!replyMsg) return null;
-
-      if (replyMsg.error) {
-        const mapped = classifyToolError(replyMsg.error.message || "");
-        return mapped ? { error: mapped } : null;
-      }
+      if (!replyMsg || replyMsg.error) return null;
 
       const result = replyMsg.result;
       if (result?.isError) {

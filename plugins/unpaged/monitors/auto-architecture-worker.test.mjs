@@ -582,8 +582,11 @@ describe("auto-architecture-worker-core pure guarantees", () => {
         prompt2.includes("Re-check labels on bound connectors") &&
         prompt2.includes("[at]agent") &&
         prompt2.includes("do NOT spam per-card pins") &&
-        prompt2.includes("never convert individual cards to Warm Paper"),
-      "Stage 2 must encode the 4-tier anti-rot ladder, consolidated changelog, legacy preservation, and @agent escaping"
+        prompt2.includes("never convert individual cards to Warm Paper") &&
+        prompt2.includes("If document_get or the root claim element_update fails") &&
+        prompt2.includes("never pin on a deleted elementId") &&
+        prompt2.includes("quoting brief old wording"),
+      "Stage 2 must encode the 4-tier anti-rot ladder, safe Retired pin targets, narrowed abort rule, old-wording changelog trail, legacy preservation, and @agent escaping"
     );
     assert.ok(
       prompt2.length < DESKTOP_MAX_PROMPT_CHARS,

@@ -1091,4 +1091,42 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
       }),
     )
   })
+
+  test('loadAutoSnapshot preserves legacyStyle from shared state and architecture_report forwards --legacy-style', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'deny',
+      env: { HOME: '/home/dev' },
+    })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict({ legacyStyle: true }),
+        error: null,
+      }),
+    )
+    await start($, w, l => l?.state === 'current')
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: true, legacyStyle: true }))
+
+    await $.tool.call({
+      tool: REPORT,
+      documentId: ARCH,
+      state: 'current',
+      checkedAt: '2026-11-10',
+      commit: 'def5678',
+      legacyStyle: true,
+    } as never)
+    expect(
+      w.calls.process.some(
+        p => p.argv.includes('record-verdict') && p.argv.includes('--legacy-style') && p.argv.includes('--clear-error'),
+      ),
+    ).toBe(true)
+  })
 })

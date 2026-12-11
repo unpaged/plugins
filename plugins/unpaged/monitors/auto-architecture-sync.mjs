@@ -5,9 +5,9 @@
 // CLI verbs:
 //   node auto-architecture-sync.mjs check [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] [--prepare-only]
 //   node auto-architecture-sync.mjs check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry]
-//   node auto-architecture-sync.mjs enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--state <state>] [--behind-since <day>] [--title <title>]
+//   node auto-architecture-sync.mjs enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--state <state>] [--behind-since <day>] [--title <title>] [--legacy-style]
 //   node auto-architecture-sync.mjs disable [path]
-//   node auto-architecture-sync.mjs record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--behind-since <day>] [--title <title>] [--clear-error]
+//   node auto-architecture-sync.mjs record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--checked-at <day>] [--behind-since <day>] [--title <title>] [--legacy-style] [--clear-error]
 //   node auto-architecture-sync.mjs status [path]
 //   node auto-architecture-sync.mjs sweep
 
@@ -668,15 +668,19 @@ export async function runAutoArchitectureSync(
         if (strategyDecision.strategy === "already_current" || strategyDecision.strategy === "skip_trivial") {
           const today = localTodayIso(now());
           const existingVerdict = liveVerdict || freshState.verdict;
+          const preservedLegacyStyle =
+            liveVerdict?.legacyStyle ?? freshState.verdict?.legacyStyle ?? false;
           const nextVerdict = existingVerdict
             ? {
                 ...existingVerdict,
+                legacyStyle: existingVerdict.legacyStyle ?? preservedLegacyStyle,
                 commit: shortTarget,
                 checkedAt: today,
                 reportedAt: new Date(now()).toISOString(),
               }
             : {
                 state: "current",
+                legacyStyle: preservedLegacyStyle,
                 title: pointer.title || freshState.title || basename(repoRoot),
                 checkedAt: today,
                 commit: shortTarget,
@@ -843,14 +847,21 @@ export async function runAutoArchitectureSync(
                 };
               } else {
                 const today = localTodayIso(now());
+                const inheritedLegacyStyle =
+                  workerResult?.verdict?.legacyStyle ??
+                  liveVerdict?.legacyStyle ??
+                  freshState.verdict?.legacyStyle ??
+                  false;
                 const reportedVerdict = workerResult?.verdict
                   ? {
                       ...workerResult.verdict,
+                      legacyStyle: inheritedLegacyStyle,
                       title: workerResult.verdict.title || pointer.title || freshState.title || basename(repoRoot),
                       reportedAt: new Date(now()).toISOString(),
                     }
                   : {
                       state: "current",
+                      legacyStyle: inheritedLegacyStyle,
                       title: pointer.title || freshState.title || basename(repoRoot),
                       checkedAt: today,
                       commit: shortTarget,
@@ -999,6 +1010,7 @@ function parseCliFlags(argv) {
     else if (arg === "--retry") flags.retry = true;
     else if (arg === "--skip-remote") flags.skipRemote = true;
     else if (arg === "--clear-error") flags.clearError = true;
+    else if (arg === "--legacy-style") flags.legacyStyle = true;
     else if (arg === "--owner" || arg === "--by") {
       flags.owner = argv[++i] || "plugin";
     } else if (arg === "--runner") {
@@ -1043,6 +1055,7 @@ async function resolveSeedVerdict(repoRoot, pointer, flags) {
     commit: cleanCommit,
     mergeBase,
     behindSince,
+    legacyStyle: Boolean(flags.legacyStyle),
   };
   return {
     verdict,
@@ -1239,7 +1252,7 @@ async function runCli() {
     }
     default:
       process.stderr.write(
-        "usage: auto-architecture-sync.mjs check|check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] | enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] | disable [path] | record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--clear-error] | status [path] | sweep\n"
+        "usage: auto-architecture-sync.mjs check|check-detached [path] [--immediate] [--owner <name>] [--runner <name>] [--retry] | enable [path] [--by <name>] [--commit <sha>] [--merge-base <sha>] [--legacy-style] | disable [path] | record-verdict [path] --state <state> [--commit <sha>] [--merge-base <sha>] [--legacy-style] [--clear-error] | status [path] | sweep\n"
       );
       return 1;
   }

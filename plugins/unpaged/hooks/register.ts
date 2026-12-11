@@ -108,7 +108,7 @@ import {
   normalizeUpdateCache,
 } from '../monitors/update-check-core.mjs'
 
-const PLUGIN_VERSION = '1.26.3'
+const PLUGIN_VERSION = '1.27.0'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>
@@ -1197,6 +1197,7 @@ async function loadAutoSnapshot(
           commit?: string | null
           mergeBase?: string | null
           behindSince?: string | null
+          legacyStyle?: boolean
           reportedAt?: string
         } | null
         error?: { kind?: string; message?: string } | null
@@ -1219,6 +1220,7 @@ async function loadAutoSnapshot(
             commit: isCommit(parsed.verdict.commit) ? parsed.verdict.commit : null,
             ...(isCommit(parsed.verdict.mergeBase) ? { mergeBase: parsed.verdict.mergeBase } : {}),
             behindSince: day(parsed.verdict.behindSince),
+            legacyStyle: parsed.verdict.legacyStyle === true,
             reportedAt: text(parsed.verdict.reportedAt),
           }
         }
@@ -1270,6 +1272,7 @@ function verdictCliArgs(v: Verdict | null): string[] {
   if (v.checkedAt) args.push('--checked-at', v.checkedAt)
   if (v.behindSince) args.push('--behind-since', v.behindSince)
   if (v.title) args.push('--title', v.title)
+  if (v.legacyStyle) args.push('--legacy-style')
   return args
 }
 
