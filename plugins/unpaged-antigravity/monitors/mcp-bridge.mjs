@@ -119,11 +119,11 @@ function localInstructionsSuffix(localEnv) {
   const location = localEnv.displayLocation;
   const hostNote =
     localEnv.kind === LOCAL_MODE_DESKTOP
-      ? ` Edits appear live inside Unpaged for Mac (${localEnv.displayApp}).`
+      ? ` Edits appear live inside Unpaged for Mac (${localEnv.displayApp}). Listing local whiteboards requires Unpaged for Mac to be open and will not launch it if closed.`
       : "";
   return (
     `\n\nLocal whiteboards: Online web whiteboards are the default. ` +
-    `When the user asks for a local whiteboard (an offline .unpaged file), pass \`local: true\` to \`document_create\` (omit \`folderId\`) or \`document_list\`. ` +
+    `Pass \`local: true\` to \`document_create\` (omit \`folderId\`) or \`document_list\` ONLY when the user explicitly asks for a local whiteboard (an offline .unpaged file); never pass \`local: true\` speculatively when searching online whiteboards. ` +
     `Follow-up edits, \`node_picture\`, and \`image_import\` (\`fileName\`) on that document ID stay completely offline in ${location} and are never uploaded to Unpaged cloud.${hostNote} ` +
     `Cloud-only tools (sharing, join links, folders, templates, comments, listeners, \`document_picture\`) do not apply to local files.`
   );
@@ -185,11 +185,14 @@ function offlineDesktopLazyTools(displayLocation) {
       },
     ],
     displayLocation,
+    { isDesktop: true },
   );
 }
 
-function augmentToolsForLocal(tools, displayWorkspaceDir) {
+function augmentToolsForLocal(tools, displayWorkspaceDir, { isDesktop = false } = {}) {
   if (!Array.isArray(tools)) return tools;
+  const desktopCreateNote = isDesktop ? " (opens Unpaged for Mac if closed)" : "";
+  const desktopListNote = isDesktop ? " (requires Unpaged for Mac to already be open; will not launch it)" : "";
   return tools.map((tool) => {
     if (!isPlainObject(tool)) return tool;
     if (tool.name === "document_create") {
@@ -197,11 +200,11 @@ function augmentToolsForLocal(tools, displayWorkspaceDir) {
       const props = isPlainObject(schema.properties) ? { ...schema.properties } : {};
       props.local = {
         type: "boolean",
-        description: `Set to true to create an offline .unpaged file in your local whiteboards folder (${displayWorkspaceDir}) instead of an online whiteboard. Omit or set false for a regular web whiteboard.`,
+        description: `Online web whiteboards are the default. Set to true ONLY when the user explicitly asks to create an offline .unpaged file in ${displayWorkspaceDir}${desktopCreateNote}. Omit or set false for a regular online whiteboard.`,
       };
       return {
         ...tool,
-        description: `${tool.description ?? ""} Pass local: true to save as an offline .unpaged file in ${displayWorkspaceDir} instead of on the web.`.trim(),
+        description: `${tool.description ?? ""} Online whiteboards are the default; pass local: true ONLY when the user explicitly asks to save an offline .unpaged file in ${displayWorkspaceDir}${desktopCreateNote}.`.trim(),
         inputSchema: { ...schema, properties: props },
       };
     }
@@ -210,11 +213,11 @@ function augmentToolsForLocal(tools, displayWorkspaceDir) {
       const props = isPlainObject(schema.properties) ? { ...schema.properties } : {};
       props.local = {
         type: "boolean",
-        description: `Set to true to list offline .unpaged files in your local whiteboards folder (${displayWorkspaceDir}) instead of online whiteboards.`,
+        description: `Online web whiteboards are the default. Set to true ONLY when the user explicitly asks to list offline .unpaged files in ${displayWorkspaceDir}${desktopListNote}. Omit or set false for online whiteboards.`,
       };
       return {
         ...tool,
-        description: `${tool.description ?? ""} Pass local: true to list offline .unpaged files in ${displayWorkspaceDir}.`.trim(),
+        description: `${tool.description ?? ""} Online whiteboards are the default; pass local: true ONLY when the user explicitly asks to list offline .unpaged files in ${displayWorkspaceDir}${desktopListNote}.`.trim(),
         inputSchema: { ...schema, properties: props },
       };
     }
@@ -817,6 +820,17 @@ export function createMcpBridge({
     }
   }
 
+  async function isDesktopAppRunning(localEnv) {
+    const expectedKey =
+      localEnv?.command && Array.isArray(localEnv?.args)
+        ? JSON.stringify([localEnv.command, ...localEnv.args])
+        : null;
+    if (localChild.isRunning() && (!expectedKey || localChild.getRunningKey() === expectedKey)) {
+      return true;
+    }
+    return isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false);
+  }
+
   async function isLocalDocumentId(documentId, localEnv) {
     if (typeof documentId !== "string" || !documentId) return false;
     if (localDocumentIds.has(documentId)) return true;
@@ -838,10 +852,7 @@ export function createMcpBridge({
       // Never cold-launch the Unpaged Mac desktop app just to probe an unknown
       // document ID (which may be a regular web whiteboard). Only probe if the
       // desktop helper is already connected or the app's socket has a live listener.
-      const alreadyRunning =
-        localChild.isRunning() ||
-        (await isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false));
-      if (!alreadyRunning) {
+      if (!(await isDesktopAppRunning(localEnv))) {
         return false;
       }
     } else {
@@ -1388,11 +1399,8 @@ export function createMcpBridge({
           // Never cold-launch Unpaged for Mac during signed-out or offline
           // session-start tools/list. Query live tools only if the app is
           // already running; otherwise return static local entry-point schemas
-          // so the Mac app starts lazily on the first explicit `local: true` call.
-          const alreadyRunning =
-            localChild.isRunning() ||
-            (await isDesktopSocketPresentImpl({ homeDir, platform }).catch(() => false));
-          if (!alreadyRunning) {
+          // so the Mac app starts lazily on the first explicit `local: true` create.
+          if (!(await isDesktopAppRunning(localEnv))) {
             servedLazyDesktopTools = true;
             return offlineDesktopLazyTools(localEnv.displayLocation);
           }
@@ -1400,7 +1408,7 @@ export function createMcpBridge({
             const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
             if (Array.isArray(localReply?.result?.tools)) {
               servedLazyDesktopTools = false;
-              return augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation);
+              return augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation, { isDesktop: true });
             }
             servedLazyDesktopTools = true;
             return offlineDesktopLazyTools(localEnv.displayLocation);
@@ -1414,7 +1422,7 @@ export function createMcpBridge({
         try {
           const localReply = await localChild.call(localEnv, "tools/list", {}, lastInitializeParams);
           return Array.isArray(localReply?.result?.tools)
-            ? augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation)
+            ? augmentToolsForLocal(localReply.result.tools, localEnv.displayLocation, { isDesktop: false })
             : null;
         } catch {
           return null;
@@ -1459,7 +1467,9 @@ export function createMcpBridge({
             ...outMessage,
             result: {
               ...outMessage.result,
-              tools: augmentToolsForLocal(outMessage.result.tools, localEnv.displayLocation),
+              tools: augmentToolsForLocal(outMessage.result.tools, localEnv.displayLocation, {
+                isDesktop: localEnv.kind === LOCAL_MODE_DESKTOP,
+              }),
             },
           };
         }
@@ -1526,6 +1536,17 @@ export function createMcpBridge({
         if (!isRunnableLocalEnv(localEnv)) {
           if (hasId(message)) {
             await emit(makeToolErrorResult(id, localUnavailableMessage(localEnv)));
+          }
+          return;
+        }
+        if (localEnv.kind === LOCAL_MODE_DESKTOP && !(await isDesktopAppRunning(localEnv))) {
+          if (hasId(message)) {
+            await emit(
+              makeToolErrorResult(
+                id,
+                `Unpaged for Mac (${localEnv.displayApp}) is not open, so local whiteboards were not listed. Open Unpaged for Mac to list local .unpaged files, or omit \`local\` to list online whiteboards.`,
+              ),
+            );
           }
           return;
         }

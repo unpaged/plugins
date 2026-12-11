@@ -1082,7 +1082,7 @@ describe('pull request previews for visual plans', () => {
       '/home/dev/.unpaged/update-check.json',
       JSON.stringify({
         schemaVersion: 1,
-        plugins: { unpaged: { latestVersion: '1.26.2', checkedAt: now - 60_000 } },
+        plugins: { unpaged: { latestVersion: '1.26.3', checkedAt: now - 60_000 } },
       }),
     )
     await $.session.start({ cwd: '/repo' })
