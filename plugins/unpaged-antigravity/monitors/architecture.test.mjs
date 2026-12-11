@@ -984,8 +984,11 @@ test("every Antigravity architecture skill, reference, and rule stays strictly u
   const root = new URL("../", import.meta.url);
   for (const rel of [
     "skills/architecture/SKILL.md",
+    "skills/architecture/references/design-system.md",
     "skills/architecture/references/create.md",
-    "skills/architecture/references/compare-and-update.md",
+    "skills/architecture/references/compare.md",
+    "skills/architecture/references/update.md",
+    "skills/architecture/references/sync.md",
     "rules/AGENTS.md",
   ]) {
     const content = await readFile(new URL(rel, root), "utf8");
