@@ -177,6 +177,7 @@ export function createCopilotStore({
         checkedAt: validDay(parsed.checkedAt),
         commit: validCommit(parsed.commit),
         behindSince: validDay(parsed.behindSince),
+        legacyStyle: parsed.legacyStyle === true,
         reportedAt: typeof parsed.reportedAt === "string" ? parsed.reportedAt : "",
       };
     } catch {

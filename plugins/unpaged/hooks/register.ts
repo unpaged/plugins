@@ -1137,6 +1137,7 @@ async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> 
     commit: isCommit(stored.commit) ? stored.commit : null,
     ...(isCommit(stored.mergeBase) ? { mergeBase: stored.mergeBase } : {}),
     behindSince: day(stored.behindSince),
+    legacyStyle: stored.legacyStyle === true,
     reportedAt: text(stored.reportedAt),
   }
 }
@@ -1799,6 +1800,7 @@ async function registerArchitectureTool($: Api) {
           commit: { type: 'string' },
           behindSince: { type: 'string', description: 'YYYY-MM-DD' },
           title: { type: 'string' },
+          legacyStyle: { type: 'boolean', description: 'True when the root canvas uses pre-Warm-Paper styling' },
           autoEnable: { type: 'boolean', description: 'Turn Auto-update on automatically when creating a new canvas' },
         },
         required: ['documentId', 'state'],
@@ -1949,6 +1951,7 @@ export const register: Register = on => {
       commit?: unknown
       behindSince?: unknown
       title?: unknown
+      legacyStyle?: unknown
       autoEnable?: unknown
     }
     const documentId = text(input.documentId)
@@ -1967,6 +1970,7 @@ export const register: Register = on => {
       checkedAt,
       commit: isCommit(text(input.commit).trim()) ? text(input.commit).trim() : null,
       behindSince: input.state === 'behind' ? (day(input.behindSince) ?? checkedAt) : null,
+      legacyStyle: input.legacyStyle === true,
       reportedAt: new Date(await $.clock.now()).toISOString(),
     }
     const willAutoEnable = input.autoEnable === true && input.state === 'current'

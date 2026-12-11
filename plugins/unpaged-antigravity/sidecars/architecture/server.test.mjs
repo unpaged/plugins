@@ -40,11 +40,13 @@ test("parseFileWorkspaceUris extracts only file:// paths", () => {
   assert.ok(uris[0].endsWith("demo"));
 });
 
-test("panel.js stays DOM-safe and never spawns sidecar-project conversations or background auto-sync", async () => {
+test("panel.js stays DOM-safe and renders Redraw in Warm Paper only for legacy canvases", async () => {
   const source = await readFile(PANEL_JS, "utf8");
   assert.equal(/\.innerHTML\s*=|\binsertAdjacentHTML\s*\(/.test(source), false);
   assert.equal(/\bstartConversation\b/.test(source), false);
   assert.equal(source.includes("/api/sync-status"), false);
+  assert.ok(source.includes("Redraw in Warm Paper"));
+  assert.ok(source.includes("repo.legacyStyle === true"));
 });
 
 test("sidecar HTTP server enforces loopback token auth, serves assets, tracks repo status/runs, and bridges agentapi", async () => {
@@ -194,6 +196,32 @@ test("sidecar HTTP server enforces loopback token auth, serves assets, tracks re
       assert.equal(clearRes.status, 200);
       const clearData = await clearRes.json();
       assert.equal(clearData.status.shown, "current");
+      assert.equal(clearData.status.legacyStyle, false);
+
+      await saveVerdictForRepo(
+        repoA,
+        { documentId: DOC_1, state: "current", checkedAt: "2026-11-24", commit: "abcdef1", legacyStyle: true },
+        { homeDir, now: () => Date.parse("2026-11-24T12:00:00Z") }
+      );
+      const redrawStartRes = await fetch(`${base}/api/start-run`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "secret-token",
+        },
+        body: JSON.stringify({ repoRoot: repoA, action: "redraw", workspaceUris }),
+      });
+      assert.equal(redrawStartRes.status, 200);
+      const redrawStartData = await redrawStartRes.json();
+      assert.equal(redrawStartData.status.shown, "comparing");
+      assert.equal(redrawStartData.status.legacyStyle, true);
+      assert.match(redrawStartData.status.headline, /Redrawing in Warm Paper/i);
+      assert.match(redrawStartData.prompt, /`redraw` mode/);
+      await fetch(`${base}/api/clear-run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sidecar-Token": "secret-token" },
+        body: JSON.stringify({ repoRoot: repoA, workspaceUris }),
+      });
 
       // CORS headers, OPTIONS preflight, HEAD support, and validated HTML token injection.
       const optionsRes = await fetch(`${base}/api/status`, { method: "OPTIONS" });

@@ -592,6 +592,7 @@ test("verdictFromDocument extracts behind/current verdicts safely and handles ed
     checkedAt: "2026-11-15",
     commit: "cee26c0f7",
     behindSince: "2026-11-09",
+    legacyStyle: true,
   });
 
   // Falls back to top-level parentNodeId node and respects behind precedence regardless of element order.
@@ -615,6 +616,7 @@ test("verdictFromDocument extracts behind/current verdicts safely and handles ed
     checkedAt: "2026-11-20",
     commit: null,
     behindSince: "2026-11-05",
+    legacyStyle: true,
   });
 
   const currentDoc = {
@@ -624,6 +626,7 @@ test("verdictFromDocument extracts behind/current verdicts safely and handles ed
     nodes: [
       {
         id: "root",
+        backgroundColor: "#f6efe3",
         elements: [
           { properties: { text: "**Checked:** 2026-11-24" } },
           { properties: { text: "compared at 1234567 (base 89abcde) on 2026-11-24" } },
@@ -638,7 +641,23 @@ test("verdictFromDocument extracts behind/current verdicts safely and handles ed
     checkedAt: "2026-11-24",
     commit: "1234567",
     behindSince: null,
+    legacyStyle: false,
   });
+
+  // Older verdicts missing legacyStyle default safely to false; Warm Paper detection ignores case/whitespace.
+  assert.equal(normalizeVerdict({ documentId: DOC_1, state: "current", checkedAt: "2026-11-24" })?.legacyStyle, false);
+  assert.equal(normalizeVerdict({ documentId: DOC_1, state: "current", checkedAt: "2026-11-24", legacyStyle: true })?.legacyStyle, true);
+  assert.equal(
+    verdictFromDocument(DOC_1, {
+      id: DOC_1,
+      rootNodeId: "root",
+      nodes: [{ id: "root", backgroundColor: " #F6EFE3 ", elements: [{ properties: { text: "**Checked:** 2026-11-24" } }] }],
+    })?.legacyStyle,
+    false
+  );
+  const redrawDesc = describeStatus({ shown: "comparing", activeRun: { action: "redraw" } });
+  assert.match(redrawDesc.headline, /Redrawing in Warm Paper/i);
+  assert.match(actionPrompt("redraw", { repoName: "unpaged", repoRoot: "/tmp/unpaged", documentId: DOC_1 }), /`redraw` mode/);
 
   // Missing date note, id mismatch, and invalid documentId return null.
   assert.equal(verdictFromDocument(DOC_1, { id: DOC_2, nodes: currentDoc.nodes }), null);

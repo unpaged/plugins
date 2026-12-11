@@ -288,6 +288,16 @@ test("decideUpdateStrategy and live-canvas sync handle trivial, incremental, lar
   });
   assert.equal(liveVerdict.commit, "8f3a1c2");
   assert.equal(liveVerdict.mergeBase, "3d19a0e");
+  assert.equal(liveVerdict.legacyStyle, true);
+  assert.equal(
+    extractDocumentVerdict(DOC_1, {
+      id: DOC_1,
+      title: "warm",
+      rootNodeId: "r",
+      nodes: [{ id: "r", backgroundColor: "#f6efe3", elements: [{ properties: { text: "**Checked:** 2026-11-28" } }] }],
+    })?.legacyStyle,
+    false
+  );
   assert.equal(
     evaluateLiveCanvasSync({ liveVerdict, targetCommit: "8f3a1c2999999999999999999999999999999999" }).alreadySynced,
     true

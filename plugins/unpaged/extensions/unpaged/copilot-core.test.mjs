@@ -505,8 +505,10 @@ test("offers listening once on canvas create/edit, handles exit_plan_mode, stops
       checkedAt: "2026-11-12",
       commit: "abc1234",
       title: "Service Arch",
+      legacyStyle: false,
     });
     assert.match(reportOut, /status: checked 12 Nov\./);
+    assert.equal((await store.loadVerdict(DOC_B))?.legacyStyle, false);
 
     // The session-start status says how to start a comparison, since nothing starts one on its own.
     await controller.hooks.onSessionStart({ cwd: repoRoot, source: "startup" });

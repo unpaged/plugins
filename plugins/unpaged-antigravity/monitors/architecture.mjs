@@ -371,6 +371,7 @@ export async function readRepositoryStatus(
     pointer,
     pointerInvalid,
     verdict,
+    legacyStyle: Boolean(verdict?.legacyStyle),
     activeRun,
     activeRunInOtherSession,
     auto,
@@ -734,7 +735,7 @@ async function runCli() {
     }
     default:
       process.stderr.write(
-        "usage: architecture.mjs status [path] | report [path] | report-document [path] [filePath] | start-run <compare|update|create|sync> [path] | clear-run [path]\n"
+        "usage: architecture.mjs status [path] | report [path] | report-document [path] [filePath] | start-run <compare|update|create|redraw|sync> [path] | clear-run [path]\n"
       );
       return 1;
   }

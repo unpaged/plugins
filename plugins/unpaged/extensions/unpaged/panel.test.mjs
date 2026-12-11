@@ -141,7 +141,17 @@ test("panel-core parses architecture verdicts, computes shown states, and extrac
     checkedAt: "2026-12-01",
     commit: "abcdef12",
     behindSince: "2026-11-28",
+    legacyStyle: true,
   });
+  assert.equal(
+    verdictFromDocument(DOC_ARCH, {
+      id: DOC_ARCH,
+      rootNodeId: "root",
+      nodes: [{ id: "root", backgroundColor: "#f6efe3", elements: [{ properties: { text: "**Checked:** 2026-12-01" } }] }],
+    })?.legacyStyle,
+    false
+  );
+  assert.match(describeArchitectureStatus({ shown: "comparing", activeRun: { action: "redraw" } }).headline, /Redrawing in Warm Paper/i);
 
   const nowMs = Date.parse("2026-12-02T12:00:00.000Z");
   const shownBehind = shownArchitectureState({ documentId: DOC_ARCH }, verdict, null, nowMs);
@@ -336,15 +346,23 @@ test("controller tracks plan stages, PRs with gh status, listeners, architecture
       assert.equal(snap.listening.active[0].documentId, DOC_PLAN);
       assert.equal(snap.listening.active[0].state, "connected");
 
-      // 4. Architecture direct zero-token sync via document_get settles from unknown -> current.
+      // 4. Architecture direct zero-token sync via document_get settles from unknown -> current (with legacyStyle detected).
       assert.equal(snap.repo.architecture.shown, "unknown");
       const syncRes = await controller.runArchitectureAction("sync");
       assert.equal(syncRes.syncedDirectly, true);
       const afterSync = await controller.getPanelSnapshot();
       assert.equal(afterSync.repo.architecture.shown, "current");
       assert.equal(afterSync.repo.architecture.color, "green");
+      assert.equal(afterSync.repo.architecture.legacyStyle, true);
 
-      // 5. Architecture compare sends prompt, shows comparing, rejects concurrent run, settles on idle after grace period.
+      // 5. Architecture redraw clears legacyStyle once architecture_report runs.
+      await controller.runArchitectureAction("redraw");
+      assert.match((await controller.getPanelSnapshot()).repo.architecture.headline, /Redrawing in Warm Paper/i);
+      assert.ok(prompts.some((p) => p.includes("/unpaged:architecture redraw")));
+      clock += 10_000;
+      controller.onSessionIdle();
+
+      // 6. Architecture compare sends prompt, shows comparing, rejects concurrent run, settles on idle after grace period.
       await controller.runArchitectureAction("compare");
       assert.equal((await controller.getPanelSnapshot()).repo.architecture.shown, "comparing");
       assert.ok(prompts.some((p) => p.includes("/unpaged:architecture compare")));

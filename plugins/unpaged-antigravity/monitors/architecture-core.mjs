@@ -18,7 +18,13 @@ export const BEHIND_PREFIX = "**Behind since:**";
 export const COMMIT_PREFIX = "compared at ";
 
 export const VERDICT_STATES = Object.freeze(["current", "behind", "lost"]);
-export const RUN_ACTIONS = Object.freeze(["compare", "update", "create", "sync"]);
+export const RUN_ACTIONS = Object.freeze(["compare", "update", "create", "redraw", "sync"]);
+export const WARM_PAPER_BG = "#f6efe3";
+
+export function isLegacyCanvasStyle(root) {
+  if (!root || typeof root !== "object") return false;
+  return typeof root.backgroundColor !== "string" || root.backgroundColor.trim().toLowerCase() !== WARM_PAPER_BG;
+}
 
 const DAY_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const COMMIT_SHAPE = /^[0-9a-f]{7,40}$/;
@@ -113,6 +119,7 @@ export function normalizeVerdict(raw, expectedDocumentId = null) {
     checkedAt,
     commit,
     behindSince,
+    legacyStyle: parsed.legacyStyle === true,
     reportedAt,
   };
 }
@@ -232,6 +239,7 @@ export function verdictFromDocument(documentId, value) {
     checkedAt,
     commit,
     behindSince: resolvedBehindSince,
+    legacyStyle: isLegacyCanvasStyle(root),
   };
 }
 
@@ -343,6 +351,12 @@ export function describeStatus(status, nowMs = Date.now()) {
       return {
         headline: "Creating architecture canvas…",
         detail: inOtherSession ? otherSessionDetail : "Reading the code and drawing the overview in your open chat.",
+      };
+    }
+    if (activeRun?.action === "redraw") {
+      return {
+        headline: "Redrawing in Warm Paper…",
+        detail: inOtherSession ? otherSessionDetail : "Drawing a fresh Warm Paper architecture canvas in your open chat.",
       };
     }
     return {
@@ -483,6 +497,10 @@ export function actionPrompt(action, { repoName = "", repoRoot = "", documentId 
       ? ` Note: \`.unpaged/architecture.json\` already names canvas ${documentId}; verify whether it is deleted or belongs to a teammate and ask before overwriting the pointer.`
       : "";
     return `The user clicked Create in the Unpaged side panel for ${target}. Run the \`architecture\` skill in \`create\` mode now: read the code alone, draw the architecture canvas organized by a new engineer's questions, write \`.unpaged/architecture.json\`, and finish by saving the verdict with \`monitors/architecture.mjs report\`.${existing}`;
+  }
+  if (action === "redraw") {
+    const docClause = isDocumentId(documentId) ? ` (replacing legacy canvas ${documentId})` : "";
+    return `The user clicked Redraw in Warm Paper in the Unpaged side panel for ${target}${docClause}. Run the \`architecture\` skill in \`redraw\` mode now: follow \`references/create.md\` (Redraw section) to read today's code, draw a fresh Warm Paper document, update \`.unpaged/architecture.json\`, leave the old canvas intact with one open forwarding comment on its date note, and save the new verdict with \`monitors/architecture.mjs report --enable-auto\`.`;
   }
   throw new Error(`Unsupported architecture action: ${String(action)}`);
 }

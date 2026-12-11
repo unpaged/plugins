@@ -873,6 +873,30 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(enableCall?.argv).toEqual(expect.arrayContaining(['--commit', 'def5678', '--merge-base', '0123abc']))
   })
 
+  test('verdictFromDocument marks legacyStyle on pre-Warm-Paper canvases and clears it on #f6efe3', async ($, on) => {
+    const wLegacy = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03'),
+    })
+    repo(on, wLegacy)
+    await start($, wLegacy, l => l?.state === 'current')
+    expect(wLegacy.calls.architecture).toEqual(expect.objectContaining({ state: 'current', legacyStyle: true }))
+
+    await press($, 'arch-compare')
+    await wLegacy.startTurn()
+    await $.tool.call({
+      tool: REPORT,
+      documentId: ARCH,
+      state: 'current',
+      checkedAt: '2026-11-10',
+      commit: 'eee5555',
+      legacyStyle: false,
+    } as never)
+    expect(wLegacy.calls.architecture).toEqual(expect.objectContaining({ state: 'current', legacyStyle: false }))
+    await turnOver($)
+  })
+
   test('turning Auto-update off clears actionable attention and stays green across SessionStart resume', async ($, on) => {
     const w = world(on, {
       now: NOW,

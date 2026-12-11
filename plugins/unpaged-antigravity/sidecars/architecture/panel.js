@@ -89,6 +89,7 @@ function buttonLabel(action) {
   if (action === "compare") return "Compare with code";
   if (action === "update") return "Update canvas";
   if (action === "create") return "Create architecture canvas";
+  if (action === "redraw") return "Redraw in Warm Paper";
   return action;
 }
 
@@ -901,6 +902,27 @@ function buildArchitectureSection(repo) {
     });
   }
   card.appendChild(actionsWrap);
+
+  if (
+    repo.legacyStyle === true &&
+    repo.documentId &&
+    repo.shown !== "comparing" &&
+    repo.shown !== "lost" &&
+    repo.shown !== "none"
+  ) {
+    const redrawRow = el("div", "legacy-redraw-row");
+    redrawRow.appendChild(el("span", "legacy-redraw-note", "Older flat-white canvas"));
+    const redrawBtn = el(
+      "button",
+      "btn-link",
+      pendingAction === "redraw" ? "Starting…" : "Redraw in Warm Paper"
+    );
+    redrawBtn.type = "button";
+    redrawBtn.disabled = pendingAction !== null || pendingAutoToggle;
+    redrawBtn.addEventListener("click", () => handleAction(repo, "redraw"));
+    redrawRow.appendChild(redrawBtn);
+    card.appendChild(redrawRow);
+  }
 
   if (repo.shown === "unknown" && repo.documentId) {
     const syncRow = el("div", "sync-retry-row");
