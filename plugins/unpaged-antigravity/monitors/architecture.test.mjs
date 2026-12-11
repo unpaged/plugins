@@ -1260,5 +1260,63 @@ test("saveVerdictForRepo and clearRunState clean up prior-canvas run files when 
     assert.equal(rightConvClear.cleared, true);
     await assert.rejects(() => readFile(oldRunPath, "utf8"));
     assert.ok(await readFile(otherRunPath, "utf8"));
+
+    // saveVerdictFromDocumentForRepo (report-document) also cleans up prior-canvas run files,
+    // both when a date note is present and when no date note is found.
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:06:00Z");
+    const docStart = await recordRunStart(repo, "redraw", { homeDir, now, conversationId: "conv-doc-1" });
+    assert.equal(docStart.ok, true);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_2, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:07:00Z");
+    const docWithNote = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_2,
+        title: "repo",
+        rootNodeId: "root",
+        nodes: [
+          {
+            id: "root",
+            backgroundColor: "#f6efe3",
+            elements: [
+              { properties: { text: "**Checked:** 2026-12-11" } },
+              { properties: { text: "compared at abcdef1 on 2026-12-11" } },
+            ],
+          },
+        ],
+      },
+      { homeDir, now }
+    );
+    assert.equal(docWithNote.ok, true);
+    assert.equal(docWithNote.found, true);
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
+
+    // Without a date note, saveVerdictFromDocumentForRepo delegates to clearRunState and still removes oldRunPath.
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:08:00Z");
+    const docNoNoteStart = await recordRunStart(repo, "redraw", { homeDir, now, conversationId: "conv-doc-2" });
+    assert.equal(docNoNoteStart.ok, true);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_2, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:09:00Z");
+    const docWithoutNote = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_2,
+        title: "repo",
+        rootNodeId: "root",
+        nodes: [{ id: "root", backgroundColor: "#f6efe3", elements: [] }],
+      },
+      { homeDir, now }
+    );
+    assert.equal(docWithoutNote.ok, true);
+    assert.equal(docWithoutNote.found, false);
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
   });
 });

@@ -62,6 +62,7 @@ hardenWindowsCurrentDirectoryLookup();
 const MAX_POINTER_BYTES = 256 * 1024;
 const MAX_VERDICT_BYTES = 64 * 1024;
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_FS = Object.freeze({ access, mkdir, readdir, readFile, rename, rm, writeFile });
 
 function say(line) {
   process.stdout.write(`${line}\n`);
@@ -436,7 +437,7 @@ export async function saveVerdictForRepo(
   rawVerdict,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
     enableAuto = false,
@@ -546,7 +547,7 @@ export async function saveVerdictFromDocumentForRepo(
   rawDocument,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
   } = {}
@@ -609,7 +610,7 @@ export async function recordRunStart(
   action,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
     conversationId = null,
