@@ -22,9 +22,9 @@ const pluginRoot = fileURLToPath(new URL("../", import.meta.url));
 const CODEX_PLUGIN_VERSION = (() => {
   try {
     const parsed = JSON.parse(readFileSync(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"));
-    return typeof parsed?.version === "string" ? parsed.version : "0.16.2";
+    return typeof parsed?.version === "string" ? parsed.version : "0.16.3";
   } catch {
-    return "0.16.2";
+    return "0.16.3";
   }
 })();
 
