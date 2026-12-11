@@ -8,6 +8,8 @@
 
 const VISIBLE_POLL_MS = 2500;
 const RUNNING_POLL_MS = 1200;
+const ERROR_POLL_BASE_MS = 3000;
+const ERROR_POLL_MAX_MS = 30000;
 
 const appEl = document.getElementById("app");
 const sessionToken = new URLSearchParams(window.location.search).get("token") || "";
@@ -18,12 +20,35 @@ let pluginUpdate = null;
 let pendingUpdateConfirm = null;
 let dismissedUpdateBanner = false;
 let lastError = null;
+let pollError = null;
+let consecutivePollErrors = 0;
+let refreshQueued = false;
 let pendingAction = null;
 let recentPlansOpen = false;
 let previousListenersOpen = false;
 let pollTimer = null;
 let refreshInFlight = false;
 let lastRenderSignature = "";
+
+function visibleError() {
+  return lastError || pollError;
+}
+
+function resetPollBackoff() {
+  consecutivePollErrors = 0;
+  pollError = null;
+}
+
+function nextPollDelayMs() {
+  if (consecutivePollErrors > 0) {
+    return Math.min(ERROR_POLL_MAX_MS, ERROR_POLL_BASE_MS * Math.pow(2, Math.min(consecutivePollErrors - 1, 4)));
+  }
+  const activeArch = repo?.architecture?.shown === "comparing";
+  const activeListen = (listening?.active || []).some(
+    (c) => c.replying || c.state === "connecting" || c.state === "reconnecting"
+  );
+  return activeArch || activeListen ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -167,6 +192,7 @@ function computeSignature() {
     pendingUpdateConfirm,
     dismissedUpdateBanner,
     lastError,
+    pollError,
     pendingAction,
     recentPlansOpen,
     previousListenersOpen,
@@ -796,8 +822,9 @@ function renderEmpty(title, subtitle) {
   if ((listening?.active || []).length > 0 || (listening?.inactiveForRepo || []).length > 0) {
     stack.appendChild(buildListeningSection(listening));
   }
-  if (lastError) {
-    stack.appendChild(el("p", "error-banner", lastError));
+  const bannerError = visibleError();
+  if (bannerError) {
+    stack.appendChild(el("p", "error-banner", bannerError));
   }
   appEl.appendChild(stack);
 }
@@ -849,8 +876,9 @@ function renderPanel(force = false) {
   stack.appendChild(buildListeningSection(listening));
   stack.appendChild(buildArchitectureSection(repo));
 
-  if (lastError) {
-    stack.appendChild(el("p", "error-banner", lastError));
+  const bannerError = visibleError();
+  if (bannerError) {
+    stack.appendChild(el("p", "error-banner", bannerError));
   }
   appEl.appendChild(stack);
 }
@@ -891,19 +919,35 @@ async function apiRequest(path, { method = "GET", body = undefined } = {}) {
   return data;
 }
 
-async function refreshStatus() {
-  if (refreshInFlight) return;
+async function refreshStatus({ forceQueue = false } = {}) {
+  if (refreshInFlight) {
+    if (forceQueue) refreshQueued = true;
+    return;
+  }
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   refreshInFlight = true;
   try {
     const data = await apiRequest("/api/status");
     applySnapshot(data);
+    resetPollBackoff();
     renderPanel();
-    scheduleNextPoll();
   } catch (error) {
-    lastError = error?.message || "Could not read Unpaged status.";
-    renderPanel(true);
+    consecutivePollErrors += 1;
+    pollError = error?.message || "Could not read Unpaged status.";
+    renderPanel();
   } finally {
     refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      if (document.visibilityState !== "hidden") {
+        void refreshStatus();
+        return;
+      }
+    }
+    scheduleNextPoll();
   }
 }
 
@@ -918,6 +962,7 @@ async function handlePlanAction(action, documentId = null) {
       body: { action, ...(documentId ? { documentId } : {}) },
     });
     if (res?.snapshot) applySnapshot(res.snapshot);
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not start visual plan action.";
@@ -938,6 +983,7 @@ async function handleListenStart(documentId, title = "") {
       body: { documentId, title },
     });
     if (res?.snapshot) applySnapshot(res.snapshot);
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not start canvas listening.";
@@ -961,6 +1007,7 @@ async function handleListenStop(documentId, stopAll = false, { dismiss = false }
     if (res?.warning) {
       lastError = res.warning;
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.data?.snapshot) applySnapshot(error.data.snapshot);
@@ -985,6 +1032,7 @@ async function handleListenRevoke(documentId) {
     if (res?.warning) {
       lastError = res.warning;
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.data?.snapshot) applySnapshot(error.data.snapshot);
@@ -1006,11 +1054,14 @@ async function handleArchitectureAction(action) {
       body: { action },
     });
     if (res?.snapshot) applySnapshot(res.snapshot);
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.data?.snapshot) applySnapshot(error.data.snapshot);
     if (!error?.data?.alreadyRunning) {
       lastError = error?.message || "Could not start architecture action.";
+    } else {
+      resetPollBackoff();
     }
     scheduleNextPoll();
   } finally {
@@ -1035,6 +1086,7 @@ async function handlePluginUpdate(force = false) {
       body: { force: Boolean(force) },
     });
     if (res?.pluginUpdate) pluginUpdate = res.pluginUpdate;
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.status === 409 && error?.data?.needsConfirm) {
@@ -1072,11 +1124,7 @@ function scheduleNextPoll() {
     pollTimer = null;
   }
   if (document.visibilityState === "hidden") return;
-  const activeArch = repo?.architecture?.shown === "comparing";
-  const activeListen = (listening?.active || []).some(
-    (c) => c.replying || c.state === "connecting" || c.state === "reconnecting"
-  );
-  const delay = activeArch || activeListen ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
+  const delay = nextPollDelayMs();
   pollTimer = setTimeout(() => {
     refreshStatus();
   }, delay);
@@ -1089,10 +1137,15 @@ async function init() {
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      refreshStatus();
+      refreshStatus({ forceQueue: true });
     } else if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (consecutivePollErrors > 0 && document.visibilityState !== "hidden") {
+      refreshStatus({ forceQueue: true });
     }
   });
   await refreshStatus();

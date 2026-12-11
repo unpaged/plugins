@@ -2,6 +2,21 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [1.27.1] - 2026-12-11
+
+### Fixed
+
+- **Recover Copilot side-panel polling after refresh errors (`plugins/unpaged`):**
+  - Keeps scheduling `/api/status` refreshes with exponential backoff (`3s` up to `30s`) after failed polls instead of freezing polling permanently, clears the poll error banner once a refresh succeeds while preserving action errors, and retries immediately on window focus when recovering from an error.
+
+## [unpaged-antigravity 0.14.1] - 2026-12-11
+
+### Fixed
+
+- **Recover side-panel polling after refresh errors and clean up stale redraw runs (`plugins/unpaged-antigravity`):**
+  - Keeps scheduling `/api/status` refreshes with exponential backoff (`3s` up to `30s`) after failed polls instead of freezing polling permanently, clears the poll error banner once a refresh succeeds while preserving action errors, and retries immediately on window focus when recovering from an error.
+  - Cleans up prior-canvas run files belonging to the same repository in `saveVerdictForRepo` and `clearRunState` when `redraw` (or `create`) switches `.unpaged/architecture.json` to a new canvas ID.
+
 ## [1.27.0] - 2026-12-11
 
 ### Added

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import vm from "node:vm";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1527,4 +1528,348 @@ test("sidecar /api/status resolves real repoName for worktrees, merges multi-rep
       await app.close();
     }
   });
+});
+
+function mountAntigravityPanel(source, { initialConversationId = "conv-1", initialWorkspaceUris = ["file:///tmp/demo"] } = {}) {
+  function makeNode(tagName) {
+    return {
+      tagName: String(tagName || "div").toUpperCase(),
+      className: "",
+      textContent: "",
+      children: [],
+      style: { cssText: "", color: "", getPropertyValue: () => "" },
+      dataset: {},
+      attributes: {},
+      listeners: {},
+      checked: false,
+      disabled: false,
+      open: false,
+      type: "",
+      value: "",
+      href: "",
+      target: "",
+      rel: "",
+      title: "",
+      id: "",
+      htmlFor: "",
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      get firstChild() {
+        return this.children[0] || null;
+      },
+      setAttribute(name, value) {
+        this.attributes[name] = String(value);
+      },
+      getAttribute(name) {
+        return this.attributes[name];
+      },
+      addEventListener(type, fn) {
+        (this.listeners[type] ||= []).push(fn);
+      },
+      remove() {},
+    };
+  }
+
+  function findAllNodes(root, predicate, out = []) {
+    if (predicate(root)) out.push(root);
+    for (const child of root.children || []) {
+      findAllNodes(child, predicate, out);
+    }
+    return out;
+  }
+
+  const appEl = makeNode("main");
+  const documentListeners = {};
+  const windowListeners = {};
+  const timers = new Map();
+  let nextTimerId = 1;
+  let visibilityState = "visible";
+
+  const fakeDocument = {
+    getElementById(id) {
+      return id === "app" ? appEl : null;
+    },
+    createElement: makeNode,
+    documentElement: makeNode("html"),
+    body: null,
+    get visibilityState() {
+      return visibilityState;
+    },
+    set visibilityState(next) {
+      visibilityState = next;
+    },
+    addEventListener(type, fn) {
+      (documentListeners[type] ||= []).push(fn);
+    },
+  };
+
+  let statusHandler = async () => ({ ok: true, status: 200, async json() { return { repos: [] }; } });
+  let statusCalls = 0;
+
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      (windowListeners[type] ||= []).push(fn);
+    },
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+    sidecar: {
+      conversationId: initialConversationId,
+      getWorkspaceUris: async () => [...initialWorkspaceUris],
+      onWorkspaceChange: () => () => {},
+      agent: {
+        sendMessage: async () => ({ success: true }),
+        getConversationMetadata: async () => ({}),
+      },
+      async fetch(path, opts) {
+        if (path === "/api/status") {
+          statusCalls += 1;
+          return statusHandler(opts, statusCalls);
+        }
+        throw new Error(`Unexpected fetch path: ${path}`);
+      },
+    },
+  };
+
+  const sandbox = {
+    window: fakeWindow,
+    document: fakeDocument,
+    HTMLInputElement: { prototype: { switch: true } },
+    HTMLDialogElement: { prototype: {} },
+    getComputedStyle: () => ({ color: "rgb(255, 255, 255)", getPropertyValue: () => "" }),
+    fetch: () => Promise.reject(new Error("Unexpected global fetch")),
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  };
+
+  vm.runInNewContext(source, sandbox);
+
+  async function flush() {
+    for (let i = 0; i < 12; i++) {
+      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  return {
+    appEl,
+    fakeDocument,
+    fakeWindow,
+    getStatusCalls: () => statusCalls,
+    setStatusHandler(fn) {
+      statusHandler = fn;
+    },
+    activeTimers() {
+      return [...timers.values()].map(({ id, delay }) => ({ id, delay }));
+    },
+    async fireNextTimer() {
+      const first = timers.values().next().value;
+      assert.ok(first, "expected an active poll timer");
+      timers.delete(first.id);
+      first.fn();
+      await flush();
+      return first.delay;
+    },
+    async dispatchWindow(type, event = {}) {
+      for (const fn of windowListeners[type] || []) {
+        await fn(event);
+      }
+      await flush();
+    },
+    async dispatchDocument(type, event = {}) {
+      for (const fn of documentListeners[type] || []) {
+        await fn(event);
+      }
+      await flush();
+    },
+    textContents() {
+      return findAllNodes(appEl, (n) => typeof n.textContent === "string" && n.textContent.length > 0).map(
+        (n) => ({ className: n.className, text: n.textContent })
+      );
+    },
+    findButton(label) {
+      return findAllNodes(appEl, (n) => n.tagName === "BUTTON" && n.textContent === label)[0] || null;
+    },
+    errorBannerText() {
+      const banner = findAllNodes(appEl, (n) => n.className === "error-banner")[0];
+      return banner ? banner.textContent : null;
+    },
+    flush,
+  };
+}
+
+test("panel.js keeps retrying with exponential backoff after 502 errors, clears banner on recovery, preserves action errors, and retries on focus", async () => {
+  const source = await readFile(PANEL_JS, "utf8");
+  const baseRepo = {
+    repoRoot: "/tmp/demo",
+    repoName: "demo",
+    documentId: DOC_1,
+    title: "demo",
+    boardUrl: `https://unpaged.io/document/${DOC_1}/edit`,
+    legacyStyle: false,
+    auto: { autoUpdate: true, running: false, defaultBranch: "main" },
+    plan: { branch: "main", isDefaultBranch: true, current: null, recent: [], prs: [] },
+    listening: { active: [], inactiveForRepo: [], otherActiveCount: 0 },
+  };
+  const comparingPayload = {
+    repos: [
+      {
+        ...baseRepo,
+        shown: "comparing",
+        color: "yellow",
+        headline: "Redrawing in Warm Paper…",
+        detail: "Drawing a fresh Warm Paper architecture canvas in your open chat.",
+        actions: [],
+        activeRun: { action: "redraw" },
+      },
+    ],
+    listening: { active: [], inactiveForRepo: [], otherActiveCount: 0 },
+  };
+  const currentPayload = {
+    repos: [
+      {
+        ...baseRepo,
+        shown: "current",
+        color: "green",
+        headline: "Checked today",
+        detail: "Up to date on 11 Dec at commit 1234567",
+        actions: ["compare", "update"],
+        activeRun: null,
+      },
+    ],
+    listening: { active: [], inactiveForRepo: [], otherActiveCount: 0 },
+  };
+
+  // Scenario 1: Initial comparing -> repeated 502s (exponential backoff) -> recovery -> action error preservation -> focus retry.
+  const panel = mountAntigravityPanel(source);
+  let mode = "comparing";
+  panel.setStatusHandler(async () => {
+    if (mode === "502") {
+      return {
+        ok: false,
+        status: 502,
+        async json() {
+          throw new Error("not json");
+        },
+      };
+    }
+    const payload = mode === "comparing" ? comparingPayload : currentPayload;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return payload;
+      },
+    };
+  });
+
+  await panel.flush();
+  assert.equal(panel.getStatusCalls(), 1);
+  assert.ok(panel.textContents().some((n) => n.text === "Redrawing in Warm Paper…"));
+  assert.equal(panel.errorBannerText(), null);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [1500]
+  );
+
+  // Consecutive HTTP 502 responses preserve prior card and back off 3s -> 6s -> 12s -> 24s -> 30s -> 30s.
+  mode = "502";
+  const expectedBackoffs = [3000, 6000, 12000, 24000, 30000, 30000];
+  for (const expectedDelay of expectedBackoffs) {
+    await panel.fireNextTimer();
+    assert.ok(panel.textContents().some((n) => n.text === "Redrawing in Warm Paper…"));
+    assert.equal(panel.errorBannerText(), "Request failed (502)");
+    assert.deepEqual(
+      panel.activeTimers().map((t) => t.delay),
+      [expectedDelay]
+    );
+  }
+
+  // Next poll succeeds with green "Checked today": card updates, 502 banner clears, and delay resets to 2500ms.
+  mode = "current";
+  await panel.fireNextTimer();
+  assert.ok(panel.textContents().some((n) => n.text === "Checked today"));
+  assert.equal(panel.errorBannerText(), null);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [2500]
+  );
+
+  // Triggering a user action error is NOT wiped out by a subsequent healthy /api/status poll.
+  const compareBtn = panel.findButton("Compare with code");
+  assert.ok(compareBtn);
+  panel.fakeWindow.sidecar.conversationId = "";
+  await compareBtn.listeners.click[0]();
+  await panel.flush();
+  assert.equal(panel.errorBannerText(), "Open a chat in this repository first, then click again.");
+
+  panel.fakeWindow.sidecar.conversationId = "conv-1";
+  await panel.fireNextTimer();
+  assert.equal(panel.errorBannerText(), "Open a chat in this repository first, then click again.");
+
+  // Hitting 502 again schedules 3000ms; firing window focus retries immediately.
+  mode = "502";
+  await panel.fireNextTimer();
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [3000]
+  );
+  const callsBeforeFocus = panel.getStatusCalls();
+  mode = "current";
+  await panel.dispatchWindow("focus");
+  assert.equal(panel.getStatusCalls(), callsBeforeFocus + 1);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [2500]
+  );
+
+  // Scenario 2: First-load 502 on empty state shows error banner and recovers on next poll.
+  const firstFailPanel = mountAntigravityPanel(source);
+  let firstFailMode = "502";
+  firstFailPanel.setStatusHandler(async () => {
+    if (firstFailMode === "502") {
+      return {
+        ok: false,
+        status: 502,
+        async json() {
+          throw new Error("not json");
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return currentPayload;
+      },
+    };
+  });
+
+  await firstFailPanel.flush();
+  assert.ok(firstFailPanel.textContents().some((n) => n.text === "No git repository found"));
+  assert.equal(firstFailPanel.errorBannerText(), "Request failed (502)");
+  assert.deepEqual(
+    firstFailPanel.activeTimers().map((t) => t.delay),
+    [3000]
+  );
+
+  firstFailMode = "ok";
+  await firstFailPanel.fireNextTimer();
+  assert.ok(firstFailPanel.textContents().some((n) => n.text === "Checked today"));
+  assert.equal(firstFailPanel.errorBannerText(), null);
+  assert.deepEqual(
+    firstFailPanel.activeTimers().map((t) => t.delay),
+    [2500]
+  );
 });
