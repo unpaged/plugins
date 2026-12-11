@@ -2,6 +2,42 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [1.27.0] - 2026-12-11
+
+### Added
+
+- **Warm Paper architecture documents and opt-in `redraw` (`plugins/unpaged`):**
+  - Redesigned `/unpaged:architecture` around the Warm Paper design system (`#f6efe3` backdrop, elevated `#fffaf1` cards with `#ddd0ba` offset shadows, `Outfit`/`Inter` typography, semantic sage/amber/crimson stripes with explicit C4 eyebrows, Unpaged Blue (`#1d4ed8` portal borders and `Next →` pills) reserved for clickable portals, and a clean separation between the System Map, `1..9` portals strip, Top System Rules, and Key & Shortcuts dock).
+  - Adapts depth automatically across small repos, multi-part apps, and monorepos; adds `/unpaged:architecture redraw` (plus **Redraw** / **Redraw in Warm Paper** in the Copilot side panel) to upgrade older flat-white or folder-drawn canvases cleanly without losing human notes or teammate access without warning.
+
+### Changed
+
+- **Anti-rot 4-tier architecture updates, consolidated changelog, and live OAuth pre-check (`plugins/unpaged`):**
+  - Updated `/unpaged:architecture update` and background Auto-update (`monitors/auto-architecture-worker-core.mjs`, `monitors/auto-architecture-sync.mjs`) to preserve legacy flat-white styling on routine updates, check attached bound connector labels when cards change, retire removed items without pinning `Retired` on deleted elements (pinning surviving child/parent canvas titles instead), and consolidate routine rewrites and removals with brief old wording (escaping verbatim `@agent` as `[at]agent`) into a single rolling changelog thread on the root date note.
+  - Added fail-open live `document_get` pre-checks (`monitors/auto-architecture-mcp.mjs`, reading/refreshing `~/.unpaged/auth.json` under `~/.unpaged/auth.lock` only for opted-in background Auto-update runs) so teammate-synced canvases skip spawning `claude -p` at zero usage, while preserving `legacyStyle` across background verdicts and CLI `record-verdict` / `enable` (`--legacy-style`).
+  - Updated shortcut hints in `/unpaged:visual-plan` to `1–N jump · Cmd/Ctrl+O map · Cmd/Ctrl+F find · Cmd/Ctrl+Enter present` and added parity checks across plugins.
+
+## [unpaged-antigravity 0.14.0] - 2026-12-11
+
+### Added
+
+- **Warm Paper architecture documents and **Redraw in Warm Paper** (`plugins/unpaged-antigravity`):**
+  - Redesigned the `architecture` skill (`SKILL.md` and modular `references/`) with the Warm Paper visual system, separated Overview system map and `1..9` portal dock, adaptive repo-size tiers, and `/unpaged:architecture redraw`.
+  - Surfaces legacy flat-white detection (`legacyStyle`) and a one-click **Redraw in Warm Paper** action in the unified **Unpaged** side panel and `architecture` command replies.
+
+### Changed
+
+- **Anti-rot 4-tier updates, rolling root changelog, and live background pre-checks (`plugins/unpaged-antigravity`):**
+  - Updated `architecture update` and mirrored `monitors/auto-architecture-*` modules so routine updates preserve legacy styling, check bound connector labels on modified cards, pin `Retired` only on surviving titles, and consolidate routine rewrites/removals (with brief old wording and `[at]agent` escaping) in the root date note changelog thread.
+  - Added fail-open live `document_get` pre-checks (`monitors/auto-architecture-mcp.mjs`) for opted-in background Auto-update runs, preserved `legacyStyle` across shared verdicts and Antigravity mirrors, updated `visual-plan` shortcut hints, and added `scripts/check-architecture-parity.mjs` verification.
+
+## [unpaged-codex 0.16.4] - 2026-12-11
+
+### Changed
+
+- **Update canvas shortcut hints (`plugins/unpaged-codex`):**
+  - Aligned the bottom scaffolding dock shortcut hint in `skills/visual-plan/SKILL.md` to `1–N jump · Cmd/Ctrl+O map · Cmd/Ctrl+F find · Cmd/Ctrl+Enter present`.
+
 ## [1.26.3] - 2026-12-11
 
 ### Fixed

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPrStatusTracker } from "../../monitors/pr-status.mjs";
@@ -141,7 +141,17 @@ test("panel-core parses architecture verdicts, computes shown states, and extrac
     checkedAt: "2026-12-01",
     commit: "abcdef12",
     behindSince: "2026-11-28",
+    legacyStyle: true,
   });
+  assert.equal(
+    verdictFromDocument(DOC_ARCH, {
+      id: DOC_ARCH,
+      rootNodeId: "root",
+      nodes: [{ id: "root", backgroundColor: "#f6efe3", elements: [{ properties: { text: "**Checked:** 2026-12-01" } }] }],
+    })?.legacyStyle,
+    false
+  );
+  assert.match(describeArchitectureStatus({ shown: "comparing", activeRun: { action: "redraw" } }).headline, /Redrawing in Warm Paper/i);
 
   const nowMs = Date.parse("2026-12-02T12:00:00.000Z");
   const shownBehind = shownArchitectureState({ documentId: DOC_ARCH }, verdict, null, nowMs);
@@ -336,15 +346,23 @@ test("controller tracks plan stages, PRs with gh status, listeners, architecture
       assert.equal(snap.listening.active[0].documentId, DOC_PLAN);
       assert.equal(snap.listening.active[0].state, "connected");
 
-      // 4. Architecture direct zero-token sync via document_get settles from unknown -> current.
+      // 4. Architecture direct zero-token sync via document_get settles from unknown -> current (with legacyStyle detected).
       assert.equal(snap.repo.architecture.shown, "unknown");
       const syncRes = await controller.runArchitectureAction("sync");
       assert.equal(syncRes.syncedDirectly, true);
       const afterSync = await controller.getPanelSnapshot();
       assert.equal(afterSync.repo.architecture.shown, "current");
       assert.equal(afterSync.repo.architecture.color, "green");
+      assert.equal(afterSync.repo.architecture.legacyStyle, true);
 
-      // 5. Architecture compare sends prompt, shows comparing, rejects concurrent run, settles on idle after grace period.
+      // 5. Architecture redraw clears legacyStyle once architecture_report runs.
+      await controller.runArchitectureAction("redraw");
+      assert.match((await controller.getPanelSnapshot()).repo.architecture.headline, /Redrawing in Warm Paper/i);
+      assert.ok(prompts.some((p) => p.includes("/unpaged:architecture redraw")));
+      clock += 10_000;
+      controller.onSessionIdle();
+
+      // 6. Architecture compare sends prompt, shows comparing, rejects concurrent run, settles on idle after grace period.
       await controller.runArchitectureAction("compare");
       assert.equal((await controller.getPanelSnapshot()).repo.architecture.shown, "comparing");
       assert.ok(prompts.some((p) => p.includes("/unpaged:architecture compare")));
@@ -649,6 +667,65 @@ test("heredoc commit with apostrophe still attaches visual plan PR preview and r
     } finally {
       controller.shutdown();
       await panelServer.close();
+    }
+  });
+});
+
+test("Copilot panel.js stays DOM-safe, renders Redraw for legacy canvases, and shows Sync status on any loaded canvas", async () => {
+  const source = await readFile(new URL("./panel/panel.js", import.meta.url), "utf8");
+  assert.equal(/\.innerHTML\s*=|\binsertAdjacentHTML\s*\(/.test(source), false);
+  assert.ok(source.includes("Redraw in Warm Paper"));
+  assert.ok(source.includes("arch.legacyStyle === true"));
+  assert.ok(source.includes('arch.documentId && arch.shown !== "comparing" && arch.shown !== "none"'));
+});
+
+test("Copilot fallback Sync status prompt instructs agent to report legacyStyle when document_get is denied", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "shop");
+    await initFakeGitRepo(repo, { branch: "feat/sync-fallback" });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_ARCH, title: "shop architecture" }), "utf8");
+
+    const store = createCopilotStore({ copilotHome: join(dir, "copilot"), pid: 9999 });
+    const prompts = [];
+    const controller = createUnpagedCopilotController({
+      store,
+      getCwd: async () => repo,
+      sendPrompt: async (p) => prompts.push(p),
+      executeTool: async (name) => {
+        if (name.endsWith("document_get")) {
+          return { resultType: "denied" };
+        }
+        return { resultType: "success", textResultForLlm: "{}" };
+      },
+      poll: async () => ({ ok: true, status: 200, events: [] }),
+      sleep: (_ms, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener("abort", resolve, { once: true });
+        }),
+    });
+
+    try {
+      const reportTool = controller.tools.find((t) => t.name === "mcp__unpaged__architecture_report");
+      assert.equal(reportTool?.parameters?.properties?.legacyStyle?.description, "True when the root canvas uses pre-Warm-Paper styling");
+
+      const res = await controller.runArchitectureAction("sync");
+      assert.notEqual(res?.syncedDirectly, true);
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0], /legacyStyle/);
+      assert.match(prompts[0], /#f6efe3/);
+
+      await reportTool.handler({
+        documentId: DOC_ARCH,
+        state: "current",
+        checkedAt: "2026-12-11",
+        commit: "1234567",
+        legacyStyle: true,
+      });
+      const snap = await controller.getPanelSnapshot();
+      assert.equal(snap.repo.architecture.legacyStyle, true);
+    } finally {
+      controller.shutdown();
     }
   });
 });

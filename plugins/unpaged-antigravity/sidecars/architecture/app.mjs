@@ -46,6 +46,7 @@ import {
   readRepoPointer,
   runAutoArchitectureSync,
 } from "../../monitors/auto-architecture-sync.mjs";
+import { createLiveCanvasFetcher } from "../../monitors/auto-architecture-mcp.mjs";
 import {
   buildCliSpawnPlan,
   createTwoStageWorker,
@@ -91,9 +92,9 @@ function loadInstalledPluginVersion() {
   try {
     const manifestPath = join(__dirname, "..", "..", "plugin.json");
     const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
-    return typeof parsed?.version === "string" ? parsed.version : "0.13.3";
+    return typeof parsed?.version === "string" ? parsed.version : "0.14.0";
   } catch {
-    return "0.13.3";
+    return "0.14.0";
   }
 }
 
@@ -732,6 +733,7 @@ export function createArchitectureSidecarServer({
               immediate,
               retryActionable,
               now,
+              fetchLiveCanvas: createLiveCanvasFetcher({ homeDir }),
               runWorker: createTwoStageWorker({ runtime: "antigravity-desktop", homeDir }),
             });
     Promise.resolve()

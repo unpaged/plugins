@@ -873,6 +873,58 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
     expect(enableCall?.argv).toEqual(expect.arrayContaining(['--commit', 'def5678', '--merge-base', '0123abc']))
   })
 
+  test('verdictFromDocument marks legacyStyle on pre-Warm-Paper canvases and clears it on #f6efe3', async ($, on) => {
+    const wLegacy = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: canvas('**Checked:** 2026-11-03'),
+    })
+    repo(on, wLegacy)
+    await start($, wLegacy, l => l?.state === 'current')
+    expect(wLegacy.calls.architecture).toEqual(expect.objectContaining({ state: 'current', legacyStyle: true }))
+
+    await press($, 'arch-compare')
+    await wLegacy.startTurn()
+    await $.tool.call({
+      tool: REPORT,
+      documentId: ARCH,
+      state: 'current',
+      checkedAt: '2026-11-10',
+      commit: 'eee5555',
+      legacyStyle: false,
+    } as never)
+    expect(wLegacy.calls.architecture).toEqual(expect.objectContaining({ state: 'current', legacyStyle: false }))
+    await turnOver($)
+  })
+
+  test('verdictFromDocument preserves behind state when Checked note appears after Behind since', async ($, on) => {
+    const wMixed = world(on, {
+      now: NOW,
+      docRule: 'allow',
+      document: {
+        id: ARCH,
+        title: 'shop-api',
+        rootNodeId: 'root',
+        nodes: [
+          {
+            id: 'root',
+            backgroundColor: '#f6efe3',
+            elements: [
+              { properties: { text: '**Behind since:** 2026-11-05' } },
+              { properties: { text: '**Checked:** 2026-11-20' } },
+              { properties: { text: 'compared at def5678 on 2026-11-08' } },
+            ],
+          },
+        ],
+      },
+    })
+    repo(on, wMixed)
+    await start($, wMixed, l => l?.state === 'behind')
+    expect(wMixed.calls.architecture).toEqual(
+      expect.objectContaining({ state: 'behind', behindSince: Date.parse('2026-11-05T00:00:00Z'), legacyStyle: false }),
+    )
+  })
+
   test('turning Auto-update off clears actionable attention and stays green across SessionStart resume', async ($, on) => {
     const w = world(on, {
       now: NOW,
@@ -1038,5 +1090,43 @@ describe('hands-off Auto-update controls, consent pane, and cross-tool status', 
         attentionMessage: 'Sign in to Unpaged to resume auto-update.',
       }),
     )
+  })
+
+  test('loadAutoSnapshot preserves legacyStyle from shared state and architecture_report forwards --legacy-style', async ($, on) => {
+    const w = world(on, {
+      now: NOW,
+      docRule: 'deny',
+      env: { HOME: '/home/dev' },
+    })
+    repo(on, w)
+    w.files.set(
+      `/home/dev/.unpaged/architecture/repos/${ARCH}.json`,
+      JSON.stringify({
+        version: 1,
+        documentId: ARCH,
+        title: 'shop-api',
+        autoUpdate: true,
+        consentedAt: '2026-11-01T00:00:00Z',
+        defaultBranch: 'main',
+        verdict: verdict({ legacyStyle: true }),
+        error: null,
+      }),
+    )
+    await start($, w, l => l?.state === 'current')
+    expect(w.calls.architecture).toEqual(expect.objectContaining({ state: 'current', autoUpdate: true, legacyStyle: true }))
+
+    await $.tool.call({
+      tool: REPORT,
+      documentId: ARCH,
+      state: 'current',
+      checkedAt: '2026-11-10',
+      commit: 'def5678',
+      legacyStyle: true,
+    } as never)
+    expect(
+      w.calls.process.some(
+        p => p.argv.includes('record-verdict') && p.argv.includes('--legacy-style') && p.argv.includes('--clear-error'),
+      ),
+    ).toBe(true)
   })
 })

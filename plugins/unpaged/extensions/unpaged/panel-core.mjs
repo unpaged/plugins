@@ -5,7 +5,13 @@
 import { isDocumentId } from "../../monitors/listen-core.mjs";
 import { parseAsBuiltNodeTitle, parseStageFromStatusText, sanitizeText } from "./plan-state-core.mjs";
 
-export const RUN_ACTIONS = Object.freeze(["compare", "update", "create", "sync"]);
+export const RUN_ACTIONS = Object.freeze(["compare", "update", "create", "redraw", "sync"]);
+export const WARM_PAPER_BG = "#f6efe3";
+
+export function isLegacyCanvasStyle(root) {
+  if (!root || typeof root !== "object") return false;
+  return typeof root.backgroundColor !== "string" || root.backgroundColor.trim().toLowerCase() !== WARM_PAPER_BG;
+}
 export const STALE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
 export const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 export const SYNC_TIMEOUT_MS = 2 * 60 * 1000;
@@ -157,6 +163,7 @@ export function verdictFromDocument(documentId, value) {
     checkedAt,
     commit,
     behindSince: resolvedBehindSince,
+    legacyStyle: isLegacyCanvasStyle(root),
   };
 }
 
@@ -220,6 +227,12 @@ export function describeArchitectureStatus({ shown = "none", verdict = null, act
       return {
         headline: "Creating architecture canvas…",
         detail: "Reading the code and drawing the overview in this Copilot chat.",
+      };
+    }
+    if (activeRun?.action === "redraw") {
+      return {
+        headline: "Redrawing in Warm Paper…",
+        detail: "Drawing a fresh Warm Paper architecture canvas in this Copilot chat.",
       };
     }
     return {
@@ -311,9 +324,13 @@ export function copilotArchitectureActionPrompt(action, { repoName = "", documen
       : "";
     return `The user clicked Create architecture canvas in the Unpaged side panel for ${target}. Run \`/unpaged:architecture\` now to read the code, draw the architecture canvas, write \`.unpaged/architecture.json\`, and finish with \`mcp__unpaged__architecture_report\`.${existing}`;
   }
+  if (action === "redraw") {
+    const docClause = isDocumentId(documentId) ? ` (replacing legacy canvas ${documentId})` : "";
+    return `The user clicked Redraw in Warm Paper in the Unpaged side panel for ${target}${docClause}. Run \`/unpaged:architecture redraw\` now and finish with \`mcp__unpaged__architecture_report\`.`;
+  }
   if (action === "sync") {
     const idClause = isDocumentId(documentId) ? ` (canvas ${documentId})` : "";
-    return `The user clicked Sync status in the Unpaged side panel for ${target}${idClause}. Read ONLY Unpaged's \`document_get\` MCP tool with \`{"documentId": "${isDocumentId(documentId) ? documentId : "<documentId>"}"}\` without running git or editing the canvas, report its existing date note via \`mcp__unpaged__architecture_report\`, and reply in one short sentence.`;
+    return `The user clicked Sync status in the Unpaged side panel for ${target}${idClause}. Read ONLY Unpaged's \`document_get\` MCP tool with \`{"documentId": "${isDocumentId(documentId) ? documentId : "<documentId>"}"}\` without running git or editing the canvas, report its existing date note via \`mcp__unpaged__architecture_report\` (passing \`legacyStyle: true\` when the root node's \`backgroundColor\` trimmed and lowercased is not \`#f6efe3\`, else \`false\`), and reply in one short sentence.`;
   }
   throw new Error(`Unsupported architecture action: ${String(action)}`);
 }

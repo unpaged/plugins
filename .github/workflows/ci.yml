@@ -54,6 +54,9 @@ jobs:
       - name: Bundled MCP bridge parity
         run: node scripts/check-bridge-parity.mjs
 
+      - name: Architecture parity and doc size guard
+        run: node scripts/check-architecture-parity.mjs
+
       - name: Commands and Antigravity skills have frontmatter
         run: |
           node -e '

@@ -54,6 +54,8 @@ export type ArchitectureLight = {
   autoStage: string | null
   /** Actionable background error message (auth/access/deleted only; transient errors stay silent). */
   attentionMessage: string | null
+  /** True when the synced root canvas uses pre-Warm-Paper styling. */
+  legacyStyle?: boolean
 }
 
 /** Visual plan created or armed during this session, so planning on `main` before creating a feature branch promotes onto that branch's PR. */

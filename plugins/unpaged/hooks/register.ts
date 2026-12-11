@@ -108,7 +108,7 @@ import {
   normalizeUpdateCache,
 } from '../monitors/update-check-core.mjs'
 
-const PLUGIN_VERSION = '1.26.3'
+const PLUGIN_VERSION = '1.27.0'
 
 type On = Parameters<Register>[0]
 type Hook = Extract<Parameters<On>[number], (...args: never[]) => unknown>
@@ -1137,6 +1137,7 @@ async function loadVerdict($: Api, documentId: string): Promise<Verdict | null> 
     commit: isCommit(stored.commit) ? stored.commit : null,
     ...(isCommit(stored.mergeBase) ? { mergeBase: stored.mergeBase } : {}),
     behindSince: day(stored.behindSince),
+    legacyStyle: stored.legacyStyle === true,
     reportedAt: text(stored.reportedAt),
   }
 }
@@ -1196,6 +1197,7 @@ async function loadAutoSnapshot(
           commit?: string | null
           mergeBase?: string | null
           behindSince?: string | null
+          legacyStyle?: boolean
           reportedAt?: string
         } | null
         error?: { kind?: string; message?: string } | null
@@ -1218,6 +1220,7 @@ async function loadAutoSnapshot(
             commit: isCommit(parsed.verdict.commit) ? parsed.verdict.commit : null,
             ...(isCommit(parsed.verdict.mergeBase) ? { mergeBase: parsed.verdict.mergeBase } : {}),
             behindSince: day(parsed.verdict.behindSince),
+            legacyStyle: parsed.verdict.legacyStyle === true,
             reportedAt: text(parsed.verdict.reportedAt),
           }
         }
@@ -1269,6 +1272,7 @@ function verdictCliArgs(v: Verdict | null): string[] {
   if (v.checkedAt) args.push('--checked-at', v.checkedAt)
   if (v.behindSince) args.push('--behind-since', v.behindSince)
   if (v.title) args.push('--title', v.title)
+  if (v.legacyStyle) args.push('--legacy-style')
   return args
 }
 
@@ -1799,6 +1803,7 @@ async function registerArchitectureTool($: Api) {
           commit: { type: 'string' },
           behindSince: { type: 'string', description: 'YYYY-MM-DD' },
           title: { type: 'string' },
+          legacyStyle: { type: 'boolean', description: 'True when the root canvas uses pre-Warm-Paper styling' },
           autoEnable: { type: 'boolean', description: 'Turn Auto-update on automatically when creating a new canvas' },
         },
         required: ['documentId', 'state'],
@@ -1949,6 +1954,7 @@ export const register: Register = on => {
       commit?: unknown
       behindSince?: unknown
       title?: unknown
+      legacyStyle?: unknown
       autoEnable?: unknown
     }
     const documentId = text(input.documentId)
@@ -1967,6 +1973,7 @@ export const register: Register = on => {
       checkedAt,
       commit: isCommit(text(input.commit).trim()) ? text(input.commit).trim() : null,
       behindSince: input.state === 'behind' ? (day(input.behindSince) ?? checkedAt) : null,
+      legacyStyle: input.legacyStyle === true,
       reportedAt: new Date(await $.clock.now()).toISOString(),
     }
     const willAutoEnable = input.autoEnable === true && input.state === 'current'

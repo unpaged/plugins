@@ -983,6 +983,19 @@ body {
   justify-content: center;
 }
 
+.legacy-redraw-row {
+  padding: 0 12px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.legacy-redraw-note {
+  font-size: 11px;
+  color: var(--up-ink-muted);
+}
+
 .btn-link {
   background: transparent;
   border: none;

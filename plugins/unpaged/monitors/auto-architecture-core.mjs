@@ -49,6 +49,12 @@ export const DEFAULT_SKIP_PATTERNS = Object.freeze([
 export const CHECKED_PREFIX = "**Checked:**";
 export const BEHIND_PREFIX = "**Behind since:**";
 export const COMMIT_PREFIX = "compared at ";
+export const WARM_PAPER_BG = "#f6efe3";
+
+export function isLegacyCanvasStyle(root) {
+  if (!root || typeof root !== "object") return false;
+  return typeof root.backgroundColor !== "string" || root.backgroundColor.trim().toLowerCase() !== WARM_PAPER_BG;
+}
 
 export const LOCK_STAGES = Object.freeze(["preparing", "stage1", "stage2"]);
 export const VERDICT_STATES = Object.freeze(["current", "behind", "lost"]);
@@ -259,6 +265,7 @@ export function normalizeVerdictPayload(raw) {
     commit: validCommit(raw.commit),
     mergeBase: validCommit(raw.mergeBase),
     behindSince,
+    legacyStyle: raw.legacyStyle === true,
     reportedAt: validIsoTimestamp(raw.reportedAt) ?? "",
   };
 }
@@ -857,6 +864,7 @@ export function extractDocumentVerdict(documentId, value) {
     commit,
     mergeBase,
     behindSince: resolvedBehindSince,
+    legacyStyle: isLegacyCanvasStyle(root),
     ...(updatingClaim ? { updatingClaim } : {}),
   };
 }

@@ -277,6 +277,7 @@ export async function mirrorLegacyGeminiVerdict(
     checkedAt: verdict.checkedAt ?? null,
     commit: verdict.commit ?? null,
     behindSince: verdict.state === "behind" ? (verdict.behindSince ?? verdict.checkedAt ?? null) : null,
+    legacyStyle: verdict.legacyStyle === true,
     reportedAt: verdict.reportedAt || new Date(now()).toISOString(),
   };
   await writeAtomicPrivateJson(join(legacyGeminiArchDir, `${documentId}.json`), payload, { pid });

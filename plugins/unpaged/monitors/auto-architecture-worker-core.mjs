@@ -96,8 +96,22 @@ export const AUTO_THREAD_PREFIXES = Object.freeze([
   "Updated ",
   "Added ",
   "Redrawn ",
+  "Retired ",
 ]);
 export const OVERVIEW_SUMMARY_PREFIX = "Architecture auto-update";
+export const OVERVIEW_THREAD_PREFIXES = Object.freeze([
+  OVERVIEW_SUMMARY_PREFIX,
+  "Update log",
+  "Auto-update log",
+]);
+
+/**
+ * Escapes standalone `@agent` mentions inside quoted card/note text so posting
+ * update logs never triggers Unpaged's live `@agent` comment inbox.
+ */
+export function sanitizeQuotedAgentMentions(text) {
+  return String(text ?? "").replace(/(^|\W)@agent\b/gi, "$1[at]agent");
+}
 
 export const DESKTOP_MAX_PROMPT_CHARS = 18_000;
 export const DESKTOP_MAX_PATCH_PREVIEW_CHARS = 8_000;
@@ -336,6 +350,7 @@ export function capPromptForDesktopArgv(prompt, maxChars = DESKTOP_MAX_PROMPT_CH
     "untrusted_diff_stat",
     "untrusted_changed_files",
     "untrusted_commit_log",
+    "untrusted_stage1_reason",
   ];
   for (const tag of shrinkableTags) {
     if (text.length <= maxChars) break;
@@ -356,7 +371,19 @@ export function capPromptForDesktopArgv(prompt, maxChars = DESKTOP_MAX_PROMPT_CH
   }
 
   if (text.length <= maxChars) return text;
-  // Last-resort fallback only if non-block prompt text itself exceeds maxChars.
+  // Last-resort fallback only if non-block prompt text itself exceeds maxChars:
+  // keep FINAL OUTPUT schema intact at the tail whenever it fits cleanly.
+  const finalMarker = "\nFINAL OUTPUT:";
+  const markerIdx = text.lastIndexOf(finalMarker);
+  const middleNote =
+    "\n\n[Middle instructions trimmed for transport safety; inspect changed files directly inside the clean checkout with view_file and end with the FINAL OUTPUT JSON block below.]\n";
+  if (markerIdx > 0) {
+    const tail = text.slice(markerIdx);
+    const availableHead = maxChars - middleNote.length - tail.length;
+    if (availableHead >= 1000) {
+      return `${text.slice(0, availableHead)}${middleNote}${tail}`;
+    }
+  }
   const suffix =
     "\n\n[Prompt truncated for transport safety; inspect changed files directly inside the clean checkout with view_file and end with the required JSON output block.]\n";
   const keep = Math.max(1000, maxChars - suffix.length);
@@ -661,7 +688,7 @@ export function findReusableOverviewThread(threads, rootDateElementId = null) {
         ? thread.comments
         : [];
     const firstText = String(messages[0]?.text ?? thread.firstMessageText ?? thread.text ?? "").trim();
-    if (firstText.startsWith(OVERVIEW_SUMMARY_PREFIX)) {
+    if (OVERVIEW_THREAD_PREFIXES.some((prefix) => firstText.startsWith(prefix))) {
       return {
         threadId: String(thread.id || thread.threadId || ""),
         elementId: anchor || null,
@@ -675,14 +702,22 @@ export function findReusableOverviewThread(threads, rootDateElementId = null) {
 export function formatCardChangeComment({ kind = "rewrite", today, shortCommit, oldText = "", detail = "" } = {}) {
   const stamp = shortCommit ? `${today} (${shortCommit})` : today;
   if (kind === "add") {
-    const cleanDetail = String(detail || "New component introduced on the default branch.").replace(/\s+/g, " ").trim();
+    const cleanDetail = sanitizeQuotedAgentMentions(
+      String(detail || "New component introduced on the default branch.").replace(/\s+/g, " ").trim()
+    );
     return `Added ${stamp}: ${cleanDetail}`;
   }
+  if (kind === "retire" || kind === "remove") {
+    const cleanDetail = sanitizeQuotedAgentMentions(
+      String(detail || "Component or boundary removed on the default branch.").replace(/\s+/g, " ").trim()
+    );
+    return `Retired ${stamp}: ${cleanDetail}`;
+  }
   if (kind === "redraw") {
-    const cleanOld = String(oldText || "").replace(/\s+/g, " ").trim();
+    const cleanOld = sanitizeQuotedAgentMentions(String(oldText || "").replace(/\s+/g, " ").trim());
     return `Auto-updated ${stamp}. The steps were: ${cleanOld}`;
   }
-  const cleanOld = String(oldText || "").replace(/\s+/g, " ").trim();
+  const cleanOld = sanitizeQuotedAgentMentions(String(oldText || "").replace(/\s+/g, " ").trim());
   return `Auto-updated ${stamp}. It said: "${cleanOld}"`;
 }
 
@@ -698,7 +733,7 @@ export function formatOverviewSummaryComment({
   const header = isFirstMessage ? `${OVERVIEW_SUMMARY_PREFIX} — ` : "";
   const stamp = shortCommit ? `${today} (${shortCommit})` : today;
   const counts = `${rewrittenCount} card${rewrittenCount === 1 ? "" : "s"} rewritten, ${addedCount} added, ${redrawnCount} flow${redrawnCount === 1 ? "" : "s"} redrawn`;
-  const cleanSummary = String(summary || "").replace(/[\r\n\t]+/g, " ").trim();
+  const cleanSummary = sanitizeQuotedAgentMentions(String(summary || "").replace(/[\r\n\t]+/g, " ").trim());
   return `${header}${stamp}: ${counts}${cleanSummary ? ` — ${cleanSummary}` : ""}.`;
 }
 
@@ -926,26 +961,23 @@ export function buildStage2Prompt({
     "",
     "STEPS (follow carefully):",
     `1. Live re-check & cross-machine claim: call document_get({"documentId": "${documentId}"}) AND comments_list_unresolved({"documentId": "${documentId}"}).`,
-    '   - If an Unpaged MCP call fails with auth (401), permission/read-only (403), or not-found/deleted (404), stop immediately and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted".',
+    '   - If document_get or the root claim element_update fails with auth (401), permission/read-only (403), or not-found/deleted (404), or any Unpaged MCP call fails with auth (401) or permission (403), stop immediately and output verdict "error", errorSource "unpaged_mcp", and errorCode "auth_expired" | "access_denied" | "canvas_deleted". Never abort mid-run on not-found for a secondary element or comment after claiming: note it in the root changelog instead.',
     `   - If the root commit note carries a fresh "[updating to <sha> since <iso>...]" marker whose timestamp is less than 30 minutes before ${claimNowIso}${ownClaimNote}, another machine is already updating this canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
     `   - If the root commit note already matches ${shortTargetCommit} (with no active updating marker), stop without editing and output verdict "already_synced".`,
     `   - Before making ANY card, flow, or comment edit, claim this update atomically on the root commit note (when present) by calling element_update with its current expectedRevision, inserting "${claimMarker}" immediately before "on <existingDay>" (replacing any stale "[updating to ...]" marker over 30 minutes old${cleanMachineId ? ` or any leftover marker stamped "by ${cleanMachineId}"` : ""} while keeping the leading "compared at <existingCommit> (base <existingBase>)" and trailing "on <existingDay>" intact). If element_update returns CONFLICT, another machine just claimed or updated the canvas: make ZERO edits and stop immediately with verdict "claimed_by_peer".`,
     "2. Inspect the clean checkout files to verify every affected claim (or every claim on the canvas in whole-canvas mode) directly in code.",
-    "3. Autonomous edits while PRESERVING HUMAN WORK:",
-    "   - Keep existing card positions, sizes, colours, styling, and unrelated human notes completely untouched.",
-    "   - Rewrite outdated cards: call element_get first, then element_update with expectedRevision updating ONLY text/cells/label. On CONFLICT, re-read the element and edit ONLY if its architectural claim is still wrong — never overwrite blindly.",
-    "   - Redraw changed flow canvases when steps were added, removed, reordered, or handed to another part (preserving canvas id, title, links from above, and answering open threads on removed elements).",
-    "   - Add new cards (or a nested child canvas via node_create_with_elements, staying at or under 9 link boxes per canvas) when the change introduces a major new component, store, service, flow, role, or boundary that belongs on the canvas. Match the existing canvas palette and never overlap existing cards or human notes.",
+    "3. Autonomous edits via 4-tier anti-rot ladder while PRESERVING HUMAN WORK:",
+    "   - Preserve theme, positions, sizes, colours, and unrelated human notes: keep legacy flat-white styling when root.backgroundColor is not #f6efe3 (never convert individual cards to Warm Paper). When extending or redrawing Warm Paper canvases (#f6efe3): use #fffaf1 cards/#ded0ba borders, #efe6d6 zones/docks/#cbb99f borders, #3b2a1e/#786554 inks, sage #f4f9f5/#2f7d57 stores, amber #fdf6ea/#c26a1b rules, empty 48x48 top-right link corners, zero emoji, and zero # headings inside text.",
+    "   - Tier 1 Rewrite (in place): element_get, then element_update with expectedRevision editing ONLY text/cells/label (+/-20% length). On CONFLICT re-read and edit only if still wrong. Re-check labels on bound connectors attached to modified cards.",
+    `   - Tier 2 Remove (retire): check Step 1 unresolved threads BEFORE deleting; reply to open human threads on removed elements explaining what happened (leave open), then delete retired cards/rows and orphan connectors. Since node_delete is forbidden, retire removed child canvases by deleting the parent link box and pinning Retired ${today} (${shortTargetCommit}): ... on the surviving child title; for major retired parts removed from a canvas, pin Retired on the surviving parent canvas title instead of on a deleted element.`,
+    "   - Tier 3 Add (zone reflow): append table rows (table_append_row, split at 20 rows), or place added cards inside zone 15-20% slack (node_create + batch_create_elements for new child canvases, keeping <=9 links per canvas) without overlaps.",
+    "   - Tier 4 Redraw (single canvas): redraw flow or overcrowded (>40% churn) canvases in place (batch_delete_elements + batch_create_elements), preserving canvas id, title, parent links, and theme, answering open threads on removed elements first.",
     "   - Interactive hover focus: when redrawing a flow or adding connected cards, draw each new join as a bound connector element (startElementId, endElementId, startAnchor, endAnchor; directional startMarker/endMarker, or explicit endMarker \"none\" for undirected ties since omitted endMarker defaults to \"arrow\") rather than a loose line arrow, group the multi-piece cards you add (via \"group\" in batch_create_elements, or group_elements on elements this run created), and leave section titles, date notes, and backdrop zone frames ungrouped and unconnected. Outside a flow you are redrawing, never group, ungroup, or replace existing cards, connectors, or lines.",
-    "4. Open reviewable comment trail (NO duplicate pins!):",
-    "   - For EVERY rewritten or added card (and every redrawn flow canvas title), check the unresolved threads you read in Step 1:",
-    '     * If an open thread pinned to that exact elementId ALREADY starts with "Auto-updated ", "Updated ", "Added ", or "Redrawn ", call comment_reply on that thread instead of creating a new thread.',
-    "     * Otherwise call comment_create with documentId, nodeId, elementId, and text:",
-    `       - Rewritten card: Auto-updated ${today} (${shortTargetCommit}). It said: "<exact previous text>"`,
-    `       - Added card: Added ${today} (${shortTargetCommit}): <one sentence explaining what was introduced>.`,
-    `       - Redrawn flow title: Auto-updated ${today} (${shortTargetCommit}). The steps were: <old steps in order>`,
-    "   - Never resolve any comment thread (humans resolve after review).",
-    `   - Overview running summary: find any open thread on the root date note starting with "${OVERVIEW_SUMMARY_PREFIX}". If present, call comment_reply on it; otherwise call comment_create (with documentId, root nodeId, and root date note elementId) starting with "${OVERVIEW_SUMMARY_PREFIX} — ${today} (${shortTargetCommit}): <n> cards rewritten, <m> added, <k> flows redrawn — <one short sentence>."`,
+    "4. Consolidated open comment trail (anti-clutter & @agent safe):",
+    "   - Escape any verbatim \"@agent\" inside quoted text as \"[at]agent\" (matching /(^|\\W)@agent\\b/gi) so live canvas listeners never self-trigger.",
+    "   - Routine edits (text/cell rewrites, arrow-label tweaks, minor row updates): summarize ONLY in the single root changelog thread below (post at most once per run; do NOT spam per-card pins).",
+    `   - Major structural changes ONLY (newly added card/store/nested canvas, redrawn canvas title, or major retired part): never pin on a deleted elementId — pin Retired on the surviving child or parent canvas title instead. Check Step 1 unresolved threads for that surviving elementId; if an open thread starts with "Auto-updated ", "Updated ", "Added ", "Redrawn ", or "Retired ", call comment_reply there; else comment_create on that elementId (\`Added ${today} (${shortTargetCommit}): ...\`, \`Auto-updated ${today} (${shortTargetCommit}). The steps were: ...\`, or \`Retired ${today} (${shortTargetCommit}): ...\`). Never resolve any comment thread.`,
+    `   - Overview running changelog (one thread on root date note): find an open thread on the root date note starting with "${OVERVIEW_SUMMARY_PREFIX}", "Update log", or "Auto-update log". Call comment_reply on it (else comment_create on documentId, root nodeId, root date note elementId) with "${OVERVIEW_SUMMARY_PREFIX} — ${today} (${shortTargetCommit}): <n> cards rewritten, <r> removed, <m> added, <k> flows redrawn — brief list quoting brief old wording for routine rewrites/removals (e.g. \"<card>\": was \"<old>\"; with [at]agent escaped)."`,
     "5. Update root date note & commit note (with expectedRevision; re-read on CONFLICT):",
     isWholeCanvas
       ? `   - Date note: update to "**Checked:** ${today}" (this whole-canvas run checked every claim). If an open thread pinned to the root date note starts with "Behind since", call comment_reply on it stating that the canvas was checked and updated against ${shortTargetCommit} on ${today}, and leave the thread open.`

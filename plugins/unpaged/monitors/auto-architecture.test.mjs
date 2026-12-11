@@ -56,6 +56,7 @@ import {
   parseNodeMajorVersion,
   runAutoArchitectureSync,
 } from "./auto-architecture-sync.mjs";
+import { createLiveCanvasFetcher } from "./auto-architecture-mcp.mjs";
 
 const DOC_1 = "21655eba-fa32-4a7d-8249-4ee28c8f1157";
 const CORE_PATH = fileURLToPath(new URL("./auto-architecture-core.mjs", import.meta.url));
@@ -288,6 +289,16 @@ test("decideUpdateStrategy and live-canvas sync handle trivial, incremental, lar
   });
   assert.equal(liveVerdict.commit, "8f3a1c2");
   assert.equal(liveVerdict.mergeBase, "3d19a0e");
+  assert.equal(liveVerdict.legacyStyle, true);
+  assert.equal(
+    extractDocumentVerdict(DOC_1, {
+      id: DOC_1,
+      title: "warm",
+      rootNodeId: "r",
+      nodes: [{ id: "r", backgroundColor: "#f6efe3", elements: [{ properties: { text: "**Checked:** 2026-11-28" } }] }],
+    })?.legacyStyle,
+    false
+  );
   assert.equal(
     evaluateLiveCanvasSync({ liveVerdict, targetCommit: "8f3a1c2999999999999999999999999999999999" }).alreadySynced,
     true
@@ -2432,6 +2443,7 @@ test("shared auto-architecture modules stay byte-for-byte identical between Anti
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const files = [
     "auto-architecture-core.mjs",
+    "auto-architecture-mcp.mjs",
     "auto-architecture-store.mjs",
     "auto-architecture-git.mjs",
     "auto-architecture-sync.mjs",
@@ -2444,4 +2456,360 @@ test("shared auto-architecture modules stay byte-for-byte identical between Anti
     const b = await readFile(join(repoRoot, "plugins", "unpaged", "monitors", name), "utf8");
     assert.equal(a, b, `drift detected in ${name}`);
   }
+});
+
+test("createLiveCanvasFetcher fails open without auth, handles expired/404 errors, parses JSON/SSE document_get, and retries once after 401 refresh", async () => {
+  await withTempDir(async (dir) => {
+    let calls = 0;
+    const missingFetcher = createLiveCanvasFetcher({
+      homeDir: join(dir, "empty-home"),
+      fetchImpl: async () => {
+        calls += 1;
+        throw new Error("should not call fetch");
+      },
+    });
+    assert.equal(await missingFetcher(DOC_1), null);
+    assert.equal(calls, 0);
+
+    const homeDir = join(dir, "home");
+    await mkdir(join(homeDir, ".unpaged"), { recursive: true });
+    await writeFile(
+      join(homeDir, ".unpaged", "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        serverOrigin: "https://mcp.unpaged.io",
+        tokenEndpoint: "https://mcp.unpaged.io/oauth/token",
+        clientId: "cid-1",
+        accessToken: "tok-1",
+        refreshToken: "ref-1",
+        expiresAt: Date.now() + 3600_000,
+      }),
+      "utf8"
+    );
+    const seenOps = [];
+    const sseFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (_url, opts) => {
+        seenOps.push({
+          method: opts.method,
+          session: opts.headers["Mcp-Session-Id"] || null,
+          auth: opts.headers.Authorization,
+        });
+        if (opts.method === "DELETE") {
+          return new Response("", { status: 204 });
+        }
+        const body = JSON.parse(opts.body);
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-99" },
+            }
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response("", { status: 202 });
+        }
+        const sse = `data: ${JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ id: DOC_1, title: "Demo", rootNodeId: "r", nodes: [] }),
+              },
+            ],
+          },
+        })}\n\n`;
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    const docRes = await sseFetcher(DOC_1);
+    assert.equal(docRes?.document?.id, DOC_1);
+    assert.equal(seenOps.some((op) => op.method === "DELETE" && op.session === "sess-99"), true);
+
+    let docAttempts = 0;
+    const refreshFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (url, opts) => {
+        if (String(url).includes("/oauth/token")) {
+          return new Response(JSON.stringify({ access_token: "tok-2", refresh_token: "ref-2", expires_in: 3600 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (opts.method === "DELETE") return new Response("", { status: 204 });
+        const body = JSON.parse(opts.body);
+        if (body.method === "initialize") {
+          if (opts.headers.Authorization === "Bearer tok-1") {
+            return new Response("unauthorized", { status: 401 });
+          }
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        docAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { isError: true, content: [{ type: "text", text: "Document not found" }] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    const errRes = await refreshFetcher(DOC_1);
+    assert.equal(docAttempts, 1);
+    assert.equal(errRes?.error?.source, "unpaged_mcp");
+    assert.equal(errRes?.error?.code, "canvas_deleted");
+
+    await writeFile(
+      join(homeDir, ".unpaged", "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        serverOrigin: "https://mcp.unpaged.io",
+        tokenEndpoint: "https://mcp.unpaged.io/oauth/token",
+        clientId: "cid-1",
+        accessToken: "tok-old",
+        refreshToken: "ref-bad",
+        expiresAt: 1000,
+      }),
+      "utf8"
+    );
+    const expiredFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (url) => {
+        assert.ok(String(url).includes("/oauth/token"));
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    const expiredRes = await expiredFetcher(DOC_1);
+    assert.equal(expiredRes?.error?.code, "auth_expired");
+    assert.equal(expiredRes?.error?.source, "unpaged_mcp");
+
+    await writeFile(
+      join(homeDir, ".unpaged", "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        serverOrigin: "https://mcp.unpaged.io",
+        tokenEndpoint: "https://mcp.unpaged.io/oauth/token",
+        clientId: "cid-1",
+        accessToken: "tok-valid",
+        refreshToken: "ref-valid",
+        expiresAt: Date.now() + 3600_000,
+      }),
+      "utf8"
+    );
+
+    const init404Fetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async () => new Response("not found", { status: 404 }),
+    });
+    assert.equal(await init404Fetcher(DOC_1), null, "HTTP 404 on initialize must fail open");
+
+    const init403WafFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async () => new Response("<html>WAF blocked</html>", { status: 403 }),
+    });
+    assert.equal(await init403WafFetcher(DOC_1), null, "HTTP 403 WAF HTML on initialize must fail open");
+
+    const rpcMethodNotFoundFetcher = createLiveCanvasFetcher({
+      homeDir,
+      fetchImpl: async (_url, opts) => {
+        if (opts.method === "DELETE") return new Response("", { status: 204 });
+        const body = JSON.parse(opts.body);
+        if (body.method === "initialize") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-1" },
+          });
+        }
+        if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    assert.equal(
+      await rpcMethodNotFoundFetcher(DOC_1),
+      null,
+      "JSON-RPC -32601 Method not found must fail open instead of pausing as canvas_deleted"
+    );
+
+    for (const staleStatus of [404, 403]) {
+      let initCount = 0;
+      let callCount = 0;
+      const retryFetcher = createLiveCanvasFetcher({
+        homeDir,
+        fetchImpl: async (_url, opts) => {
+          if (opts.method === "DELETE") return new Response("", { status: 204 });
+          const body = JSON.parse(opts.body);
+          if (body.method === "initialize") {
+            initCount += 1;
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+              status: 200,
+              headers: { "Content-Type": "application/json", "Mcp-Session-Id": `sess-${initCount}` },
+            });
+          }
+          if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+          callCount += 1;
+          if (callCount === 1) {
+            return new Response(JSON.stringify({ error: { message: "Session not found" } }), {
+              status: staleStatus,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ id: DOC_1, title: "Demo", rootNodeId: "r", nodes: [] }) }] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        },
+      });
+      const retried = await retryFetcher(DOC_1);
+      assert.equal(initCount, 2, `tools/call HTTP ${staleStatus} must re-initialize once`);
+      assert.equal(callCount, 2, `tools/call HTTP ${staleStatus} must replay once`);
+      assert.equal(retried?.document?.id, DOC_1);
+
+      const doubleFailFetcher = createLiveCanvasFetcher({
+        homeDir,
+        fetchImpl: async (_url, opts) => {
+          if (opts.method === "DELETE") return new Response("", { status: 204 });
+          const body = JSON.parse(opts.body);
+          if (body.method === "initialize") {
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+              status: 200,
+              headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-x" },
+            });
+          }
+          if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+          return new Response(JSON.stringify({ error: { message: "Session not found" } }), {
+            status: staleStatus,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+      assert.equal(
+        await doubleFailFetcher(DOC_1),
+        null,
+        `repeated HTTP ${staleStatus} after re-init must fail open`
+      );
+    }
+  });
+});
+
+test("runAutoArchitectureSync preserves legacyStyle across background worker runs and Antigravity mirror", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const { seedDir, cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const now = () => Date.parse("2026-12-11T10:00:00Z");
+
+    await setAutoUpdatePreference(DOC_1, { enabled: true, consentedBy: "antigravity", title: "legacy-app" }, { homeDir, now });
+    await writeFile(join(seedDir, "src", "service.ts"), "export const v = 2;\n", "utf8");
+    git(seedDir, "add", ".");
+    git(seedDir, "commit", "-m", "feat: update service");
+    git(seedDir, "push", "--quiet", "origin", "main");
+    const c2Short = git(seedDir, "rev-parse", "--short", "HEAD");
+
+    const res = await runAutoArchitectureSync(cloneDir, {
+      homeDir,
+      now,
+      immediate: true,
+      fetchLiveCanvas: async () => ({
+        id: DOC_1,
+        title: "legacy-app",
+        rootNodeId: "root",
+        nodes: [
+          {
+            id: "root",
+            backgroundColor: "#ffffff",
+            elements: [
+              { properties: { text: "**Checked:** 2026-12-10" } },
+              { properties: { text: `compared at ${baseCommit.slice(0, 7)} (base ${baseCommit.slice(0, 7)}) on 2026-12-10` } },
+            ],
+          },
+        ],
+      }),
+      runWorker: async () => ({
+        outcome: "updated",
+        summary: "Updated legacy card",
+        verdict: {
+          state: "current",
+          checkedAt: "2026-12-11",
+          commit: c2Short,
+          mergeBase: c2Short,
+        },
+      }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.outcome, "updated");
+    const shared = await readSharedState(DOC_1, { homeDir });
+    assert.equal(shared?.verdict?.legacyStyle, true);
+    const geminiPath = join(homeDir, ".gemini", "unpaged", "architecture", `${DOC_1}.json`);
+    const gemini = JSON.parse(await readFile(geminiPath, "utf8"));
+    assert.equal(gemini.legacyStyle, true);
+  });
+});
+
+test("CLI record-verdict and enable preserve --legacy-style flag and default to false when omitted", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
+    const { cloneDir, baseCommit } = await setupBareOriginAndClone(dir);
+    const shortCommit = baseCommit.slice(0, 7);
+
+    const legacyRes = spawnSync(
+      process.execPath,
+      [
+        SYNC_CLI_PATH,
+        "record-verdict",
+        cloneDir,
+        "--state",
+        "current",
+        "--commit",
+        shortCommit,
+        "--checked-at",
+        "2026-12-11",
+        "--legacy-style",
+      ],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(legacyRes.status, 0, legacyRes.stderr);
+    const legacyShared = await readSharedState(DOC_1, { homeDir });
+    assert.equal(legacyShared?.verdict?.legacyStyle, true);
+    const geminiPath = join(homeDir, ".gemini", "unpaged", "architecture", `${DOC_1}.json`);
+    assert.equal(JSON.parse(await readFile(geminiPath, "utf8")).legacyStyle, true);
+
+    const warmRes = spawnSync(
+      process.execPath,
+      [
+        SYNC_CLI_PATH,
+        "record-verdict",
+        cloneDir,
+        "--state",
+        "current",
+        "--commit",
+        shortCommit,
+        "--checked-at",
+        "2026-12-11",
+      ],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(warmRes.status, 0, warmRes.stderr);
+    const warmShared = await readSharedState(DOC_1, { homeDir });
+    assert.equal(warmShared?.verdict?.legacyStyle, false);
+    assert.equal(JSON.parse(await readFile(geminiPath, "utf8")).legacyStyle, false);
+  });
 });

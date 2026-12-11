@@ -1137,6 +1137,7 @@ export function createUnpagedCopilotController({
           title: verdict?.title || pointer?.title || gitCtx.repoName,
           boardUrl: pointer?.documentId ? boardUrlFor(pointer.documentId) : null,
           verdict,
+          legacyStyle: Boolean(verdict?.legacyStyle),
           activeRun: validRun,
           pointerInvalid: pointerInfo.pointerInvalid,
         },
@@ -1399,7 +1400,7 @@ export function createUnpagedCopilotController({
     {
       name: "mcp__unpaged__architecture_report",
       description:
-        "Report the verdict of a comparison between the repository's architecture canvas and its code at the end of /unpaged:architecture (create, compare or update). state is current, behind or lost; documentId must match .unpaged/architecture.json.",
+        "Report the verdict of a comparison between the repository's architecture canvas and its code at the end of /unpaged:architecture (create, compare, update, or redraw). state is current, behind or lost; documentId must match .unpaged/architecture.json.",
       parameters: {
         type: "object",
         properties: {
@@ -1409,6 +1410,7 @@ export function createUnpagedCopilotController({
           commit: { type: "string" },
           behindSince: { type: "string", description: "YYYY-MM-DD" },
           title: { type: "string" },
+          legacyStyle: { type: "boolean", description: "True when the root canvas uses pre-Warm-Paper styling" },
         },
         required: ["documentId", "state"],
       },
@@ -1440,6 +1442,7 @@ export function createUnpagedCopilotController({
           checkedAt,
           commit,
           behindSince,
+          legacyStyle: args?.legacyStyle === true,
           reportedAt: new Date(now()).toISOString(),
         };
         await store.saveVerdict(reported);

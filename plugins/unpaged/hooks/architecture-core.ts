@@ -52,6 +52,8 @@ export type Verdict = {
   mergeBase?: string | null
   /** YYYY-MM-DD, the day the canvas fell behind. */
   behindSince: string | null
+  /** True when the root canvas uses pre-Warm-Paper styling. */
+  legacyStyle?: boolean
   reportedAt: string
 }
 
@@ -84,8 +86,14 @@ export const COMPARE_PROMPT =
   'The person pressed "compare" on the architecture line above the prompt (the unpaged plugin). Compare the repository\'s architecture document with the code now: invoke the skill unpaged:architecture with the arguments "compare" and follow its Compare section to the end: it runs the comparison in a separate helper with a clean slate, marks the canvas, never rewrites a card, and ends by reporting with architecture_report, which settles the blinking line above the prompt.'
 export const UPDATE_PROMPT =
   'The person pressed "update" on the architecture line above the prompt (the unpaged plugin). Update the repository\'s architecture document now: invoke the skill unpaged:architecture with the arguments "update" and follow its Update section to the end; it ends by reporting with architecture_report, which settles the line.'
+export const WARM_PAPER_BG = '#f6efe3'
+export const isLegacyCanvasStyle = (root: { backgroundColor?: unknown } | null | undefined) =>
+  !root || typeof root.backgroundColor !== 'string' || root.backgroundColor.trim().toLowerCase() !== WARM_PAPER_BG
+
 export const CREATE_PROMPT =
   'The person pressed "create" on the architecture line above the prompt (the unpaged plugin). Create the repository\'s architecture document now: invoke the skill unpaged:architecture with no arguments and follow its Create section to the end. Where the pointer file already names a canvas, this press is not the yes that Create step 1 asks for before it draws a new canvas or overwrites the pointer: say what you found, and ask first.'
+export const REDRAW_PROMPT =
+  'The person asked to redraw the repository\'s architecture document in Warm Paper. Run the skill unpaged:architecture with the argument "redraw" and follow its Redraw section to the end; it ends with architecture_report, which settles the line.'
 
 /** A `YYYY-MM-DD` value as given, else null. */
 export const day = (value: unknown) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim()) ? value.trim() : null)
@@ -129,7 +137,7 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
     return null
   }
   if (!doc || typeof doc !== 'object') return null
-  type Node = { id?: unknown; parentId?: unknown; elements?: Array<{ properties?: { text?: unknown } }> }
+  type Node = { id?: unknown; parentId?: unknown; backgroundColor?: unknown; elements?: Array<{ properties?: { text?: unknown } }> }
   const nodes = (Array.isArray(doc.nodes) ? doc.nodes : []) as Node[]
   const root = nodes.find(n => n.id === doc.rootNodeId) ?? nodes.find(n => !n.parentId) ?? nodes[0]
   if (!root) return null
@@ -142,8 +150,8 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
   for (const element of Array.isArray(root.elements) ? root.elements : []) {
     const content = text(element?.properties?.text).trim()
     if (content.startsWith(CHECKED_PREFIX)) {
-      state = 'current'
-      noteDay = day(content.slice(CHECKED_PREFIX.length))
+      if (state !== 'behind') state = 'current'
+      noteDay = day(content.slice(CHECKED_PREFIX.length)) ?? noteDay
     } else if (content.startsWith(BEHIND_PREFIX)) {
       state = 'behind'
       behindSince = day(content.slice(BEHIND_PREFIX.length))
@@ -167,6 +175,7 @@ export function verdictFromDocument(documentId: string, value: unknown, reported
     commit,
     ...(mergeBase ? { mergeBase } : {}),
     behindSince,
+    legacyStyle: isLegacyCanvasStyle(root),
     reportedAt,
   }
 }
@@ -194,6 +203,7 @@ export function lightFrom(found: Pointer, known: Verdict | null, auto: AutoSnaps
     autoOwner: auto.running ? auto.owner : null,
     autoStage: auto.running ? auto.stage : null,
     attentionMessage: auto.attentionMessage,
+    legacyStyle: known?.legacyStyle === true,
   }
 }
 
@@ -213,6 +223,7 @@ export const NONE: ArchitectureLight = {
   autoOwner: null,
   autoStage: null,
   attentionMessage: null,
+  legacyStyle: false,
 }
 
 export function describeLight(l: ArchitectureLight, now: number) {
