@@ -33,6 +33,7 @@ import {
   formatOverviewSummaryComment,
   parseStage1Result,
   parseStage2Result,
+  sanitizeQuotedAgentMentions,
 } from "./auto-architecture-worker-core.mjs";
 import { classifyBackgroundError } from "./auto-architecture-core.mjs";
 import {
@@ -238,6 +239,20 @@ describe("auto-architecture-worker-core pure guarantees", () => {
     assert.ok(cappedStage1.includes("STEPS (follow in exact order):"), "STEPS section must survive");
     assert.ok(cappedStage1.includes("FINAL OUTPUT: End your response with ONLY one JSON code block"), "FINAL OUTPUT JSON schema must survive");
     assert.ok(cappedStage1.includes('"verdict": "already_synced | holds | claimed_by_peer | needs_update | error"'), "JSON schema fields must survive");
+
+    // Oversized non-block instructions must trim the middle while keeping FINAL OUTPUT JSON schema at the tail.
+    const oversizedMiddlePrompt = [
+      "HEADER_MARKER",
+      "A".repeat(16_000),
+      "FINAL OUTPUT: End your response with ONLY one JSON code block:",
+      "```json\n{\"verdict\":\"updated\"}\n```",
+    ].join("\n");
+    const cappedMiddle = capPromptForDesktopArgv(oversizedMiddlePrompt, 4000);
+    assert.ok(cappedMiddle.length <= 4000);
+    assert.ok(cappedMiddle.startsWith("HEADER_MARKER"));
+    assert.ok(cappedMiddle.includes("Middle instructions trimmed"));
+    assert.ok(cappedMiddle.includes("FINAL OUTPUT: End your response with ONLY one JSON code block:"));
+    assert.ok(cappedMiddle.includes('{"verdict":"updated"}'));
   });
 
   it("evaluates PreToolUse lock-down policy strictly for reads, MCP calls, and forbidden tools", () => {
@@ -454,6 +469,21 @@ describe("auto-architecture-worker-core pure guarantees", () => {
       "Added 2026-11-28 (abc1234): Redis cache worker."
     );
     assert.equal(
+      formatCardChangeComment({ kind: "retire", today: "2026-11-28", shortCommit: "abc1234", detail: "Legacy queue removed; see @agent note." }),
+      "Retired 2026-11-28 (abc1234): Legacy queue removed; see [at]agent note."
+    );
+    assert.equal(
+      sanitizeQuotedAgentMentions("Ask (@agent) and @AGENT, keep mail@agent.example and @agents"),
+      "Ask ([at]agent) and [at]agent, keep mail@agent.example and @agents"
+    );
+    assert.equal(
+      findReusableOverviewThread(
+        [{ id: "t-log", resolved: false, elementId: "el-date", messages: [{ text: "Update log — 2026-11-28" }] }],
+        "el-date"
+      )?.threadId,
+      "t-log"
+    );
+    assert.equal(
       formatOverviewSummaryComment({
         today: "2026-11-28",
         shortCommit: "abc1234",
@@ -543,6 +573,21 @@ describe("auto-architecture-worker-core pure guarantees", () => {
         prompt2.includes("ungrouped and unconnected") &&
         prompt2.includes("Outside a flow you are redrawing, never group, ungroup, or replace existing cards, connectors, or lines."),
       "Stage 2 must scope interactive hover focus edits to elements this run creates"
+    );
+    assert.ok(
+      prompt2.includes("Tier 1 Rewrite") &&
+        prompt2.includes("Tier 2 Remove") &&
+        prompt2.includes("Tier 3 Add") &&
+        prompt2.includes("Tier 4 Redraw") &&
+        prompt2.includes("Re-check labels on bound connectors") &&
+        prompt2.includes("[at]agent") &&
+        prompt2.includes("do NOT spam per-card pins") &&
+        prompt2.includes("never convert individual cards to Warm Paper"),
+      "Stage 2 must encode the 4-tier anti-rot ladder, consolidated changelog, legacy preservation, and @agent escaping"
+    );
+    assert.ok(
+      prompt2.length < DESKTOP_MAX_PROMPT_CHARS,
+      `incremental Stage 2 prompt (${prompt2.length} chars) must fit under DESKTOP_MAX_PROMPT_CHARS (${DESKTOP_MAX_PROMPT_CHARS})`
     );
 
     const discoverPrompt = buildStage1Prompt({
