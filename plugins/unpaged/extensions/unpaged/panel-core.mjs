@@ -330,7 +330,7 @@ export function copilotArchitectureActionPrompt(action, { repoName = "", documen
   }
   if (action === "sync") {
     const idClause = isDocumentId(documentId) ? ` (canvas ${documentId})` : "";
-    return `The user clicked Sync status in the Unpaged side panel for ${target}${idClause}. Read ONLY Unpaged's \`document_get\` MCP tool with \`{"documentId": "${isDocumentId(documentId) ? documentId : "<documentId>"}"}\` without running git or editing the canvas, report its existing date note via \`mcp__unpaged__architecture_report\`, and reply in one short sentence.`;
+    return `The user clicked Sync status in the Unpaged side panel for ${target}${idClause}. Read ONLY Unpaged's \`document_get\` MCP tool with \`{"documentId": "${isDocumentId(documentId) ? documentId : "<documentId>"}"}\` without running git or editing the canvas, report its existing date note via \`mcp__unpaged__architecture_report\` (passing \`legacyStyle: true\` when the root node's \`backgroundColor\` trimmed and lowercased is not \`#f6efe3\`, else \`false\`), and reply in one short sentence.`;
   }
   throw new Error(`Unsupported architecture action: ${String(action)}`);
 }

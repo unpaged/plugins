@@ -678,3 +678,54 @@ test("Copilot panel.js stays DOM-safe, renders Redraw for legacy canvases, and s
   assert.ok(source.includes("arch.legacyStyle === true"));
   assert.ok(source.includes('arch.documentId && arch.shown !== "comparing" && arch.shown !== "none"'));
 });
+
+test("Copilot fallback Sync status prompt instructs agent to report legacyStyle when document_get is denied", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "shop");
+    await initFakeGitRepo(repo, { branch: "feat/sync-fallback" });
+    await mkdir(join(repo, ".unpaged"), { recursive: true });
+    await writeFile(join(repo, ".unpaged", "architecture.json"), JSON.stringify({ documentId: DOC_ARCH, title: "shop architecture" }), "utf8");
+
+    const store = createCopilotStore({ copilotHome: join(dir, "copilot"), pid: 9999 });
+    const prompts = [];
+    const controller = createUnpagedCopilotController({
+      store,
+      getCwd: async () => repo,
+      sendPrompt: async (p) => prompts.push(p),
+      executeTool: async (name) => {
+        if (name.endsWith("document_get")) {
+          return { resultType: "denied" };
+        }
+        return { resultType: "success", textResultForLlm: "{}" };
+      },
+      poll: async () => ({ ok: true, status: 200, events: [] }),
+      sleep: (_ms, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener("abort", resolve, { once: true });
+        }),
+    });
+
+    try {
+      const reportTool = controller.tools.find((t) => t.name === "mcp__unpaged__architecture_report");
+      assert.equal(reportTool?.parameters?.properties?.legacyStyle?.description, "True when the root canvas uses pre-Warm-Paper styling");
+
+      const res = await controller.runArchitectureAction("sync");
+      assert.notEqual(res?.syncedDirectly, true);
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0], /legacyStyle/);
+      assert.match(prompts[0], /#f6efe3/);
+
+      await reportTool.handler({
+        documentId: DOC_ARCH,
+        state: "current",
+        checkedAt: "2026-12-11",
+        commit: "1234567",
+        legacyStyle: true,
+      });
+      const snap = await controller.getPanelSnapshot();
+      assert.equal(snap.repo.architecture.legacyStyle, true);
+    } finally {
+      controller.shutdown();
+    }
+  });
+});

@@ -1410,7 +1410,7 @@ export function createUnpagedCopilotController({
           commit: { type: "string" },
           behindSince: { type: "string", description: "YYYY-MM-DD" },
           title: { type: "string" },
-          legacyStyle: { type: "boolean" },
+          legacyStyle: { type: "boolean", description: "True when the root canvas uses pre-Warm-Paper styling" },
         },
         required: ["documentId", "state"],
       },
