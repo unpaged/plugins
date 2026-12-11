@@ -7,7 +7,7 @@ All notable changes to the Unpaged plugins. The format follows [Keep a Changelog
 ### Added
 
 - **Warm Paper architecture documents and opt-in `redraw` (`plugins/unpaged`):**
-  - Redesigned `/unpaged:architecture` around the Warm Paper design system (`#f6efe3` backdrop, elevated `#fffaf1` cards with `#ddd0ba` offset shadows, `Outfit`/`Inter` typography, semantic sage/amber/crimson stripes with explicit C4 eyebrows, Unpaged Blue `#2563eb` reserved for clickable portals, and a clean separation between the System Map, `1..9` portals strip, Top System Rules, and Key & Shortcuts dock).
+  - Redesigned `/unpaged:architecture` around the Warm Paper design system (`#f6efe3` backdrop, elevated `#fffaf1` cards with `#ddd0ba` offset shadows, `Outfit`/`Inter` typography, semantic sage/amber/crimson stripes with explicit C4 eyebrows, Unpaged Blue (`#1d4ed8` portal borders and `Next →` pills) reserved for clickable portals, and a clean separation between the System Map, `1..9` portals strip, Top System Rules, and Key & Shortcuts dock).
   - Adapts depth automatically across small repos, multi-part apps, and monorepos; adds `/unpaged:architecture redraw` (plus **Redraw** / **Redraw in Warm Paper** in the Copilot side panel) to upgrade older flat-white or folder-drawn canvases cleanly without losing human notes or teammate access without warning.
 
 ### Changed
