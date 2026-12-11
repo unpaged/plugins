@@ -13,7 +13,7 @@
 // tmp + rename) and never write inside the repository working tree.
 
 import { createHash, randomBytes } from "node:crypto";
-import { access, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { realpathSync } from "node:fs";
@@ -62,6 +62,7 @@ hardenWindowsCurrentDirectoryLookup();
 const MAX_POINTER_BYTES = 256 * 1024;
 const MAX_VERDICT_BYTES = 64 * 1024;
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_FS = Object.freeze({ access, mkdir, readdir, readFile, rename, rm, writeFile });
 
 function say(line) {
   process.stdout.write(`${line}\n`);
@@ -132,6 +133,53 @@ async function removeRunFileIfOwned(
   }
   await fs.rm(filePath, { force: true }).catch(() => {});
   return true;
+}
+
+async function removeStaleRepoRunFiles(
+  runDir,
+  repoRoot,
+  { fs, maxStartedAtMs = null, expectedConversationId = null } = {}
+) {
+  if (
+    !fs ||
+    typeof fs.readdir !== "function" ||
+    typeof fs.readFile !== "function" ||
+    typeof fs.rm !== "function"
+  ) {
+    return false;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(runDir);
+  } catch {
+    return false;
+  }
+  const canonicalRoot = canonicalPath(repoRoot);
+  let removedAny = false;
+  for (const name of entries) {
+    if (typeof name !== "string" || !name.endsWith(".json")) continue;
+    const filePath = join(runDir, name);
+    let raw;
+    try {
+      raw = await fs.readFile(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    if (Buffer.byteLength(raw, "utf8") > MAX_VERDICT_BYTES) continue;
+    const parsed = normalizeRunRecord(raw);
+    if (!parsed || canonicalPath(parsed.repoRoot) !== canonicalRoot) continue;
+    if (maxStartedAtMs !== null) {
+      const startedMs = Date.parse(parsed.startedAt);
+      if (!Number.isFinite(startedMs) || startedMs > maxStartedAtMs) continue;
+    }
+    const removed = await removeRunFileIfOwned(filePath, {
+      fs,
+      expectedConversationId,
+      expectedStartedAt: parsed.startedAt,
+    });
+    if (removed) removedAny = true;
+  }
+  return removedAny;
 }
 
 async function readActiveRunForRepo({
@@ -389,7 +437,7 @@ export async function saveVerdictForRepo(
   rawVerdict,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
     enableAuto = false,
@@ -431,6 +479,10 @@ export async function saveVerdictForRepo(
   });
   await fs.rm(join(runDir, `${runKeyForCanvas(pointer.documentId)}.json`), { force: true }).catch(() => {});
   await fs.rm(join(runDir, `${runKeyForRepo(repoRoot)}.json`), { force: true }).catch(() => {});
+  await removeStaleRepoRunFiles(runDir, repoRoot, {
+    fs,
+    maxStartedAtMs: Date.parse(saved.reportedAt),
+  });
 
   const baseInfo = saved.commit
     ? await resolveMergeBaseWithDefault(repoRoot, saved.commit).catch(() => null)
@@ -495,7 +547,7 @@ export async function saveVerdictFromDocumentForRepo(
   rawDocument,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
   } = {}
@@ -558,7 +610,7 @@ export async function recordRunStart(
   action,
   {
     homeDir = homedir(),
-    fs = { access, mkdir, readFile, rename, rm, writeFile },
+    fs = DEFAULT_FS,
     now = () => Date.now(),
     pid = process.pid,
     conversationId = null,
@@ -626,7 +678,7 @@ export async function clearRunState(
   targetPath,
   {
     homeDir = homedir(),
-    fs = { access, readFile, rm },
+    fs = { access, readdir, readFile, rm },
     conversationId = null,
   } = {}
 ) {
@@ -648,6 +700,11 @@ export async function clearRunState(
     });
     if (removed) cleared = true;
   }
+  const staleCleared = await removeStaleRepoRunFiles(runDir, repoRoot, {
+    fs,
+    expectedConversationId: conversationId,
+  });
+  if (staleCleared) cleared = true;
   return { ok: true, repoRoot, cleared };
 }
 

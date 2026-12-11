@@ -92,9 +92,9 @@ function loadInstalledPluginVersion() {
   try {
     const manifestPath = join(__dirname, "..", "..", "plugin.json");
     const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
-    return typeof parsed?.version === "string" ? parsed.version : "0.14.0";
+    return typeof parsed?.version === "string" ? parsed.version : "0.14.1";
   } catch {
-    return "0.14.0";
+    return "0.14.1";
   }
 }
 

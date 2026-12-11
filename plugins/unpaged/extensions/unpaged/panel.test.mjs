@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { createPrStatusTracker } from "../../monitors/pr-status.mjs";
 import {
   deriveRepoName,
@@ -728,4 +729,317 @@ test("Copilot fallback Sync status prompt instructs agent to report legacyStyle 
       controller.shutdown();
     }
   });
+});
+
+function mountCopilotPanel(source, { initialFetchHandler } = {}) {
+  function makeNode(tagName) {
+    return {
+      tagName: String(tagName || "div").toUpperCase(),
+      className: "",
+      textContent: "",
+      children: [],
+      style: { cssText: "", color: "", getPropertyValue: () => "" },
+      dataset: {},
+      attributes: {},
+      listeners: {},
+      checked: false,
+      disabled: false,
+      open: false,
+      type: "",
+      value: "",
+      href: "",
+      target: "",
+      rel: "",
+      title: "",
+      id: "",
+      htmlFor: "",
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      get firstChild() {
+        return this.children[0] || null;
+      },
+      setAttribute(name, value) {
+        this.attributes[name] = String(value);
+      },
+      getAttribute(name) {
+        return this.attributes[name];
+      },
+      addEventListener(type, fn) {
+        (this.listeners[type] ||= []).push(fn);
+      },
+      remove() {},
+    };
+  }
+
+  function findAllNodes(root, predicate, out = []) {
+    if (predicate(root)) out.push(root);
+    for (const child of root.children || []) {
+      findAllNodes(child, predicate, out);
+    }
+    return out;
+  }
+
+  const appEl = makeNode("main");
+  const documentListeners = {};
+  const windowListeners = {};
+  const timers = new Map();
+  let nextTimerId = 1;
+  let visibilityState = "visible";
+  let statusCalls = 0;
+
+  let fetchImpl =
+    initialFetchHandler ||
+    (async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { repo: null };
+      },
+    }));
+
+  const fakeDocument = {
+    getElementById(id) {
+      return id === "app" ? appEl : null;
+    },
+    createElement: makeNode,
+    documentElement: makeNode("html"),
+    get visibilityState() {
+      return visibilityState;
+    },
+    set visibilityState(next) {
+      visibilityState = next;
+    },
+    addEventListener(type, fn) {
+      (documentListeners[type] ||= []).push(fn);
+    },
+  };
+
+  const fakeWindow = {
+    location: { search: "?token=secret-test-token" },
+    addEventListener(type, fn) {
+      (windowListeners[type] ||= []).push(fn);
+    },
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+  };
+
+  const sandbox = {
+    window: fakeWindow,
+    document: fakeDocument,
+    URLSearchParams,
+    fetch: async (path, opts) => {
+      if (path === "/api/status") {
+        statusCalls += 1;
+      }
+      return fetchImpl(path, opts, statusCalls);
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  };
+
+  vm.runInNewContext(source, sandbox);
+
+  async function flush() {
+    for (let i = 0; i < 12; i++) {
+      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  return {
+    appEl,
+    fakeDocument,
+    getStatusCalls: () => statusCalls,
+    setFetchHandler(fn) {
+      fetchImpl = fn;
+    },
+    activeTimers() {
+      return [...timers.values()].map(({ id, delay }) => ({ id, delay }));
+    },
+    async fireNextTimer() {
+      const first = timers.values().next().value;
+      assert.ok(first, "expected an active poll timer");
+      timers.delete(first.id);
+      first.fn();
+      await flush();
+      return first.delay;
+    },
+    async dispatchWindow(type, event = {}) {
+      for (const fn of windowListeners[type] || []) {
+        await fn(event);
+      }
+      await flush();
+    },
+    textContents() {
+      return findAllNodes(appEl, (n) => typeof n.textContent === "string" && n.textContent.length > 0).map(
+        (n) => ({ className: n.className, text: n.textContent })
+      );
+    },
+    findButton(label) {
+      return findAllNodes(appEl, (n) => n.tagName === "BUTTON" && n.textContent === label)[0] || null;
+    },
+    errorBannerText() {
+      const banner = findAllNodes(appEl, (n) => n.className === "error-banner")[0];
+      return banner ? banner.textContent : null;
+    },
+    flush,
+  };
+}
+
+test("Copilot panel.js keeps retrying after 502 errors, clears banner on recovery, preserves action errors, and retries on focus", async () => {
+  const source = await readFile(new URL("./panel/panel.js", import.meta.url), "utf8");
+  const baseArch = {
+    documentId: DOC_ARCH,
+    title: "shop",
+    boardUrl: `https://unpaged.io/document/${DOC_ARCH}/edit`,
+    legacyStyle: false,
+  };
+  const comparingSnapshot = {
+    repo: {
+      repoRoot: "/tmp/shop",
+      repoName: "shop",
+      branch: "main",
+      plan: { branch: "main", isDefaultBranch: true, current: null, recent: [], prs: [] },
+      architecture: {
+        ...baseArch,
+        shown: "comparing",
+        color: "yellow",
+        headline: "Redrawing in Warm Paper…",
+        detail: "Settles automatically once this Copilot chat finishes.",
+        actions: [],
+      },
+    },
+    listening: { active: [], inactiveForRepo: [] },
+    pluginUpdate: null,
+  };
+  const currentSnapshot = {
+    repo: {
+      repoRoot: "/tmp/shop",
+      repoName: "shop",
+      branch: "main",
+      plan: { branch: "main", isDefaultBranch: true, current: null, recent: [], prs: [] },
+      architecture: {
+        ...baseArch,
+        shown: "current",
+        color: "green",
+        headline: "Checked today",
+        detail: "Up to date on 11 Dec at commit 1234567",
+        actions: ["compare", "update"],
+      },
+    },
+    listening: { active: [], inactiveForRepo: [] },
+    pluginUpdate: null,
+  };
+
+  let mode = "comparing";
+  let actionMode = "ok";
+  const panel = mountCopilotPanel(source, {
+    initialFetchHandler: async (path) => {
+      if (path === "/api/architecture/action") {
+        if (actionMode === "500") {
+          return {
+            ok: false,
+            status: 500,
+            async json() {
+              return { error: "Action boom" };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { snapshot: comparingSnapshot };
+          },
+        };
+      }
+      if (mode === "502") {
+        return {
+          ok: false,
+          status: 502,
+          async json() {
+            throw new Error("not json");
+          },
+        };
+      }
+      const snapshot = mode === "comparing" ? comparingSnapshot : currentSnapshot;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return snapshot;
+        },
+      };
+    },
+  });
+
+  await panel.flush();
+  assert.equal(panel.getStatusCalls(), 1);
+  assert.ok(panel.textContents().some((n) => n.text === "Redrawing in Warm Paper…"));
+  assert.equal(panel.errorBannerText(), null);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [1200]
+  );
+
+  // Consecutive HTTP 502 responses schedule 3s -> 6s -> 12s -> 24s -> 30s backoff and display the error banner.
+  mode = "502";
+  for (const expectedDelay of [3000, 6000, 12000, 24000, 30000]) {
+    await panel.fireNextTimer();
+    assert.ok(panel.textContents().some((n) => n.text === "Redrawing in Warm Paper…"));
+    assert.equal(panel.errorBannerText(), "Request failed (502)");
+    assert.deepEqual(
+      panel.activeTimers().map((t) => t.delay),
+      [expectedDelay]
+    );
+  }
+
+  // Recovery updates card to Checked today, clears 502 banner, and restores 2500ms polling.
+  mode = "current";
+  await panel.fireNextTimer();
+  assert.ok(panel.textContents().some((n) => n.text === "Checked today"));
+  assert.equal(panel.errorBannerText(), null);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [2500]
+  );
+
+  // Action error from handleArchitectureAction (HTTP 500) survives a subsequent healthy /api/status poll.
+  const compareBtn = panel.findButton("Compare with code");
+  assert.ok(compareBtn);
+  actionMode = "500";
+  await compareBtn.listeners.click[0]();
+  await panel.flush();
+  assert.equal(panel.errorBannerText(), "Action boom");
+
+  await panel.fireNextTimer();
+  assert.equal(panel.errorBannerText(), "Action boom");
+
+  // Hitting 502 schedules backoff; firing window focus retries immediately.
+  mode = "502";
+  await panel.fireNextTimer();
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [3000]
+  );
+  const callsBeforeFocus = panel.getStatusCalls();
+  mode = "current";
+  await panel.dispatchWindow("focus");
+  assert.equal(panel.getStatusCalls(), callsBeforeFocus + 1);
+  assert.deepEqual(
+    panel.activeTimers().map((t) => t.delay),
+    [2500]
+  );
 });

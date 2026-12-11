@@ -8,6 +8,8 @@
 
 const VISIBLE_POLL_MS = 2500;
 const RUNNING_POLL_MS = 1500;
+const ERROR_POLL_BASE_MS = 3000;
+const ERROR_POLL_MAX_MS = 30000;
 const WORKSPACE_TIMEOUT_MS = 2000;
 
 const appEl = document.getElementById("app");
@@ -22,6 +24,9 @@ let pendingUpdateConfirm = null;
 let dismissedUpdateBanner = false;
 let selectedRepoRoot = null;
 let lastError = null;
+let pollError = null;
+let consecutivePollErrors = 0;
+let refreshQueued = false;
 let pendingAction = null;
 let pendingAutoToggle = false;
 let consentTargetRepo = null;
@@ -30,6 +35,26 @@ let previousListenersOpen = false;
 let pollTimer = null;
 let refreshInFlight = false;
 let lastRenderSignature = "";
+
+function visibleError() {
+  return lastError || pollError;
+}
+
+function resetPollBackoff() {
+  consecutivePollErrors = 0;
+  pollError = null;
+}
+
+function nextPollDelayMs() {
+  if (consecutivePollErrors > 0) {
+    return Math.min(ERROR_POLL_MAX_MS, ERROR_POLL_BASE_MS * Math.pow(2, Math.min(consecutivePollErrors - 1, 4)));
+  }
+  const activeArch = repos.some((r) => r.shown === "comparing");
+  const activeListen = (topListening?.active || []).some(
+    (c) => c.replying || c.state === "connecting" || c.state === "reconnecting"
+  );
+  return activeArch || activeListen ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
+}
 
 const supportsNativeSwitch = "switch" in HTMLInputElement.prototype;
 
@@ -185,6 +210,7 @@ function computeSignature() {
     dismissedUpdateBanner,
     selectedRepoRoot,
     lastError,
+    pollError,
     pendingAction,
     pendingAutoToggle,
     recentPlansOpen,
@@ -310,8 +336,9 @@ function renderEmpty(title, subtitle) {
   if (listening.active.length > 0) {
     stack.appendChild(buildListeningSection(null, listening));
   }
-  if (lastError) {
-    stack.appendChild(el("p", "error-banner", lastError));
+  const bannerError = visibleError();
+  if (bannerError) {
+    stack.appendChild(el("p", "error-banner", bannerError));
   }
   appEl.appendChild(stack);
 }
@@ -1030,8 +1057,9 @@ function renderPanel(force = false) {
   stack.appendChild(buildListeningSection(repo, listening));
   stack.appendChild(buildArchitectureSection(repo));
 
-  if (lastError) {
-    stack.appendChild(el("p", "error-banner", lastError));
+  const bannerError = visibleError();
+  if (bannerError) {
+    stack.appendChild(el("p", "error-banner", bannerError));
   }
 
   appEl.appendChild(stack);
@@ -1075,8 +1103,15 @@ function applyListeningUpdate(repo, listening) {
   }
 }
 
-async function refreshStatus() {
-  if (refreshInFlight) return;
+async function refreshStatus({ forceQueue = false } = {}) {
+  if (refreshInFlight) {
+    if (forceQueue) refreshQueued = true;
+    return;
+  }
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   refreshInFlight = true;
   try {
     const data = await sidecarFetch("/api/status", {
@@ -1090,13 +1125,22 @@ async function refreshStatus() {
     if (data?.pluginUpdate) {
       pluginUpdate = data.pluginUpdate;
     }
+    resetPollBackoff();
     renderPanel();
-    scheduleNextPoll();
   } catch (error) {
-    lastError = error?.message || "Could not read Unpaged status.";
-    renderPanel(true);
+    consecutivePollErrors += 1;
+    pollError = error?.message || "Could not read Unpaged status.";
+    renderPanel();
   } finally {
     refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      if (document.visibilityState !== "hidden") {
+        void refreshStatus();
+        return;
+      }
+    }
+    scheduleNextPoll();
   }
 }
 
@@ -1115,6 +1159,7 @@ async function handlePluginUpdate(force = false) {
     if (res?.pluginUpdate) {
       pluginUpdate = res.pluginUpdate;
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.status === 409 && error?.data?.needsConfirm) {
@@ -1174,6 +1219,7 @@ async function handlePlanAction(repo, action, documentId = null) {
       throw new Error("Missing action prompt from sidecar server.");
     }
     await sendPromptToChat(res.prompt);
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not send plan action to the chat.";
@@ -1209,6 +1255,7 @@ async function handleListenStart(repo, documentId, title = "") {
     } else if (res?.error) {
       throw new Error(res.error);
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not start canvas listening.";
@@ -1244,6 +1291,7 @@ async function handleListenStop(repo, documentId, stopAll = false, { dismiss = f
         }
       }
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not stop canvas listening.";
@@ -1277,6 +1325,7 @@ async function handleListenRevoke(repo, documentId, title = "") {
     if (res?.prompt) {
       await sendPromptToChat(res.prompt);
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not revoke listener key.";
@@ -1304,6 +1353,7 @@ async function toggleAutoUpdate(repo, enabled) {
           : item
       );
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not update Auto-update preference.";
@@ -1330,6 +1380,7 @@ async function handleRetryAuto(repo) {
           : item
       );
     }
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     lastError = error?.message || "Could not retry Auto-update.";
@@ -1373,6 +1424,7 @@ async function handleAction(repo, action) {
     }
 
     await sendPromptToChat(prompt);
+    resetPollBackoff();
     scheduleNextPoll();
   } catch (error) {
     if (error?.status === 409 && error?.data?.status) {
@@ -1382,6 +1434,7 @@ async function handleAction(repo, action) {
           : item
       );
       lastError = null;
+      resetPollBackoff();
       scheduleNextPoll();
     } else {
       lastError = error?.message || "Could not send action to the chat.";
@@ -1496,11 +1549,7 @@ function scheduleNextPoll() {
     pollTimer = null;
   }
   if (document.visibilityState === "hidden") return;
-  const activeArch = repos.some((r) => r.shown === "comparing");
-  const activeListen = (topListening?.active || []).some(
-    (c) => c.replying || c.state === "connecting" || c.state === "reconnecting"
-  );
-  const delay = activeArch || activeListen ? RUNNING_POLL_MS : VISIBLE_POLL_MS;
+  const delay = nextPollDelayMs();
   pollTimer = setTimeout(() => {
     refreshStatus();
   }, delay);
@@ -1524,16 +1573,22 @@ async function init() {
     window.sidecar.onWorkspaceChange((nextUris) => {
       sawWorkspacePush = true;
       workspaceUris = Array.isArray(nextUris) ? nextUris : [];
-      refreshStatus();
+      refreshStatus({ forceQueue: true });
     });
   }
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      refreshStatus();
+      refreshStatus({ forceQueue: true });
     } else if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (consecutivePollErrors > 0 && document.visibilityState !== "hidden") {
+      refreshStatus({ forceQueue: true });
     }
   });
 

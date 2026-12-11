@@ -33,10 +33,12 @@ import {
   verdictFromDocument,
 } from "./architecture-core.mjs";
 import {
+  canonicalPath,
   clearRunState,
   findRepositoryRoot,
   readRepositoryStatus,
   recordRunStart,
+  runKeyForCanvas,
   runKeyForRepo,
   saveVerdictForRepo,
   saveVerdictFromDocumentForRepo,
@@ -1174,5 +1176,147 @@ test("manual runs share state across worktrees by canvas id, respect live livene
       nowMs
     );
     assert.doesNotMatch(cleanDesc.detail, /sign-in expired/i);
+  });
+});
+
+test("saveVerdictForRepo and clearRunState clean up prior-canvas run files when redraw switches canvases", async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = join(dir, "home");
+    const repo = join(dir, "repo");
+    const otherRepo = join(dir, "other-repo");
+    for (const r of [repo, otherRepo]) {
+      await mkdir(join(r, ".git"), { recursive: true });
+      await mkdir(join(r, ".unpaged"), { recursive: true });
+    }
+    const DOC_OTHER_REPO = "3b23b362-46bf-48e2-a537-5bc8f5c1ed0c";
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+    await writeFile(join(otherRepo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_OTHER_REPO, title: "other" }), "utf8");
+
+    let nowMs = Date.parse("2026-12-11T10:00:00Z");
+    const now = () => nowMs;
+    const runDir = join(homeDir, ".gemini", "unpaged", "architecture", "runs");
+
+    // Start redraw on repo pointing at DOC_1, and an unrelated run on otherRepo.
+    const started = await recordRunStart(repo, "redraw", { homeDir, now, conversationId: "conv-1" });
+    assert.equal(started.ok, true);
+    const otherStarted = await recordRunStart(otherRepo, "compare", { homeDir, now, conversationId: "conv-other" });
+    assert.equal(otherStarted.ok, true);
+
+    const oldRunPath = join(runDir, `${runKeyForCanvas(DOC_1)}.json`);
+    const otherRunPath = join(runDir, `${runKeyForCanvas(DOC_OTHER_REPO)}.json`);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
+
+    const DOC_3 = "4c34c473-57c0-49f3-b648-6cd9f6d2fe1d";
+
+    // Plant a newer run file belonging to repo started AFTER the upcoming verdict timestamp; it must survive.
+    const newerRunPath = join(runDir, `${runKeyForCanvas(DOC_3)}.json`);
+    await writeFile(
+      newerRunPath,
+      JSON.stringify({
+        action: "compare",
+        documentId: DOC_3,
+        repoRoot: canonicalPath(repo),
+        startedAt: "2026-12-11T10:02:00.000Z",
+        conversationId: "conv-2",
+      }),
+      "utf8"
+    );
+
+    // Switch .unpaged/architecture.json to DOC_2 and save verdict for DOC_2 at 10:01:00Z.
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_2, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:01:00Z");
+    const saved = await saveVerdictForRepo(
+      repo,
+      { documentId: DOC_2, state: "current", checkedAt: "2026-12-11", commit: "abcdef1" },
+      { homeDir, now }
+    );
+    assert.equal(saved.ok, true);
+
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
+    assert.ok(await readFile(newerRunPath, "utf8"));
+
+    // clearRunState also removes prior-canvas run files only when conversationId matches.
+    await writeFile(
+      oldRunPath,
+      JSON.stringify({
+        action: "redraw",
+        documentId: DOC_1,
+        repoRoot: canonicalPath(repo),
+        startedAt: "2026-12-11T10:05:00.000Z",
+        conversationId: "conv-1",
+      }),
+      "utf8"
+    );
+    const wrongConvClear = await clearRunState(repo, { homeDir, conversationId: "conv-wrong" });
+    assert.equal(wrongConvClear.ok, true);
+    assert.equal(wrongConvClear.cleared, false);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(newerRunPath, "utf8"));
+
+    const rightConvClear = await clearRunState(repo, { homeDir, conversationId: "conv-1" });
+    assert.equal(rightConvClear.ok, true);
+    assert.equal(rightConvClear.cleared, true);
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
+
+    // saveVerdictFromDocumentForRepo (report-document) also cleans up prior-canvas run files,
+    // both when a date note is present and when no date note is found.
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:06:00Z");
+    const docStart = await recordRunStart(repo, "redraw", { homeDir, now, conversationId: "conv-doc-1" });
+    assert.equal(docStart.ok, true);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_2, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:07:00Z");
+    const docWithNote = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_2,
+        title: "repo",
+        rootNodeId: "root",
+        nodes: [
+          {
+            id: "root",
+            backgroundColor: "#f6efe3",
+            elements: [
+              { properties: { text: "**Checked:** 2026-12-11" } },
+              { properties: { text: "compared at abcdef1 on 2026-12-11" } },
+            ],
+          },
+        ],
+      },
+      { homeDir, now }
+    );
+    assert.equal(docWithNote.ok, true);
+    assert.equal(docWithNote.found, true);
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
+
+    // Without a date note, saveVerdictFromDocumentForRepo delegates to clearRunState and still removes oldRunPath.
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_1, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:08:00Z");
+    const docNoNoteStart = await recordRunStart(repo, "redraw", { homeDir, now, conversationId: "conv-doc-2" });
+    assert.equal(docNoNoteStart.ok, true);
+    assert.ok(await readFile(oldRunPath, "utf8"));
+
+    await writeFile(join(repo, POINTER_RELATIVE), JSON.stringify({ documentId: DOC_2, title: "repo" }), "utf8");
+    nowMs = Date.parse("2026-12-11T10:09:00Z");
+    const docWithoutNote = await saveVerdictFromDocumentForRepo(
+      repo,
+      {
+        id: DOC_2,
+        title: "repo",
+        rootNodeId: "root",
+        nodes: [{ id: "root", backgroundColor: "#f6efe3", elements: [] }],
+      },
+      { homeDir, now }
+    );
+    assert.equal(docWithoutNote.ok, true);
+    assert.equal(docWithoutNote.found, false);
+    await assert.rejects(() => readFile(oldRunPath, "utf8"));
+    assert.ok(await readFile(otherRunPath, "utf8"));
   });
 });
