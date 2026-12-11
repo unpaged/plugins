@@ -2056,6 +2056,99 @@ rl.on("line", (line) => {
     }
   });
 
+  it("does not mistake a running standalone helper for an open Mac app after switching to desktop mode", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws = join(homeDir, "SwitchBoards");
+        await mkdir(ws, { recursive: true });
+        await writeFakeLocalServer(homeDir);
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        await writeFile(macExec, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-mode-switch-guard",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalPass({ pass: "valid-pass", expiresAt: Date.now() + 12 * 3600_000 }, { homeDir });
+
+        const spawnedCommands = [];
+        const trackingSpawn = (cmd, args, opts) => {
+          spawnedCommands.push(cmd);
+          return spawn(cmd, args, opts);
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: trackingSpawn,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+
+          // Start the standalone helper so localChild.isRunning() is true.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.deepEqual(spawnedCommands, [process.execPath]);
+          assert.equal(bridge.getState().localChildRunning, true);
+
+          // Switch local.json to Unpaged for Mac while the desktop app itself is closed.
+          await writeLocalConfig(
+            { mode: LOCAL_MODE_DESKTOP, desktopExecutable: macExec, serverOrigin: mock.origin },
+            { homeDir, allowLoopback: true },
+          );
+
+          // Local listing must NOT treat the running standalone helper as an open Mac app or spawn macExec.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.equal(emitted[2].result.isError, true);
+          assert.match(emitted[2].result.content[0].text, /Unpaged for Mac .* is not open/);
+          assert.deepEqual(spawnedCommands, [process.execPath], "switching to closed Mac app must not spawn unpaged --mcp");
+
+          // Cache-miss probe for an unseen web documentId must also stay off macExec.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "web-doc-after-switch" } },
+          });
+          assert.deepEqual(spawnedCommands, [process.execPath], "unseen web ID after mode switch must not spawn unpaged --mcp");
+        } finally {
+          await bridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
   it("handles helper stdin EPIPE without crashing the bridge", async () => {
     const mock = await startMockMcpServer();
     try {
