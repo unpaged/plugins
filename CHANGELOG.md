@@ -2,6 +2,62 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [1.26.3] - 2026-12-11
+
+### Fixed
+
+- **Stop local whiteboard listing from launching a closed Unpaged for Mac (`plugins/unpaged`):**
+  - Bundles the updated `mcp-bridge.mjs` so `document_list({ local: true })` never cold-launches Unpaged for Mac when the app is closed (returning a clear message instead), while explicit local creates and edits still open it. Clarifies `document_list` and `document_create` tool descriptions so agents only pass `local: true` when explicitly asked.
+
+## [unpaged-antigravity 0.13.3] - 2026-12-11
+
+### Fixed
+
+- **Stop local whiteboard listing from launching a closed Unpaged for Mac (`plugins/unpaged-antigravity`):**
+  - Bundles the updated `mcp-bridge.mjs` so lazy tool descriptions on `document_list` and `document_create` state that online whiteboards are the default and `document_list({ local: true })` never launches a closed Unpaged for Mac.
+
+## [unpaged-codex 0.16.3] - 2026-12-11
+
+### Fixed
+
+- **Stop local whiteboard listing from launching a closed Unpaged for Mac (`plugins/unpaged-codex`):**
+  - Bundles the updated `mcp-bridge.mjs` so `document_list({ local: true })` never launches a closed Unpaged for Mac and clarifies `document_list` and `document_create` descriptions.
+
+## [unpaged-cli 0.3.2] - 2026-12-11
+
+### Fixed
+
+- **Never cold-launch Unpaged for Mac on `document_list({ local: true })` (`packages/unpaged-cli`):**
+  - `mcp-bridge.mjs` now checks whether Unpaged for Mac is already running before forwarding `document_list({ local: true })`, returning an informative message instead of launching the app when closed, while keeping cold-launch for explicit `document_create({ local: true })` and edits to known local whiteboards. Tightens `document_list` and `document_create` descriptions directly in tool schemas so agents do not pass `local: true` speculatively.
+
+## [1.26.2] - 2026-12-10
+
+### Fixed
+
+- **Stop stale `agent.sock` files from launching Unpaged for Mac (`plugins/unpaged`):**
+  - Bundles the updated `local-store.mjs` connect probe so a leftover `~/Library/Application Support/io.unpaged.desktop/agent.sock` file no longer causes the MCP bridge to spawn `unpaged --mcp` and cold-launch Unpaged for Mac during unseen cloud whiteboard lookups or offline `tools/list`.
+
+## [unpaged-antigravity 0.13.2] - 2026-12-10
+
+### Fixed
+
+- **Stop stale `agent.sock` files from launching Unpaged for Mac (`plugins/unpaged-antigravity`):**
+  - Bundles the updated `local-store.mjs` connect probe so a leftover `agent.sock` file no longer causes the MCP bridge (including background architecture auto-update runs) to cold-launch Unpaged for Mac when looking up unseen cloud whiteboards.
+
+## [unpaged-codex 0.16.2] - 2026-12-10
+
+### Fixed
+
+- **Stop stale `agent.sock` files from launching Unpaged for Mac (`plugins/unpaged-codex`):**
+  - Bundles the updated `local-store.mjs` connect probe so a leftover `agent.sock` file no longer cold-launches Unpaged for Mac during unseen cloud whiteboard lookups or offline `tools/list`.
+
+## [unpaged-cli 0.3.1] - 2026-12-10
+
+### Fixed
+
+- **Verify live Mac app listener before probing (`packages/unpaged-cli`):**
+  - `isDesktopAppSocketPresent` now runs a bounded Unix socket connect probe (500 ms timeout) instead of relying only on `stat().isSocket()`, so a stale `agent.sock` left behind after Unpaged for Mac exits or crashes returns `false` (`ECONNREFUSED`) instead of triggering a cold launch of Unpaged for Mac.
+
 ## [1.26.1] - 2026-12-06
 
 ### Changed

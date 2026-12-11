@@ -10,6 +10,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -51,6 +52,7 @@ export const LOCAL_EXTRACT_MAX_BYTES = 64 * 1024 * 1024;
 export const LOCAL_HTTP_TIMEOUT_MS = 15 * 1000;
 export const LOCAL_DOWNLOAD_TIMEOUT_MS = 120 * 1000;
 export const LOCAL_NPM_INSTALL_TIMEOUT_MS = 180 * 1000;
+export const DESKTOP_SOCKET_PROBE_TIMEOUT_MS = 500;
 
 const WINDOWS_RETRYABLE_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
@@ -243,15 +245,45 @@ export async function isDesktopExecutableInstalled(config) {
   return isExecutableRegularFile(config.desktopExecutable);
 }
 
+function probeUnixSocket(sockPath, timeoutMs = DESKTOP_SOCKET_PROBE_TIMEOUT_MS) {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let socket = null;
+    const finish = (live) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (socket) {
+        socket.destroy();
+      }
+      resolveProbe(live);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    try {
+      socket = createConnection({ path: sockPath });
+    } catch {
+      finish(false);
+      return;
+    }
+    socket.once("connect", () => finish(true));
+    socket.on("error", () => finish(false));
+    socket.once("close", () => finish(false));
+  });
+}
+
 /**
- * Returns true if the Unpaged Mac desktop app's Unix agent socket already
- * exists on disk, meaning the app is currently running and can answer without
- * being cold-launched.
+ * Returns true if the Unpaged Mac desktop app's Unix agent socket has a live
+ * listener, meaning the app is currently running and can answer without being
+ * cold-launched. A stale socket file left behind on disk after exit or crash
+ * fails the connect probe (ECONNREFUSED) and returns false.
  */
 export async function isDesktopAppSocketPresent({
   homeDir = homedir(),
   platform = process.platform,
   socketPaths = null,
+  timeoutMs = DESKTOP_SOCKET_PROBE_TIMEOUT_MS,
+  probeSocketImpl = probeUnixSocket,
 } = {}) {
   if (!socketPaths && platform !== "darwin") return false;
   const candidates = socketPaths ?? [
@@ -261,9 +293,10 @@ export async function isDesktopAppSocketPresent({
   for (const sockPath of candidates) {
     try {
       const info = await stat(sockPath);
-      if (info.isSocket()) return true;
+      if (!info.isSocket()) continue;
+      if (await probeSocketImpl(sockPath, timeoutMs)) return true;
     } catch {
-      // Missing or inaccessible.
+      // Missing, stale, or inaccessible.
     }
   }
   return false;

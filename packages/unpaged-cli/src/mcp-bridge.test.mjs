@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -20,6 +21,7 @@ import {
 import {
   LOCAL_MCP_PASS_PATH,
   LOCAL_MODE_DESKTOP,
+  isDesktopAppSocketPresent,
   localPaths,
   readLocalPass,
   writeLocalConfig,
@@ -1784,6 +1786,362 @@ rl.on("line", (line) => {
           assert.ok(refreshedNames.includes("node_create"));
         } finally {
           await signedOutBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("never cold-launches Unpaged for Mac when a stale agent.sock file is left behind on disk", async () => {
+    if (process.platform === "win32") return;
+
+    const mock = await startMockMcpServer();
+    const shortDir = join(tmpdir(), `u-bridge-stale-${process.pid}-${randomBytes(3).toString("hex")}`);
+    await mkdir(shortDir, { recursive: true });
+    const staleSock = join(shortDir, "agent.sock");
+    try {
+      // Leave a real stale Unix socket file on disk (no active listener).
+      await new Promise((resolveReady, rejectReady) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `import("node:net").then(({ createServer }) => {
+              const s = createServer();
+              s.listen(process.argv[1], () => process.exit(0));
+            });`,
+            staleSock,
+          ],
+          { stdio: "ignore" },
+        );
+        child.once("error", rejectReady);
+        child.once("exit", (code) => {
+          if (code === 0) resolveReady();
+          else rejectReady(new Error(`stale socket helper exited ${code}`));
+        });
+      });
+      assert.equal((await stat(staleSock)).isSocket(), true, "stale agent.sock must exist as a socket file");
+
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        await writeFile(macExec, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-stale-sock",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        let spawnCount = 0;
+        const failIfSpawned = () => {
+          spawnCount++;
+          throw new Error("stale agent.sock must never spawn unpaged --mcp");
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: failIfSpawned,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: () => isDesktopAppSocketPresent({ socketPaths: [staleSock] }),
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "cloud-arch-canvas-id" } },
+          });
+          assert.equal(spawnCount, 0, "unseen cloud documentId with stale agent.sock must not launch Mac app");
+          assert.equal(emitted[0].result.content[0].text, "ok:document_get");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // Offline tools/list with a stale socket must also serve lazy local schemas without launching Mac app.
+        const offlineEmitted = [];
+        const offlineBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: failIfSpawned,
+          fetchImpl: async () => {
+            throw new Error("ENETUNREACH");
+          },
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: () => isDesktopAppSocketPresent({ socketPaths: [staleSock] }),
+          emit: async (m) => offlineEmitted.push(m),
+        });
+        try {
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          await offlineBridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          assert.equal(spawnCount, 0, "offline tools/list with stale agent.sock must not launch Mac app");
+          assert.ok(offlineEmitted[1].result.tools.some((t) => t.name === "document_create"));
+        } finally {
+          await offlineBridge.shutdown();
+        }
+      });
+    } finally {
+      await rm(shortDir, { recursive: true, force: true });
+      await mock.close();
+    }
+  });
+
+  it("refuses to cold-launch Unpaged for Mac on document_list({ local: true }) while closed, clarifies tool descriptions, and lists normally when open", async () => {
+    const mock = await startMockMcpServer({
+      onRequest: (req, res, rpc) => {
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": req.headers["mcp-session-id"] });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "document_create", description: "Create web doc.", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
+                  { name: "document_list", description: "List web docs.", inputSchema: { type: "object", properties: {} } },
+                ],
+              },
+            }),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    try {
+      await withTempHome(async (homeDir) => {
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        const fakeMacScript = `#!${process.execPath}
+import { createInterface } from "node:readline";
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "unpaged-desktop", version: "0.1.0" } } });
+    return;
+  }
+  if (msg.method === "notifications/initialized") return;
+  if (msg.method === "tools/call" && msg.params?.name === "document_list") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ documents: [{ id: "mac-listed-1", title: "Local Board" }] }) }] } });
+    return;
+  }
+  if (msg.method === "tools/call" && msg.params?.name === "document_create") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: "mac-created-1", title: msg.params.arguments.title }) }] } });
+  }
+});
+`;
+        await writeFile(macExec, fakeMacScript, { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-local-list-guard",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+
+        let appOpen = false;
+        let spawnCount = 0;
+        const trackingSpawn = (cmd, args, opts) => {
+          spawnCount++;
+          return process.platform === "win32" && cmd === macExec
+            ? spawn(process.execPath, [macExec, ...args], opts)
+            : spawn(cmd, args, opts);
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: trackingSpawn,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => appOpen,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+          assert.match(emitted[0].result.instructions, /will not launch it if closed/);
+
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+          const toolsByName = Object.fromEntries(emitted[1].result.tools.map((t) => [t.name, t]));
+          assert.match(toolsByName.document_list.description, /Online whiteboards are the default/);
+          assert.match(toolsByName.document_list.description, /will not launch it/);
+          assert.match(toolsByName.document_list.inputSchema.properties.local.description, /ONLY when the user explicitly asks/);
+          assert.match(toolsByName.document_create.description, /opens Unpaged for Mac if closed/);
+          assert.match(toolsByName.document_create.inputSchema.properties.local.description, /ONLY when the user explicitly asks/);
+
+          // Calling document_list({ local: true }) while Mac app is closed must NOT spawn or touch cloud
+          const cloudBeforeClosedList = mock.requests.length;
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.equal(spawnCount, 0, "document_list({ local: true }) must never cold-launch closed Mac app");
+          assert.equal(mock.requests.length, cloudBeforeClosedList, "local list refusal must not leak to cloud");
+          assert.equal(emitted[2].result.isError, true);
+          assert.match(emitted[2].result.content[0].text, /Unpaged for Mac .* is not open/);
+
+          // Calling document_list({ local: true }) once Mac app IS open lists local whiteboards normally
+          appOpen = true;
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.equal(spawnCount, 1);
+          assert.equal(emitted[3].result.isError, undefined);
+          const listed = JSON.parse(emitted[3].result.content[0].text);
+          assert.equal(listed.documents[0].id, "mac-listed-1");
+          assert.equal(listed.local, true);
+          assert.equal(listed.host, "desktop");
+        } finally {
+          await bridge.shutdown();
+        }
+
+        // Explicit document_create({ local: true }) still launches Unpaged for Mac when closed
+        appOpen = false;
+        spawnCount = 0;
+        const createEmitted = [];
+        const createBridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: trackingSpawn,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => appOpen,
+          emit: async (m) => createEmitted.push(m),
+        });
+        try {
+          await createBridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "document_create", arguments: { title: "Explicit Local", local: true } },
+          });
+          assert.equal(spawnCount, 1, "explicit document_create({ local: true }) must still launch Mac app");
+          assert.equal(JSON.parse(createEmitted[0].result.content[0].text).id, "mac-created-1");
+        } finally {
+          await createBridge.shutdown();
+        }
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("does not mistake a running standalone helper for an open Mac app after switching to desktop mode", async () => {
+    const mock = await startMockMcpServer();
+    try {
+      await withTempHome(async (homeDir) => {
+        const ws = join(homeDir, "SwitchBoards");
+        await mkdir(ws, { recursive: true });
+        await writeFakeLocalServer(homeDir);
+        const macDir = join(homeDir, "Applications/Unpaged.app/Contents/MacOS");
+        const macExec = join(macDir, "unpaged");
+        await mkdir(macDir, { recursive: true });
+        await writeFile(macExec, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeAuthRecord(
+          {
+            schemaVersion: AUTH_SCHEMA_VERSION,
+            serverOrigin: mock.origin,
+            tokenEndpoint: `${mock.origin}/token`,
+            revocationEndpoint: `${mock.origin}/revoke`,
+            clientId: "cli-mode-switch-guard",
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: Date.now() + 3600_000,
+          },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalConfig(
+          { workspaceDir: ws, serverOrigin: mock.origin, packageVersion: "0.1.0", packageSha256: "a".repeat(64) },
+          { homeDir, allowLoopback: true },
+        );
+        await writeLocalPass({ pass: "valid-pass", expiresAt: Date.now() + 12 * 3600_000 }, { homeDir });
+
+        const spawnedCommands = [];
+        const trackingSpawn = (cmd, args, opts) => {
+          spawnedCommands.push(cmd);
+          return spawn(cmd, args, opts);
+        };
+
+        const emitted = [];
+        const bridge = createMcpBridge({
+          homeDir,
+          platform: "darwin",
+          allowLoopback: true,
+          spawnImpl: trackingSpawn,
+          detectDesktopAppImpl: async () => ({ executable: macExec, appPath: join(homeDir, "Applications/Unpaged.app") }),
+          isDesktopSocketPresentImpl: async () => false,
+          emit: async (m) => emitted.push(m),
+        });
+        try {
+          await bridge.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+
+          // Start the standalone helper so localChild.isRunning() is true.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.deepEqual(spawnedCommands, [process.execPath]);
+          assert.equal(bridge.getState().localChildRunning, true);
+
+          // Switch local.json to Unpaged for Mac while the desktop app itself is closed.
+          await writeLocalConfig(
+            { mode: LOCAL_MODE_DESKTOP, desktopExecutable: macExec, serverOrigin: mock.origin },
+            { homeDir, allowLoopback: true },
+          );
+
+          // Local listing must NOT treat the running standalone helper as an open Mac app or spawn macExec.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "document_list", arguments: { local: true } },
+          });
+          assert.equal(emitted[2].result.isError, true);
+          assert.match(emitted[2].result.content[0].text, /Unpaged for Mac .* is not open/);
+          assert.deepEqual(spawnedCommands, [process.execPath], "switching to closed Mac app must not spawn unpaged --mcp");
+
+          // Cache-miss probe for an unseen web documentId must also stay off macExec.
+          await bridge.handleMessage({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "document_get", arguments: { documentId: "web-doc-after-switch" } },
+          });
+          assert.deepEqual(spawnedCommands, [process.execPath], "unseen web ID after mode switch must not spawn unpaged --mcp");
+        } finally {
+          await bridge.shutdown();
         }
       });
     } finally {
