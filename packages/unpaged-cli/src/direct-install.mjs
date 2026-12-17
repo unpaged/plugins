@@ -705,6 +705,19 @@ function extractLeadingJsoncComments(rawText) {
   return headerLines.length > 0 ? `${headerLines.join(eol)}${eol}` : "";
 }
 
+function hasBodyJsoncOnlySyntax(rawText, leadingComments) {
+  const withoutBom = String(rawText ?? "").replace(/^\uFEFF/, "");
+  const body = leadingComments && withoutBom.startsWith(leadingComments)
+    ? withoutBom.slice(leadingComments.length)
+    : withoutBom;
+  try {
+    JSON.parse(body);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 async function readJsoncObject(filePath, label) {
   let raw;
   try {
@@ -722,7 +735,12 @@ async function readJsoncObject(filePath, label) {
   if (!isPlainObject(parsed)) {
     throw new Error(`Cannot update ${label} (${filePath}): expected a JSON object`);
   }
-  return { data: parsed, leadingComments: extractLeadingJsoncComments(raw) };
+  const leadingComments = extractLeadingJsoncComments(raw);
+  return {
+    data: parsed,
+    leadingComments,
+    hasBodyCommentsOrTrailingCommas: hasBodyJsoncOnlySyntax(raw, leadingComments),
+  };
 }
 
 function computeSubtreeSha256(archive, subtreePrefix) {
@@ -1826,6 +1844,37 @@ export async function installCopilotDirect({
     }
   }
 
+  const existingPrimary = Array.isArray(existingConfig?.installedPlugins)
+    ? existingConfig.installedPlugins.find(isUnpagedCopilotEntry)
+    : null;
+  const existingLegacy = Array.isArray(existingConfig?.installed_plugins)
+    ? existingConfig.installed_plugins.find(isUnpagedCopilotEntry)
+    : null;
+  const existingEntry = existingPrimary ?? existingLegacy ?? null;
+
+  // Keep config.json and settings.json enablement flags independent so
+  // re-enabling in one file is never reverted by a stale false in the other.
+  const entryEnabled = existingEntry ? existingEntry.enabled !== false : true;
+  const existingSettingsFlag = existingSettings?.enabledPlugins?.["unpaged@unpaged"];
+  const settingsEnabled =
+    typeof existingSettingsFlag === "boolean" ? existingSettingsFlag : entryEnabled;
+  const wasDisabled = !entryEnabled || !settingsEnabled;
+
+  const existingMarketplace = existingSettings?.extraKnownMarketplaces?.unpaged;
+  const settingsAlreadyMatch =
+    Boolean(existingSettings) &&
+    isPlainObject(existingMarketplace) &&
+    isPlainObject(existingMarketplace.source) &&
+    existingMarketplace.source.source === "github" &&
+    existingMarketplace.source.repo === UNPAGED_MARKETPLACE_REPO &&
+    existingSettingsFlag === settingsEnabled;
+
+  if (!settingsAlreadyMatch && existingSettingsFile?.hasBodyCommentsOrTrailingCommas) {
+    throw new Error(
+      `Cannot update Copilot settings.json (${settingsPath}): file contains inline comments or trailing commas outside the leading header; remove them or add extraKnownMarketplaces.unpaged and enabledPlugins["unpaged@unpaged"] manually`,
+    );
+  }
+
   const archive = await getArchive();
   const manifest = archive.readJsonFile("plugins/unpaged/.claude-plugin/plugin.json");
   const version = normalizePluginVersion(manifest?.version);
@@ -1840,17 +1889,6 @@ export async function installCopilotDirect({
   const nowIso = new Date(now()).toISOString();
   const sourceSha = computeSubtreeSha256(archive, "plugins/unpaged");
 
-  const existingPrimary = Array.isArray(existingConfig?.installedPlugins)
-    ? existingConfig.installedPlugins.find(isUnpagedCopilotEntry)
-    : null;
-  const existingLegacy = Array.isArray(existingConfig?.installed_plugins)
-    ? existingConfig.installed_plugins.find(isUnpagedCopilotEntry)
-    : null;
-  const existingEntry = existingPrimary ?? existingLegacy ?? null;
-
-  const wasDisabled =
-    existingSettings?.enabledPlugins?.["unpaged@unpaged"] === false ||
-    existingEntry?.enabled === false;
   const installedAt =
     typeof existingEntry?.installed_at === "string" && existingEntry.installed_at.trim()
       ? existingEntry.installed_at
@@ -1864,7 +1902,7 @@ export async function installCopilotDirect({
     installed_at: installedAt,
     cache_path: pluginDir,
     source_sha: sourceSha,
-    enabled: !wasDisabled,
+    enabled: entryEnabled,
   };
 
   const nextConfig = {
@@ -1875,34 +1913,36 @@ export async function installCopilotDirect({
       : {}),
   };
 
-  const nextSettings = {
-    ...(existingSettings ?? {}),
-    extraKnownMarketplaces: {
-      ...(existingSettings?.extraKnownMarketplaces ?? {}),
-      unpaged: {
-        source: {
-          source: "github",
-          repo: UNPAGED_MARKETPLACE_REPO,
-        },
-      },
-    },
-    enabledPlugins: {
-      ...(existingSettings?.enabledPlugins ?? {}),
-      "unpaged@unpaged": !wasDisabled,
-    },
-  };
-
   const configPrefix = existingConfigFile?.leadingComments ?? "";
-  const settingsPrefix = existingSettingsFile?.leadingComments ?? "";
 
   await writeFileAtomic(configPath, `${configPrefix}${JSON.stringify(nextConfig, null, 2)}\n`, {
     platform,
     defaultMode: 0o600,
   });
-  await writeFileAtomic(settingsPath, `${settingsPrefix}${JSON.stringify(nextSettings, null, 2)}\n`, {
-    platform,
-    defaultMode: 0o600,
-  });
+
+  if (!settingsAlreadyMatch) {
+    const nextSettings = {
+      ...(existingSettings ?? {}),
+      extraKnownMarketplaces: {
+        ...(existingSettings?.extraKnownMarketplaces ?? {}),
+        unpaged: {
+          source: {
+            source: "github",
+            repo: UNPAGED_MARKETPLACE_REPO,
+          },
+        },
+      },
+      enabledPlugins: {
+        ...(existingSettings?.enabledPlugins ?? {}),
+        "unpaged@unpaged": settingsEnabled,
+      },
+    };
+    const settingsPrefix = existingSettingsFile?.leadingComments ?? "";
+    await writeFileAtomic(settingsPath, `${settingsPrefix}${JSON.stringify(nextSettings, null, 2)}\n`, {
+      platform,
+      defaultMode: 0o600,
+    });
+  }
 
   return {
     version,
