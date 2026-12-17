@@ -18,9 +18,11 @@ import {
   inspectAntigravityDisk,
   inspectClaudeDisk,
   inspectCodexDisk,
+  inspectCopilotDisk,
   installAntigravityDirect,
   installClaudeDirect,
   installCodexDirect,
+  installCopilotDirect,
 } from "./direct-install.mjs";
 
 export const UNPAGED_MARKETPLACE_REPO = "unpaged/plugins";
@@ -89,6 +91,7 @@ export const AGENT_SPECS = Object.freeze({
         paths.push(
           joinPath(roaming, "Claude"),
           joinPath(local, "AnthropicClaude"),
+          joinPath(local, "Programs", "Claude"),
           joinPath(local, "Microsoft", "WindowsApps", "Claude.exe"),
         );
       } else {
@@ -150,6 +153,8 @@ export const AGENT_SPECS = Object.freeze({
           joinPath(home, "Applications", "Antigravity.app"),
           "/Applications/Antigravity IDE.app",
           joinPath(home, "Applications", "Antigravity IDE.app"),
+          joinPath(home, "Library", "Application Support", "Antigravity"),
+          joinPath(home, "Library", "Application Support", "Antigravity IDE"),
         );
       } else if (platform === "win32") {
         const local = getLocalAppData(home, env, joinPath);
@@ -204,6 +209,9 @@ export const AGENT_SPECS = Object.freeze({
           "/Applications/Codex.app",
           joinPath(home, "Applications", "Codex.app"),
           "/Applications/ChatGPT.app/Contents/Resources/codex-cli",
+          joinPath(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli"),
+          joinPath(home, "Library", "Application Support", "Codex"),
+          joinPath(home, "Library", "Application Support", "com.openai.codex"),
         );
       } else if (platform === "win32") {
         const local = getLocalAppData(home, env, joinPath);
@@ -265,7 +273,7 @@ export const AGENT_SPECS = Object.freeze({
     directInstall: ({ homeDir, env, platform, getArchive }) =>
       installCodexDirect({ homeDir, env, platform, getArchive }),
     postInstallNote:
-      'Codex: run "codex", open "/hooks", and approve the Unpaged SessionStart hook once.',
+      'Codex: open Settings -> Hooks -> From Plugins -> Unpaged for Codex and click Trust (or run "codex" and open "/hooks").',
   },
   copilot: {
     id: "copilot",
@@ -273,6 +281,37 @@ export const AGENT_SPECS = Object.freeze({
     aliases: ["copilot", "github-copilot"],
     binary: "copilot",
     extraDirs: (home, joinPath) => [joinPath(home, ".local", "bin")],
+    presencePaths: (home, env, platform, joinPath) => {
+      const copilotHome = getEnvVar(env, "COPILOT_HOME").trim() || joinPath(home, ".copilot");
+      const paths = [copilotHome];
+      if (platform === "darwin") {
+        paths.push(
+          "/Applications/GitHub Copilot.app",
+          joinPath(home, "Applications", "GitHub Copilot.app"),
+          joinPath(home, "Library", "Application Support", "com.github.githubapp"),
+        );
+      } else if (platform === "win32") {
+        const local = getLocalAppData(home, env, joinPath);
+        const roaming = getRoamingAppData(home, env, joinPath);
+        const programFiles = getProgramFiles(env);
+        paths.push(
+          joinPath(local, "Programs", "GitHub Copilot"),
+          joinPath(local, "GitHub Copilot"),
+          joinPath(roaming, "GitHub Copilot"),
+          joinPath(local, "com.github.githubapp"),
+          joinPath(roaming, "com.github.githubapp"),
+          joinPath(programFiles, "GitHub Copilot"),
+        );
+      } else {
+        paths.push(
+          joinPath(getXdgConfigHome(home, env, joinPath), "GitHub Copilot"),
+          joinPath(getXdgConfigHome(home, env, joinPath), "copilot"),
+          joinPath(getXdgDataHome(home, env, joinPath), "copilot"),
+          "/opt/GitHub Copilot",
+        );
+      }
+      return paths;
+    },
     pluginName: "unpaged",
     installSteps: [
       {
@@ -303,6 +342,9 @@ export const AGENT_SPECS = Object.freeze({
       if (!match) return { installed: false, version: null };
       return { installed: true, version: match[1] ?? null };
     },
+    inspectDisk: ({ homeDir, env }) => inspectCopilotDisk({ homeDir, env }),
+    directInstall: ({ homeDir, env, platform, getArchive, now }) =>
+      installCopilotDirect({ homeDir, env, platform, getArchive, now }),
   },
 });
 
@@ -455,46 +497,48 @@ export async function findBundledBinary(
         : platform === "win32"
           ? joinPath(getRoamingAppData(homeDir, env, joinPath), "Claude")
           : joinPath(getXdgConfigHome(homeDir, env, joinPath), "Claude");
-    const claudeCodeDir = joinPath(claudeAppData, "claude-code");
+    for (const bundleSubdir of ["claude-code", "claude-code-fixed"]) {
+      const claudeCodeDir = joinPath(claudeAppData, bundleSubdir);
 
-    let versionEntries;
-    try {
-      versionEntries = await readdirImpl(claudeCodeDir, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-
-    const versionDirs = versionEntries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort(compareVersionNamesDesc);
-
-    for (const ver of versionDirs) {
-      const verDir = joinPath(claudeCodeDir, ver);
+      let versionEntries;
       try {
-        const children = await readdirImpl(verDir, { withFileTypes: true });
-        const subDirs = children
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => entry.name)
-          .sort();
-        for (const sub of subDirs) {
-          const nestedCandidate =
-            platform === "darwin"
-              ? joinPath(verDir, sub, "claude.app", "Contents", "MacOS", "claude")
-              : platform === "win32"
-                ? joinPath(verDir, sub, "claude.exe")
-                : joinPath(verDir, sub, "claude");
-          if (await isExecutable(nestedCandidate, platform)) {
-            return nestedCandidate;
-          }
-        }
+        versionEntries = await readdirImpl(claudeCodeDir, { withFileTypes: true });
       } catch {
-        // Check direct binary below if reading subdirectories failed.
+        continue;
       }
 
-      const directCandidate = joinPath(verDir, platform === "win32" ? "claude.exe" : "claude");
-      if (await isExecutable(directCandidate, platform)) {
-        return directCandidate;
+      const versionDirs = versionEntries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort(compareVersionNamesDesc);
+
+      for (const ver of versionDirs) {
+        const verDir = joinPath(claudeCodeDir, ver);
+        try {
+          const children = await readdirImpl(verDir, { withFileTypes: true });
+          const subDirs = children
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name)
+            .sort();
+          for (const sub of subDirs) {
+            const nestedCandidate =
+              platform === "darwin"
+                ? joinPath(verDir, sub, "claude.app", "Contents", "MacOS", "claude")
+                : platform === "win32"
+                  ? joinPath(verDir, sub, "claude.exe")
+                  : joinPath(verDir, sub, "claude");
+            if (await isExecutable(nestedCandidate, platform)) {
+              return nestedCandidate;
+            }
+          }
+        } catch {
+          // Check direct binary below if reading subdirectories failed.
+        }
+
+        const directCandidate = joinPath(verDir, platform === "win32" ? "claude.exe" : "claude");
+        if (await isExecutable(directCandidate, platform)) {
+          return directCandidate;
+        }
       }
     }
     return null;
@@ -509,8 +553,10 @@ export async function findBundledBinary(
     if (platform === "darwin") {
       candidates.push(
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
         "/Applications/ChatGPT.app/Contents/Resources/codex",
         "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
         "/Applications/Codex.app/Contents/Resources/codex",
         joinPath(
           homeDir,
@@ -525,11 +571,35 @@ export async function findBundledBinary(
         joinPath(
           homeDir,
           "Applications",
+          "ChatGPT.app",
+          "Contents",
+          "Resources",
+          "codex-cli",
+          "CodexCLI.app",
+          "Contents",
+          "MacOS",
+          "codex",
+        ),
+        joinPath(
+          homeDir,
+          "Applications",
           "Codex.app",
           "Contents",
           "Resources",
           "codex-cli",
           "bin",
+          "codex",
+        ),
+        joinPath(
+          homeDir,
+          "Applications",
+          "Codex.app",
+          "Contents",
+          "Resources",
+          "codex-cli",
+          "CodexCLI.app",
+          "Contents",
+          "MacOS",
           "codex",
         ),
         joinPath(homeDir, "Applications", "Codex.app", "Contents", "Resources", "codex"),
@@ -614,8 +684,12 @@ export async function detectAgents({
         extraDirs: spec.extraDirs(homeDir, joinPath, platform),
         ...(spec.isValidBinary ? { isValidBinary: spec.isValidBinary } : {}),
       });
+      let binarySource = binaryPath ? "path" : null;
       if (!binaryPath && typeof findBundledBinaryImpl === "function") {
         binaryPath = await findBundledBinaryImpl(id, { homeDir, env, platform });
+        if (binaryPath) {
+          binarySource = "bundled";
+        }
       }
 
       const support = spec.checkSupport ? spec.checkSupport({ platform, nodeMajor }) : { supported: true };
@@ -633,6 +707,10 @@ export async function detectAgents({
             const parsed = spec.parseInstalled(inspected.stdout);
             installed = parsed.installed;
             version = parsed.version;
+          } else if (binarySource === "bundled" && spec.inspectDisk) {
+            const diskInspected = await spec.inspectDisk({ homeDir, env, platform });
+            installed = diskInspected.installed;
+            version = diskInspected.version;
           }
         }
 
@@ -641,6 +719,7 @@ export async function detectAgents({
           label: spec.label,
           detected: true,
           installMode: "cli",
+          binarySource,
           supported: support.supported,
           unsupportedReason: support.supported ? null : support.reason,
           binaryPath,
@@ -683,6 +762,7 @@ export async function detectAgents({
             label: spec.label,
             detected: true,
             installMode: "direct",
+            binarySource: null,
             supported: effectiveSupport.supported,
             unsupportedReason: effectiveSupport.supported ? null : effectiveSupport.reason,
             binaryPath: null,
@@ -698,6 +778,7 @@ export async function detectAgents({
         label: spec.label,
         detected: false,
         installMode: null,
+        binarySource: null,
         supported: true,
         unsupportedReason: null,
         binaryPath: null,
@@ -748,42 +829,7 @@ export async function applyAgentAction(
 
   const effectiveAction = action === "update" || agentInfo.installed ? "update" : "install";
 
-  if (agentInfo.binaryPath) {
-    const steps = effectiveAction === "update" ? spec.updateSteps : spec.installSteps;
-
-    for (const step of steps) {
-      let res = await runCommand(agentInfo.binaryPath, step.args, { env, platform });
-      if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
-        continue;
-      }
-      if (!res.ok && step.fallbackArgs) {
-        res = await runCommand(agentInfo.binaryPath, step.fallbackArgs, { env, platform });
-        if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
-          continue;
-        }
-      }
-      if (!res.ok) {
-        return {
-          id: agentInfo.id,
-          label: agentInfo.label,
-          action: effectiveAction,
-          ok: false,
-          step: step.label,
-          error: summarizeFailure(res),
-        };
-      }
-    }
-
-    return {
-      id: agentInfo.id,
-      label: agentInfo.label,
-      action: effectiveAction,
-      ok: true,
-      postInstallNote: spec.postInstallNote ?? null,
-    };
-  }
-
-  if (spec.directInstall && (agentInfo.installMode === "direct" || agentInfo.detected)) {
+  const runDirectInstall = async () => {
     const archiveGetter = getArchive ?? createArchiveCache(() => fetchPluginsArchive({ fetchImpl }));
     try {
       const outcome = await spec.directInstall({
@@ -810,6 +856,65 @@ export async function applyAgentAction(
         error: error?.message || "Direct plugin installation failed",
       };
     }
+  };
+
+  if (agentInfo.binaryPath) {
+    const steps = effectiveAction === "update" ? spec.updateSteps : spec.installSteps;
+    let cliFailure = null;
+
+    for (const step of steps) {
+      let res = await runCommand(agentInfo.binaryPath, step.args, { env, platform });
+      if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
+        continue;
+      }
+      if (!res.ok && step.fallbackArgs) {
+        res = await runCommand(agentInfo.binaryPath, step.fallbackArgs, { env, platform });
+        if (!res.ok && step.allowAlreadyPresent && looksLikeAlreadyPresent(`${res.stderr}\n${res.stdout}`)) {
+          continue;
+        }
+      }
+      if (!res.ok) {
+        cliFailure = {
+          id: agentInfo.id,
+          label: agentInfo.label,
+          action: effectiveAction,
+          ok: false,
+          step: step.label,
+          error: summarizeFailure(res),
+        };
+        break;
+      }
+    }
+
+    if (!cliFailure) {
+      return {
+        id: agentInfo.id,
+        label: agentInfo.label,
+        action: effectiveAction,
+        ok: true,
+        postInstallNote: spec.postInstallNote ?? null,
+      };
+    }
+
+    // When a desktop-bundled CLI binary (not a user-installed CLI on PATH)
+    // fails — for example because git is absent or the bundled binary cannot
+    // run standalone — fall back seamlessly to direct disk installation.
+    if (agentInfo.binarySource === "bundled" && spec.directInstall) {
+      const directResult = await runDirectInstall();
+      if (directResult.ok) {
+        return directResult;
+      }
+      return {
+        ...directResult,
+        error: `${cliFailure.error}; direct install fallback failed: ${directResult.error}`,
+      };
+    }
+
+    return cliFailure;
+  }
+
+  if (spec.directInstall && (agentInfo.installMode === "direct" || agentInfo.detected)) {
+    return runDirectInstall();
   }
 
   return { id: agentInfo.id, label: agentInfo.label, ok: false, error: "CLI binary not found" };

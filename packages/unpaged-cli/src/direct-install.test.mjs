@@ -10,10 +10,13 @@ import {
   inspectAntigravityDisk,
   inspectClaudeDisk,
   inspectCodexDisk,
+  inspectCopilotDisk,
   installAntigravityDirect,
   installClaudeDirect,
   installCodexDirect,
+  installCopilotDirect,
   parseCodexConfigState,
+  parseJsonc,
   parseTarArchive,
   replaceDirectorySafely,
   upsertCodexConfigToml,
@@ -576,6 +579,8 @@ describe("Codex TOML editor, direct install, and disk inspection", () => {
       const tomlAfter = await readFile(join(codexHome, "config.toml"), "utf8");
       assert.match(tomlAfter, /enabled = false/);
       assert.doesNotMatch(tomlAfter, /enabled = true/);
+      // Older sibling version cache should have been pruned on update.
+      await assert.rejects(() => lstat(join(codexHome, "plugins", "cache", "unpaged", "unpaged-codex", "0.9.0")));
     });
   });
 
@@ -628,6 +633,326 @@ describe("Codex TOML editor, direct install, and disk inspection", () => {
       assert.equal(updatedSettings.enabledPlugins["unpaged@unpaged"], true);
 
       assert.equal(await readFile(danglingTarget, "utf8"), "written-via-dangling-link\n");
+    });
+  });
+});
+
+describe("GitHub Copilot JSONC handling, direct install, and disk inspection", () => {
+  it("parses JSONC with comments, URLs inside strings, and trailing commas while failing closed on malformed input", () => {
+    const parsed = parseJsonc(
+      [
+        "// User settings belong in settings.json.",
+        "// Managed automatically.",
+        "{",
+        '  "url": "https://unpaged.io//keep/*not-a-comment*/",',
+        "  /* block comment */",
+        '  "items": [1, 2,],',
+        "}",
+      ].join("\n"),
+    );
+    assert.deepEqual(parsed, {
+      url: "https://unpaged.io//keep/*not-a-comment*/",
+      items: [1, 2],
+    });
+    assert.throws(() => parseJsonc('{"a": 1 /* unterminated'), /unterminated block comment/);
+    assert.throws(() => parseJsonc('{"a": 1/*split*/2}'));
+  });
+
+  it("installs and updates Copilot directly, preserving JSONC comments, other plugins, disabled state, legacy installed_plugins, and COPILOT_HOME", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = join(dir, "home");
+      const copilotHome = join(dir, "custom-copilot");
+      const env = { COPILOT_HOME: copilotHome };
+      await mkdir(copilotHome, { recursive: true });
+
+      const header = [
+        "// User settings belong in settings.json.",
+        "// This file is managed automatically.",
+      ].join("\n");
+      await writeFile(
+        join(copilotHome, "config.json"),
+        `${header}\n${JSON.stringify(
+          {
+            firstLaunchAt: "2026-07-29T16:56:48.858Z",
+            trustedFolders: ["/repo/a"],
+            installedPlugins: [
+              {
+                name: "paddle",
+                marketplace: "claude-community",
+                installed_at: "2026-11-02T20:22:30.304Z",
+                enabled: false,
+                cache_path: "/tmp/paddle",
+              },
+              {
+                name: "unpaged",
+                marketplace: "unpaged",
+                version: "1.14.0",
+                installed_at: "2026-11-11T21:03:07.000Z",
+                cache_path: join(copilotHome, "installed-plugins", "unpaged", "unpaged"),
+                enabled: true,
+              },
+            ],
+            installed_plugins: [
+              {
+                name: "unpaged",
+                marketplace: "unpaged",
+                version: "1.14.0",
+                installed_at: "2026-11-11T21:03:07.000Z",
+                cache_path: join(copilotHome, "installed-plugins", "unpaged", "unpaged"),
+                enabled: true,
+              },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      await writeFile(
+        join(copilotHome, "settings.json"),
+        JSON.stringify(
+          {
+            autoTier: "intelligence",
+            extraKnownMarketplaces: {
+              other: { source: { source: "github", repo: "org/other" } },
+            },
+            enabledPlugins: { "other@other": true },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      // Before files are extracted, disk inspection reports not installed because cache_path does not exist.
+      assert.deepEqual(await inspectCopilotDisk({ homeDir, env }), { installed: false, version: null });
+
+      const archiveV1 = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.27.1" })));
+      const fixedNow = () => Date.parse("2026-12-17T12:00:00.000Z");
+      const res = await installCopilotDirect({
+        homeDir,
+        env,
+        getArchive: async () => archiveV1,
+        now: fixedNow,
+      });
+      assert.equal(res.version, "1.27.1");
+      assert.equal(res.postInstallNote, null);
+
+      assert.deepEqual(await inspectCopilotDisk({ homeDir, env }), { installed: true, version: "1.27.1" });
+
+      const rawConfig = await readFile(join(copilotHome, "config.json"), "utf8");
+      assert.ok(rawConfig.startsWith(`${header}\n`), "preserves leading JSONC comments in config.json");
+      const config = parseJsonc(rawConfig);
+      assert.equal(config.firstLaunchAt, "2026-07-29T16:56:48.858Z");
+      assert.deepEqual(config.trustedFolders, ["/repo/a"]);
+      assert.equal(config.installedPlugins.length, 2);
+      assert.equal(config.installedPlugins[0].name, "paddle");
+      const unpagedEntry = config.installedPlugins[1];
+      assert.equal(unpagedEntry.name, "unpaged");
+      assert.equal(unpagedEntry.marketplace, "unpaged");
+      assert.equal(unpagedEntry.version, "1.27.1");
+      assert.equal(unpagedEntry.installed_at, "2026-11-11T21:03:07.000Z");
+      assert.equal(unpagedEntry.cache_path, join(copilotHome, "installed-plugins", "unpaged", "unpaged"));
+      assert.match(unpagedEntry.source_sha, /^[0-9a-f]{64}$/);
+      assert.equal(unpagedEntry.enabled, true);
+      assert.equal(config.installed_plugins[0].version, "1.27.1");
+
+      const settings = JSON.parse(await readFile(join(copilotHome, "settings.json"), "utf8"));
+      assert.equal(settings.autoTier, "intelligence");
+      assert.equal(settings.extraKnownMarketplaces.other.source.repo, "org/other");
+      assert.equal(settings.extraKnownMarketplaces.unpaged.source.repo, "unpaged/plugins");
+      assert.equal(settings.enabledPlugins["other@other"], true);
+      assert.equal(settings.enabledPlugins["unpaged@unpaged"], true);
+
+      // Explicit user disable in settings.json is preserved independently across updates and re-enabling sticks.
+      settings.enabledPlugins["unpaged@unpaged"] = false;
+      await writeFile(join(copilotHome, "settings.json"), JSON.stringify(settings, null, 2), "utf8");
+      const archiveV2 = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.28.0" })));
+      const disabledSettingsRes = await installCopilotDirect({
+        homeDir,
+        env,
+        getArchive: async () => archiveV2,
+        now: fixedNow,
+      });
+      assert.equal(disabledSettingsRes.version, "1.28.0");
+      assert.match(disabledSettingsRes.postInstallNote, /currently disabled/);
+      const cfgAfterSettingsDisable = parseJsonc(await readFile(join(copilotHome, "config.json"), "utf8"));
+      const unpagedAfterSettingsDisable = cfgAfterSettingsDisable.installedPlugins.find((p) => p.name === "unpaged");
+      assert.equal(unpagedAfterSettingsDisable.enabled, true, "does not clobber independent config.json flag");
+      assert.equal(unpagedAfterSettingsDisable.version, "1.28.0");
+      assert.notEqual(unpagedAfterSettingsDisable.source_sha, unpagedEntry.source_sha);
+      const settingsAfterDisable = JSON.parse(await readFile(join(copilotHome, "settings.json"), "utf8"));
+      assert.equal(settingsAfterDisable.enabledPlugins["unpaged@unpaged"], false);
+
+      // Re-enabling only settings.json stays enabled on the next update.
+      settingsAfterDisable.enabledPlugins["unpaged@unpaged"] = true;
+      await writeFile(join(copilotHome, "settings.json"), JSON.stringify(settingsAfterDisable, null, 2), "utf8");
+      const reenabledSettingsRes = await installCopilotDirect({
+        homeDir,
+        env,
+        getArchive: async () => archiveV2,
+        now: fixedNow,
+      });
+      assert.equal(reenabledSettingsRes.postInstallNote, null);
+      assert.equal(
+        JSON.parse(await readFile(join(copilotHome, "settings.json"), "utf8")).enabledPlugins["unpaged@unpaged"],
+        true,
+      );
+
+      // Mirror case: disabling only config.json entry -> update -> re-enabling config.json entry stays enabled.
+      cfgAfterSettingsDisable.installedPlugins.find((p) => p.name === "unpaged").enabled = false;
+      await writeFile(
+        join(copilotHome, "config.json"),
+        `${header}\n${JSON.stringify(cfgAfterSettingsDisable, null, 2)}\n`,
+        "utf8",
+      );
+      const disabledConfigRes = await installCopilotDirect({
+        homeDir,
+        env,
+        getArchive: async () => archiveV2,
+        now: fixedNow,
+      });
+      assert.match(disabledConfigRes.postInstallNote, /currently disabled/);
+      assert.equal(
+        parseJsonc(await readFile(join(copilotHome, "config.json"), "utf8")).installedPlugins.find(
+          (p) => p.name === "unpaged",
+        ).enabled,
+        false,
+      );
+      assert.equal(
+        JSON.parse(await readFile(join(copilotHome, "settings.json"), "utf8")).enabledPlugins["unpaged@unpaged"],
+        true,
+      );
+
+      const cfgToReenable = parseJsonc(await readFile(join(copilotHome, "config.json"), "utf8"));
+      cfgToReenable.installedPlugins.find((p) => p.name === "unpaged").enabled = true;
+      await writeFile(
+        join(copilotHome, "config.json"),
+        `${header}\n${JSON.stringify(cfgToReenable, null, 2)}\n`,
+        "utf8",
+      );
+      const reenabledConfigRes = await installCopilotDirect({
+        homeDir,
+        env,
+        getArchive: async () => archiveV2,
+        now: fixedNow,
+      });
+      assert.equal(reenabledConfigRes.postInstallNote, null);
+      assert.equal(
+        parseJsonc(await readFile(join(copilotHome, "config.json"), "utf8")).installedPlugins.find(
+          (p) => p.name === "unpaged",
+        ).enabled,
+        true,
+      );
+    });
+  });
+
+  it("preserves user comments in settings.json when already configured and fails closed before extraction if comments block an update", async () => {
+    await withTempDir(async (dir) => {
+      const archive = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.27.1" })));
+
+      // Already configured settings.json with inline JSONC comments is skipped untouched on update.
+      const configuredHome = join(dir, "configured");
+      await mkdir(join(configuredHome, ".copilot"), { recursive: true });
+      const commentedSettings = [
+        "{",
+        "  // keep this pinned during evaluation",
+        '  "autoTier": "intelligence", /* team default */',
+        '  "extraKnownMarketplaces": {',
+        '    "unpaged": { "source": { "source": "github", "repo": "unpaged/plugins" } },',
+        "  },",
+        '  "enabledPlugins": { "unpaged@unpaged": true },',
+        "}",
+        "",
+      ].join("\n");
+      const configuredSettingsPath = join(configuredHome, ".copilot", "settings.json");
+      await writeFile(configuredSettingsPath, commentedSettings, "utf8");
+
+      const res = await installCopilotDirect({
+        homeDir: configuredHome,
+        getArchive: async () => archive,
+        now: () => Date.parse("2026-12-17T12:00:00.000Z"),
+      });
+      assert.equal(res.version, "1.27.1");
+      assert.equal(await readFile(configuredSettingsPath, "utf8"), commentedSettings);
+
+      // Unconfigured settings.json with inline body comments fails closed before extracting files.
+      const unconfiguredHome = join(dir, "unconfigured");
+      await mkdir(join(unconfiguredHome, ".copilot"), { recursive: true });
+      const unconfiguredCommented = '{\n  // user preference\n  "autoTier": "intelligence"\n}\n';
+      const unconfiguredSettingsPath = join(unconfiguredHome, ".copilot", "settings.json");
+      await writeFile(unconfiguredSettingsPath, unconfiguredCommented, "utf8");
+
+      await assert.rejects(
+        () => installCopilotDirect({ homeDir: unconfiguredHome, getArchive: async () => archive }),
+        /Cannot update Copilot settings\.json.*inline comments or trailing commas/,
+      );
+      assert.equal(await readFile(unconfiguredSettingsPath, "utf8"), unconfiguredCommented);
+      await assert.rejects(() =>
+        lstat(join(unconfiguredHome, ".copilot", "installed-plugins", "unpaged", "unpaged")),
+      );
+    });
+  });
+
+  it("installs fresh Copilot config and settings when absent and fails closed on corrupt config.json", async () => {
+    await withTempDir(async (homeDir) => {
+      const archive = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.27.1" })));
+      const res = await installCopilotDirect({
+        homeDir,
+        getArchive: async () => archive,
+        now: () => Date.parse("2026-12-17T12:00:00.000Z"),
+      });
+      assert.equal(res.version, "1.27.1");
+      assert.deepEqual(await inspectCopilotDisk({ homeDir }), { installed: true, version: "1.27.1" });
+
+      const corruptHome = join(homeDir, "corrupt");
+      await mkdir(join(corruptHome, ".copilot"), { recursive: true });
+      await writeFile(join(corruptHome, ".copilot", "config.json"), "{not valid", "utf8");
+      await assert.rejects(
+        () => installCopilotDirect({ homeDir: corruptHome, getArchive: async () => archive }),
+        /invalid JSON/,
+      );
+      await assert.rejects(() => lstat(join(corruptHome, ".copilot", "installed-plugins", "unpaged", "unpaged")));
+    });
+  });
+
+  it("follows symlinked Copilot config.json and settings.json without replacing symlinks", async (t) => {
+    await withTempDir(async (dir) => {
+      const dotfilesDir = join(dir, "dotfiles");
+      const copilotHome = join(dir, "copilot-home");
+      await mkdir(dotfilesDir, { recursive: true });
+      await mkdir(copilotHome, { recursive: true });
+
+      const realConfig = join(dotfilesDir, "config.json");
+      const realSettings = join(dotfilesDir, "settings.json");
+      await writeFile(realConfig, "// managed\n{}\n", "utf8");
+      await writeFile(realSettings, JSON.stringify({ autoTier: "intelligence" }, null, 2), "utf8");
+
+      const linkedConfig = join(copilotHome, "config.json");
+      const linkedSettings = join(copilotHome, "settings.json");
+
+      try {
+        await symlink(realConfig, linkedConfig);
+        await symlink(realSettings, linkedSettings);
+      } catch (error) {
+        if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES")) {
+          t.skip("Windows symlink creation requires Developer Mode or Administrator privilege");
+          return;
+        }
+        throw error;
+      }
+
+      const archive = parseTarArchive(buildTarBuffer(makeStandardPluginEntries({ claudeVersion: "1.27.1" })));
+      await installCopilotDirect({ homeDir: dir, env: { COPILOT_HOME: copilotHome }, getArchive: async () => archive });
+
+      assert.equal((await lstat(linkedConfig)).isSymbolicLink(), true);
+      assert.equal((await lstat(linkedSettings)).isSymbolicLink(), true);
+      const updatedConfigRaw = await readFile(realConfig, "utf8");
+      assert.ok(updatedConfigRaw.startsWith("// managed\n"));
+      assert.equal(parseJsonc(updatedConfigRaw).installedPlugins[0].version, "1.27.1");
+      const updatedSettings = JSON.parse(await readFile(realSettings, "utf8"));
+      assert.equal(updatedSettings.autoTier, "intelligence");
+      assert.equal(updatedSettings.enabledPlugins["unpaged@unpaged"], true);
     });
   });
 });

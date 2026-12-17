@@ -129,6 +129,17 @@ describe("agents parsing and discovery", () => {
       isExecutable: async (p) => p === "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     });
     assert.equal(codexDarwin, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+
+    const codexAppBundle = await findBundledBinary("codex", {
+      homeDir: "/Users/t",
+      platform: "darwin",
+      isExecutable: async (p) =>
+        p === "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    });
+    assert.equal(
+      codexAppBundle,
+      "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    );
   });
 
   it("detects installed plugins and marks Codex unsupported on Windows or Node < 24", async () => {
@@ -195,7 +206,7 @@ describe("agents parsing and discovery", () => {
     assert.equal(codex.version, "0.15.0");
   });
 
-  it("detects Antigravity, Claude, and Codex in direct mode only when desktop app or config folder exists", async () => {
+  it("detects Antigravity, Claude, Codex, and Copilot in direct mode only when desktop app or config folder exists", async () => {
     const tmpHome = await mkdtemp(join(tmpdir(), "unpaged-detect-direct-"));
     try {
       await mkdir(join(tmpHome, ".gemini", "config", "plugins", "unpaged"), { recursive: true });
@@ -208,6 +219,7 @@ describe("agents parsing and discovery", () => {
         "C:\\Users\\t\\AppData\\Local\\Programs\\Antigravity",
         "C:\\Users\\t\\AppData\\Local\\Microsoft\\WindowsApps\\Claude.exe",
         "C:\\Users\\t\\.codex",
+        "C:\\Users\\t\\AppData\\Local\\Programs\\GitHub Copilot",
       ]);
 
       const winAgents = await detectAgents({
@@ -236,7 +248,24 @@ describe("agents parsing and discovery", () => {
       assert.equal(winById.codex.installMode, "direct");
       assert.equal(winById.codex.supported, false);
 
-      assert.equal(winById.copilot.detected, false);
+      assert.equal(winById.copilot.detected, true);
+      assert.equal(winById.copilot.installMode, "direct");
+      assert.equal(winById.copilot.supported, true);
+      assert.equal(winById.copilot.installed, false);
+
+      // macOS GitHub Copilot.app detected without CLI.
+      const macCopilotAgents = await detectAgents({
+        platform: "darwin",
+        nodeMajor: 24,
+        homeDir: tmpHome,
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async () => null,
+        pathExistsImpl: async (p) => p === "/Applications/GitHub Copilot.app",
+      });
+      const macCopilot = macCopilotAgents.find((a) => a.id === "copilot");
+      assert.equal(macCopilot.detected, true);
+      assert.equal(macCopilot.installMode, "direct");
+      assert.equal(macCopilot.supported, true);
 
       // Nothing present -> nothing detected.
       const noneAgents = await detectAgents({
@@ -406,6 +435,50 @@ describe("applyAgentAction", () => {
       assert.equal(failingDirect.ok, false);
       assert.equal(failingDirect.step, "direct install");
       assert.match(failingDirect.error, /network down/);
+
+      // When a desktop-bundled CLI binary fails (e.g. git missing), applyAgentAction falls back to direct install.
+      const { tarBuf: claudeTar } = makeSimpleArchive({
+        name: "unpaged",
+        version: "1.27.1",
+        pathPrefix: "plugins/unpaged/.claude-plugin/plugin.json",
+      });
+      const claudeArchive = parseTarArchive(claudeTar);
+      const bundledFallbackRes = await applyAgentAction(
+        {
+          id: "claude",
+          label: "Claude Code",
+          detected: true,
+          installMode: "cli",
+          binarySource: "bundled",
+          supported: true,
+          binaryPath: "/Applications/Claude.app/bundled/claude",
+          installed: false,
+        },
+        "install",
+        {
+          homeDir: tmpHome,
+          runCommand: async () => ({ ok: false, code: 1, stdout: "", stderr: "git: command not found" }),
+          getArchive: async () => claudeArchive,
+        },
+      );
+      assert.equal(bundledFallbackRes.ok, true);
+      assert.equal(bundledFallbackRes.action, "install");
+
+      // When a desktop-bundled CLI fails to inspect, detectAgents falls back to disk inspection.
+      const bundledDetect = await detectAgents({
+        platform: "darwin",
+        nodeMajor: 24,
+        homeDir: tmpHome,
+        findBinaryImpl: async () => null,
+        findBundledBinaryImpl: async (id) => (id === "claude" ? "/Applications/Claude.app/bundled/claude" : null),
+        pathExistsImpl: async () => false,
+        runCommand: async () => ({ ok: false, code: 1, stdout: "", stderr: "failed" }),
+      });
+      const claudeBundled = bundledDetect.find((a) => a.id === "claude");
+      assert.equal(claudeBundled.detected, true);
+      assert.equal(claudeBundled.binarySource, "bundled");
+      assert.equal(claudeBundled.installed, true);
+      assert.equal(claudeBundled.version, "1.27.1");
     } finally {
       await rm(tmpHome, { recursive: true, force: true });
     }

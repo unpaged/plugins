@@ -2,6 +2,20 @@
 
 All notable changes to the Unpaged plugins. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Unprefixed versions refer to `plugins/unpaged/.claude-plugin/plugin.json`; Codex entries name their package and use `plugins/unpaged-codex/.codex-plugin/plugin.json`; Antigravity entries name their package and use `plugins/unpaged-antigravity/plugin.json`; CLI entries use `packages/unpaged-cli/package.json`.
 
+## [unpaged-cli 0.4.0] - 2026-12-17
+
+### Added
+
+- **Direct disk installation for GitHub Copilot without the `copilot` CLI (`packages/unpaged-cli`):**
+  - Detects GitHub Copilot desktop app installations and `~/.copilot` (`$COPILOT_HOME`) across macOS, Windows, and Linux when no `copilot` binary is on `PATH`.
+  - Extracts `plugins/unpaged` into `<copilotHome>/installed-plugins/unpaged/unpaged` and atomically updates `<copilotHome>/config.json` (JSONC-safe, preserving leading comments, existing plugins, `installed_at`, and explicit disabled state) and `<copilotHome>/settings.json` (`extraKnownMarketplaces.unpaged` and `enabledPlugins["unpaged@unpaged"]`), with full `status` and `update` support.
+
+### Fixed
+
+- **Resilient CLI-less desktop detection and bundled-CLI fallback across all four agents (`packages/unpaged-cli`):**
+  - Falls back to direct disk installation automatically when a desktop-bundled Claude or Codex CLI binary fails (for example when `git` is absent), and falls back to disk inspection when a bundled CLI's inspection call fails.
+  - Expands macOS and Windows desktop discovery for Claude, Codex (`CodexCLI.app`, `~/Library/Application Support/Codex`, `com.openai.codex`), and Antigravity (`~/Library/Application Support/Antigravity`), and prunes stale Codex cached version directories on direct updates.
+
 ## [1.27.1] - 2026-12-11
 
 ### Fixed

@@ -296,12 +296,15 @@ describe("runCli flows", () => {
       });
       assert.equal(code, 1);
       assert.match(io.getOut(), /Updated Unpaged plugin for Claude Code/);
-      assert.match(io.getErr(), /Skipped GitHub Copilot: CLI not found on PATH/);
+      assert.match(
+        io.getErr(),
+        /Skipped GitHub Copilot: not found \(no CLI, desktop app, or config folder detected\)\./,
+      );
     });
   });
 
-  it("installs, reports status, and updates Antigravity and Claude directly without CLIs while leaving unconfigured Codex untouched", async () => {
-    const buildTestTgz = ({ agyVersion, claudeVersion }) => {
+  it("installs, reports status, and updates Claude, Antigravity, Codex, and Copilot directly without CLIs while leaving unconfigured agents untouched", async () => {
+    const buildTestTgz = ({ agyVersion, claudeVersion, codexVersion }) => {
       const writeOctal = (buf, start, length, value) => {
         buf.write(value.toString(8).padStart(length - 1, "0"), start, length - 1, "ascii");
         buf[start + length - 1] = 0;
@@ -318,6 +321,10 @@ describe("runCli flows", () => {
         {
           path: "plugins-main/plugins/unpaged/README.md",
           content: "# Unpaged\n",
+        },
+        {
+          path: "plugins-main/plugins/unpaged-codex/.codex-plugin/plugin.json",
+          content: JSON.stringify({ name: "unpaged-codex", version: codexVersion }),
         },
       ];
       const blocks = [];
@@ -349,8 +356,9 @@ describe("runCli flows", () => {
     await withTempHome(async (homeDir) => {
       await mkdir(join(homeDir, ".gemini", "config"), { recursive: true });
       await mkdir(join(homeDir, ".claude"), { recursive: true });
+      await mkdir(join(homeDir, ".copilot"), { recursive: true });
 
-      let tgz = buildTestTgz({ agyVersion: "0.12.0", claudeVersion: "1.25.0" });
+      let tgz = buildTestTgz({ agyVersion: "0.12.0", claudeVersion: "1.25.0", codexVersion: "0.16.4" });
       let fetchCalls = 0;
       const fetchImpl = async () => {
         fetchCalls++;
@@ -378,6 +386,7 @@ describe("runCli flows", () => {
       assert.equal(fetchCalls, 1, "should share one downloaded archive across agents");
       assert.match(installIo.getOut(), /Installed Unpaged plugin for Claude Code/);
       assert.match(installIo.getOut(), /Installed Unpaged plugin for Antigravity/);
+      assert.match(installIo.getOut(), /Installed Unpaged plugin for GitHub Copilot/);
       await assert.rejects(() => lstat(join(homeDir, ".codex")));
 
       const statusIo = makeIo();
@@ -399,10 +408,31 @@ describe("runCli flows", () => {
       assert.equal(byId.claude.installed, true);
       assert.equal(byId.claude.version, "1.25.0");
       assert.equal(byId.codex.detected, false);
-      assert.equal(byId.copilot.detected, false);
+      assert.equal(byId.copilot.installMode, "direct");
+      assert.equal(byId.copilot.installed, true);
+      assert.equal(byId.copilot.version, "1.25.0");
 
-      // Update picks up newer version without re-logging in.
-      tgz = buildTestTgz({ agyVersion: "0.12.1", claudeVersion: "1.26.0" });
+      // Now add ~/.codex and verify install + update across all four agents without any CLI on PATH.
+      await mkdir(join(homeDir, ".codex"), { recursive: true });
+      tgz = buildTestTgz({ agyVersion: "0.12.1", claudeVersion: "1.26.0", codexVersion: "0.16.5" });
+      const allFourIo = makeIo();
+      const allFourCode = await runCli(["--yes"], {
+        stdout: allFourIo.stdout,
+        stderr: allFourIo.stderr,
+        homeDir,
+        env: { PATH: "" },
+        platform: "linux",
+        nodeMajor: 24,
+        loginImpl: async () => ({ auth: { accessToken: "t" }, browserOpened: true }),
+        fetchImpl,
+      });
+      assert.equal(allFourCode, 0);
+      assert.equal(fetchCalls, 2);
+      assert.match(allFourIo.getOut(), /Updated Unpaged plugin for Claude Code/);
+      assert.match(allFourIo.getOut(), /Updated Unpaged plugin for Antigravity/);
+      assert.match(allFourIo.getOut(), /Installed Unpaged plugin for Codex/);
+      assert.match(allFourIo.getOut(), /Updated Unpaged plugin for GitHub Copilot/);
+
       const updateIo = makeIo();
       const updateCode = await runCli(["update", "--yes"], {
         stdout: updateIo.stdout,
@@ -414,13 +444,22 @@ describe("runCli flows", () => {
         fetchImpl,
       });
       assert.equal(updateCode, 0);
-      assert.equal(fetchCalls, 2);
+      assert.equal(fetchCalls, 3);
       assert.match(updateIo.getOut(), /Updated Unpaged plugin for Claude Code/);
       assert.match(updateIo.getOut(), /Updated Unpaged plugin for Antigravity/);
+      assert.match(updateIo.getOut(), /Updated Unpaged plugin for Codex/);
+      assert.match(updateIo.getOut(), /Updated Unpaged plugin for GitHub Copilot/);
       const updatedManifest = JSON.parse(
         await readFile(join(homeDir, ".gemini", "config", "plugins", "unpaged", "plugin.json"), "utf8"),
       );
       assert.equal(updatedManifest.version, "0.12.1");
+      const updatedCopilotManifest = JSON.parse(
+        await readFile(
+          join(homeDir, ".copilot", "installed-plugins", "unpaged", "unpaged", ".claude-plugin", "plugin.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(updatedCopilotManifest.version, "1.26.0");
 
       // Missing requested direct-capable agent reports descriptive skip message.
       const missingDirectIo = makeIo();
