@@ -1,9 +1,10 @@
 // Direct disk installation and inspection for Unpaged plugins across
-// Antigravity, Claude Code, and Codex when an agent's CLI binary is not
-// installed on the machine (for example desktop-only installs on Windows,
-// macOS, or Linux). Zero external dependencies; requires Node.js 22+.
+// Antigravity, Claude Code, Codex, and GitHub Copilot when an agent's CLI
+// binary is not installed on the machine (for example desktop-only installs
+// on Windows, macOS, or Linux). Zero external dependencies; requires
+// Node.js 22+.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmod,
   lstat,
@@ -66,14 +67,29 @@ function normalizePluginVersion(raw) {
   return trimmed;
 }
 
+function getEnvVar(env, name) {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (k.toLowerCase() === target && typeof v === "string") {
+      return v;
+    }
+  }
+  return "";
+}
+
 export function getClaudeConfigDir(homeDir = homedir(), env = process.env) {
-  const custom = typeof env?.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR.trim() : "";
+  const custom = getEnvVar(env, "CLAUDE_CONFIG_DIR").trim();
   return custom || join(homeDir, ".claude");
 }
 
 export function getCodexHomeDir(homeDir = homedir(), env = process.env) {
-  const custom = typeof env?.CODEX_HOME === "string" ? env.CODEX_HOME.trim() : "";
+  const custom = getEnvVar(env, "CODEX_HOME").trim();
   return custom || join(homeDir, ".codex");
+}
+
+export function getCopilotHomeDir(homeDir = homedir(), env = process.env) {
+  const custom = getEnvVar(env, "COPILOT_HOME").trim();
+  return custom || join(homeDir, ".copilot");
 }
 
 function readTarString(buf, start, length) {
@@ -582,6 +598,157 @@ async function readStrictJsonObject(filePath, label) {
   return parsed;
 }
 
+/**
+ * Strips single-line (`//`), block (`/* ... *\/`), and trailing commas from
+ * JSONC while leaving string literals untouched. Fails closed on unterminated
+ * block comments so corrupt files are never overwritten.
+ */
+export function parseJsonc(rawText) {
+  const text = String(rawText ?? "").replace(/^\uFEFF/, "");
+  let stripped = "";
+  let i = 0;
+  let inString = false;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (inString) {
+      stripped += ch;
+      if (ch === "\\") {
+        if (i + 1 < text.length) {
+          stripped += text[i + 1];
+          i += 2;
+          continue;
+        }
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stripped += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i++;
+      continue;
+    }
+
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) {
+        throw new Error("unterminated block comment");
+      }
+      stripped += " ";
+      i = end + 2;
+      continue;
+    }
+
+    stripped += ch;
+    i++;
+  }
+
+  // Remove trailing commas before `}` or `]` outside strings.
+  let cleaned = "";
+  inString = false;
+  for (let j = 0; j < stripped.length; j++) {
+    const ch = stripped[j];
+    if (inString) {
+      cleaned += ch;
+      if (ch === "\\" && j + 1 < stripped.length) {
+        cleaned += stripped[j + 1];
+        j++;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < stripped.length && /\s/.test(stripped[k])) k++;
+      if (stripped[k] === "}" || stripped[k] === "]") {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+
+  return JSON.parse(cleaned);
+}
+
+function extractLeadingJsoncComments(rawText) {
+  const text = String(rawText ?? "").replace(/^\uFEFF/, "");
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const headerLines = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("//")) {
+      headerLines.push(line);
+      continue;
+    }
+    break;
+  }
+  while (headerLines.length > 0 && headerLines.at(-1).trim() === "") {
+    headerLines.pop();
+  }
+  return headerLines.length > 0 ? `${headerLines.join(eol)}${eol}` : "";
+}
+
+async function readJsoncObject(filePath, label) {
+  let raw;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  let parsed;
+  try {
+    parsed = parseJsonc(raw);
+  } catch (error) {
+    throw new Error(`Cannot update ${label} (${filePath}): invalid JSON (${error?.message ?? "parse error"})`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Cannot update ${label} (${filePath}): expected a JSON object`);
+  }
+  return { data: parsed, leadingComments: extractLeadingJsoncComments(raw) };
+}
+
+function computeSubtreeSha256(archive, subtreePrefix) {
+  const cleanPrefix = String(subtreePrefix ?? "").replace(/^\/+|\/+$/g, "");
+  const prefixWithSlash = cleanPrefix ? `${cleanPrefix}/` : "";
+  const matched = [];
+  for (const entry of archive.entries) {
+    let rel = entry.path;
+    if (prefixWithSlash) {
+      if (!entry.path.startsWith(prefixWithSlash)) continue;
+      rel = entry.path.slice(prefixWithSlash.length);
+    }
+    if (!rel) continue;
+    matched.push({ rel, content: entry.content });
+  }
+  matched.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const item of matched) {
+    hash.update(item.rel, "utf8");
+    hash.update("\0");
+    hash.update(item.content);
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
 // ---------------------------------------------------------------------------
 // Antigravity
 // ---------------------------------------------------------------------------
@@ -648,7 +815,7 @@ export async function installAntigravityDirect({
   let postInstallNote = null;
   try {
     const configRaw = await readFile(join(homeDir, ".gemini", "config", "config.json"), "utf8");
-    const config = JSON.parse(configRaw);
+    const config = parseJsonc(configRaw);
     if (config?.plugins?.unpaged?.enabled === false) {
       postInstallNote =
         "Antigravity: Unpaged is currently disabled in Customizations; enable it there to activate.";
@@ -1493,12 +1660,25 @@ export async function installCodexDirect({
     throw new Error("Invalid Codex plugin manifest or version in plugins archive.");
   }
 
-  const cacheDir = join(codexHome, "plugins", "cache", "unpaged", "unpaged-codex", version);
+  const cacheRoot = join(codexHome, "plugins", "cache", "unpaged", "unpaged-codex");
+  const cacheDir = join(cacheRoot, version);
   const marketplaceDir = join(codexHome, ".tmp", "marketplaces", "unpaged");
 
   await replaceDirectorySafely(cacheDir, async (stageDir) => {
     await extractSubtreeToDir(archive, "plugins/unpaged-codex", stageDir, { platform });
   });
+
+  // Prune older sibling version caches so Codex always sees one active version.
+  try {
+    const cachedEntries = await readdir(cacheRoot, { withFileTypes: true });
+    for (const entry of cachedEntries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === version || entry.name.startsWith(".unpaged-")) continue;
+      await rm(join(cacheRoot, entry.name), { recursive: true, force: true }).catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup; the new version is already installed.
+  }
 
   await replaceDirectorySafely(marketplaceDir, async (stageDir) => {
     await extractSubtreeToDir(archive, "", stageDir, { platform });
@@ -1524,5 +1704,210 @@ export async function installCodexDirect({
     postInstallNote: wasDisabled
       ? "Codex: Unpaged for Codex is currently disabled; enable it in Settings -> Plugins (or config.toml), then trust the Unpaged SessionStart hook under Settings -> Hooks."
       : 'Codex: open Settings -> Hooks -> From Plugins -> Unpaged for Codex and click Trust (or run "codex" and open "/hooks").',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Copilot
+// ---------------------------------------------------------------------------
+
+function isUnpagedCopilotEntry(entry) {
+  return (
+    isPlainObject(entry) &&
+    entry.name === "unpaged" &&
+    (entry.marketplace === "unpaged" || entry.marketplace === UNPAGED_MARKETPLACE_REPO)
+  );
+}
+
+function upsertCopilotPluginList(existingList, nextEntry) {
+  const list = Array.isArray(existingList) ? existingList : [];
+  let replaced = false;
+  const out = [];
+  for (const item of list) {
+    if (isUnpagedCopilotEntry(item)) {
+      if (!replaced) {
+        out.push(nextEntry);
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(item);
+  }
+  if (!replaced) {
+    out.push(nextEntry);
+  }
+  return out;
+}
+
+export async function inspectCopilotDisk({ homeDir = homedir(), env = process.env } = {}) {
+  const copilotHome = getCopilotHomeDir(homeDir, env);
+  const configPath = join(copilotHome, "config.json");
+  let configData = null;
+  try {
+    const configFile = await readJsoncObject(configPath, "Copilot config.json");
+    configData = configFile?.data ?? null;
+  } catch {
+    return { installed: false, version: null };
+  }
+
+  const primaryList = Array.isArray(configData?.installedPlugins) ? configData.installedPlugins : [];
+  const legacyList = Array.isArray(configData?.installed_plugins) ? configData.installed_plugins : [];
+  const entry =
+    primaryList.find(isUnpagedCopilotEntry) ??
+    legacyList.find(isUnpagedCopilotEntry) ??
+    null;
+
+  if (!entry) {
+    return { installed: false, version: null };
+  }
+
+  const candidateDir =
+    typeof entry.cache_path === "string" && entry.cache_path.trim()
+      ? entry.cache_path.trim()
+      : join(copilotHome, "installed-plugins", "unpaged", "unpaged");
+
+  let manifest;
+  try {
+    const st = await stat(candidateDir);
+    if (!st.isDirectory()) return { installed: false, version: null };
+    manifest = JSON.parse(await readFile(join(candidateDir, ".claude-plugin", "plugin.json"), "utf8"));
+  } catch {
+    return { installed: false, version: null };
+  }
+
+  if (!isPlainObject(manifest) || manifest.name !== "unpaged") {
+    return { installed: false, version: null };
+  }
+
+  const diskVersion =
+    typeof manifest.version === "string" && manifest.version.trim() ? manifest.version.trim() : null;
+  const configVersion =
+    typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : null;
+  return { installed: true, version: diskVersion ?? configVersion };
+}
+
+export async function installCopilotDirect({
+  homeDir = homedir(),
+  env = process.env,
+  getArchive,
+  now = () => Date.now(),
+  platform = process.platform,
+} = {}) {
+  const copilotHome = getCopilotHomeDir(homeDir, env);
+  const pluginDir = join(copilotHome, "installed-plugins", "unpaged", "unpaged");
+  const configPath = join(copilotHome, "config.json");
+  const settingsPath = join(copilotHome, "settings.json");
+
+  // Validate existing configuration files before mutating anything on disk.
+  const existingConfigFile = await readJsoncObject(configPath, "Copilot config.json");
+  const existingConfig = existingConfigFile?.data ?? null;
+  if (existingConfig) {
+    if (existingConfig.installedPlugins !== undefined && !Array.isArray(existingConfig.installedPlugins)) {
+      throw new Error(`Cannot update Copilot config.json (${configPath}): installedPlugins is not an array`);
+    }
+    if (existingConfig.installed_plugins !== undefined && !Array.isArray(existingConfig.installed_plugins)) {
+      throw new Error(`Cannot update Copilot config.json (${configPath}): installed_plugins is not an array`);
+    }
+  }
+
+  const existingSettingsFile = await readJsoncObject(settingsPath, "Copilot settings.json");
+  const existingSettings = existingSettingsFile?.data ?? null;
+  if (existingSettings) {
+    if (existingSettings.enabledPlugins !== undefined && !isPlainObject(existingSettings.enabledPlugins)) {
+      throw new Error(`Cannot update Copilot settings.json (${settingsPath}): enabledPlugins is not an object`);
+    }
+    if (
+      existingSettings.extraKnownMarketplaces !== undefined &&
+      !isPlainObject(existingSettings.extraKnownMarketplaces)
+    ) {
+      throw new Error(
+        `Cannot update Copilot settings.json (${settingsPath}): extraKnownMarketplaces is not an object`,
+      );
+    }
+  }
+
+  const archive = await getArchive();
+  const manifest = archive.readJsonFile("plugins/unpaged/.claude-plugin/plugin.json");
+  const version = normalizePluginVersion(manifest?.version);
+  if (!isPlainObject(manifest) || manifest.name !== "unpaged" || !version) {
+    throw new Error("Invalid Copilot plugin manifest or version in plugins archive.");
+  }
+
+  await replaceDirectorySafely(pluginDir, async (stageDir) => {
+    await extractSubtreeToDir(archive, "plugins/unpaged", stageDir, { platform });
+  });
+
+  const nowIso = new Date(now()).toISOString();
+  const sourceSha = computeSubtreeSha256(archive, "plugins/unpaged");
+
+  const existingPrimary = Array.isArray(existingConfig?.installedPlugins)
+    ? existingConfig.installedPlugins.find(isUnpagedCopilotEntry)
+    : null;
+  const existingLegacy = Array.isArray(existingConfig?.installed_plugins)
+    ? existingConfig.installed_plugins.find(isUnpagedCopilotEntry)
+    : null;
+  const existingEntry = existingPrimary ?? existingLegacy ?? null;
+
+  const wasDisabled =
+    existingSettings?.enabledPlugins?.["unpaged@unpaged"] === false ||
+    existingEntry?.enabled === false;
+  const installedAt =
+    typeof existingEntry?.installed_at === "string" && existingEntry.installed_at.trim()
+      ? existingEntry.installed_at
+      : nowIso;
+
+  const nextEntry = {
+    ...(existingEntry ?? {}),
+    name: "unpaged",
+    marketplace: "unpaged",
+    version,
+    installed_at: installedAt,
+    cache_path: pluginDir,
+    source_sha: sourceSha,
+    enabled: !wasDisabled,
+  };
+
+  const nextConfig = {
+    ...(existingConfig ?? {}),
+    installedPlugins: upsertCopilotPluginList(existingConfig?.installedPlugins, nextEntry),
+    ...(Array.isArray(existingConfig?.installed_plugins)
+      ? { installed_plugins: upsertCopilotPluginList(existingConfig.installed_plugins, nextEntry) }
+      : {}),
+  };
+
+  const nextSettings = {
+    ...(existingSettings ?? {}),
+    extraKnownMarketplaces: {
+      ...(existingSettings?.extraKnownMarketplaces ?? {}),
+      unpaged: {
+        source: {
+          source: "github",
+          repo: UNPAGED_MARKETPLACE_REPO,
+        },
+      },
+    },
+    enabledPlugins: {
+      ...(existingSettings?.enabledPlugins ?? {}),
+      "unpaged@unpaged": !wasDisabled,
+    },
+  };
+
+  const configPrefix = existingConfigFile?.leadingComments ?? "";
+  const settingsPrefix = existingSettingsFile?.leadingComments ?? "";
+
+  await writeFileAtomic(configPath, `${configPrefix}${JSON.stringify(nextConfig, null, 2)}\n`, {
+    platform,
+    defaultMode: 0o600,
+  });
+  await writeFileAtomic(settingsPath, `${settingsPrefix}${JSON.stringify(nextSettings, null, 2)}\n`, {
+    platform,
+    defaultMode: 0o600,
+  });
+
+  return {
+    version,
+    postInstallNote: wasDisabled
+      ? 'GitHub Copilot: Unpaged is currently disabled; enable it in Copilot plugin settings (or with "/plugin") to activate.'
+      : null,
   };
 }

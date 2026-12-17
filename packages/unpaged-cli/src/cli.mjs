@@ -57,7 +57,7 @@ const AGENT_TO_PLUGIN_KEY = Object.freeze({
   codex: "unpaged-codex",
 });
 
-export const CLI_VERSION = "0.3.2";
+export const CLI_VERSION = "0.4.0";
 
 const HELP_TEXT = `Usage: npx unpaged-cli [command] [options]
 
@@ -425,11 +425,7 @@ export async function runCli(
   let targets = candidates.filter((a) => a.detected && a.supported);
 
   for (const agent of missingRequested) {
-    const reason =
-      agent.id === "copilot"
-        ? "CLI not found on PATH."
-        : "not found (no CLI, desktop app, or config folder detected).";
-    err(`Skipped ${agent.label}: ${reason}`);
+    err(`Skipped ${agent.label}: not found (no CLI, desktop app, or config folder detected).`);
   }
   for (const agent of unsupported) {
     out(`Skipped ${agent.label}: ${agent.unsupportedReason}.`);
@@ -442,7 +438,7 @@ export async function runCli(
       out('Your Unpaged sign-in is saved — install or open a coding agent and run "npx unpaged-cli" again.');
     }
     out(
-      'Using the GitHub Copilot desktop app without the CLI? Run "/plugin marketplace add unpaged/plugins" then "/plugin install unpaged@unpaged" in Copilot chat.',
+      'Using a desktop app in a custom location? Open it once to initialize its config folder and run "npx unpaged-cli" again (or in GitHub Copilot desktop chat, run "/plugin marketplace add unpaged/plugins" then "/plugin install unpaged@unpaged").',
     );
     const localResult = await setupLocalWhiteboards({
       command,
