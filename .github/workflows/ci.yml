@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || github.event_name == 'pull_request_target') && 'ubuntu-latest' || vars.OWNRUNNER_LINUX_RUNNER || 'ownrunner-linux' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -125,7 +125,7 @@ jobs:
         run: node --test 'packages/unpaged-cli/src/*.test.mjs' 'plugins/unpaged/monitors/*.test.mjs' 'plugins/unpaged/extensions/unpaged/*.test.mjs' 'plugins/unpaged-antigravity/monitors/*.test.mjs' 'plugins/unpaged-antigravity/sidecars/architecture/*.test.mjs' 'scripts/*.test.mjs'
 
   mod:
-    runs-on: ubuntu-latest
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || github.event_name == 'pull_request_target') && 'ubuntu-latest' || vars.OWNRUNNER_LINUX_RUNNER || 'ownrunner-linux' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
